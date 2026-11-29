@@ -13,6 +13,10 @@
 #include "Logger.h"
 #include "sqlite/backend.h"
 #include "memory.h"
+// X51: store_turn's archive lines — the writer's vocabulary and the JSON
+// parser used to read the month file back.
+#include "message_archive.h"
+#include "nlohmann_json.hpp"
 #include "store_kind.h"
 #include "sqlite/status.h"
 #include "sqlite/tables.h"
@@ -25,6 +29,7 @@
 #include <sqlite3.h>
 #include "check.h"
 #include <cstdio>
+#include <fstream>
 #include <filesystem>
 #include <iostream>
 #include <print>
@@ -10383,6 +10388,221 @@ void x49_test_no_staged_messages(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X51: complete-turn intake also writes archive lines. store_turn keeps
+// storing the turn exactly as before (pin), and additionally appends one
+// archive line per side — user first, then agent when the turn has agent
+// text — through the X45 writer with the X46 mapping. No staged `messages`
+// rows are created by this path; an unwritable archive never fails the
+// turn (rule 11).
+// -----------------------------------------------------------------------
+
+// The scratch base's archive dir is shared by the whole binary (X46 wrote
+// there too), so each x51 case starts from an empty one.
+static void x51_clear_archive() {
+    const fs::path dir = fs::path(ragger::ragger_base_dir()) / "messages";
+    std::error_code ec;
+    if (fs::is_directory(dir, ec))
+        for (const auto& e : fs::directory_iterator(dir))
+            fs::remove(e.path());
+}
+
+// The month file MessageArchive::append picks for an epoch-SECONDS value
+// (local time — the same rule the writer uses).
+static fs::path x51_month_file(int64_t epoch_seconds) {
+    const std::time_t t = static_cast<std::time_t>(epoch_seconds);
+    std::tm tmv{};
+    localtime_r(&t, &tmv);
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%04d-%02d.jsonl", tmv.tm_year + 1900, tmv.tm_mon + 1);
+    return fs::path(ragger::ragger_base_dir()) / "messages" / buf;
+}
+
+// Lines of an archive file; missing file -> empty (the count IS the
+// assertion in several cases below).
+static std::vector<std::string> x51_lines(const fs::path& p) {
+    std::vector<std::string> lines;
+    std::ifstream f(p, std::ios::binary);
+    std::string line;
+    while (std::getline(f, line)) lines.push_back(line);
+    return lines;
+}
+
+// PIN (must be GREEN before AND after this step): the stored turn's bytes
+// do not change. Every column of the turns row, fully deterministic:
+// fresh DB, fixed source_timestamp, fixed started_epoch, embedding
+// deferred (NULL). If any X51 edit disturbed the write, a CHECK here fails.
+void x51_test_store_turn_bytes_unchanged(ragger::Embedder& emb) {
+    std::println("  x51_test_store_turn_bytes_unchanged...");
+    cleanup();
+    x51_clear_archive();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string ts_str = "2026-11-28 12:00:00";
+    const int id = db.store_turn("x51 pin question", "x51 pin answer",
+                                 "x51-pin-model", /*defer_embedding=*/true,
+                                 "guid-x51-pin", ts_str, "", "", 1764300000);
+    CHECK(id == 1);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns WHERE turn_id = 1")
+          == "x51 pin question");
+    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns WHERE turn_id = 1")
+          == "x51 pin answer");
+    CHECK(p1_scalar_int(raw, "SELECT model_id FROM turns WHERE turn_id = 1")
+          == p1_scalar_int(raw, "SELECT model_id FROM models WHERE name = 'x51-pin-model'"));
+    CHECK(p1_scalar_int(raw, "SELECT session_id FROM turns WHERE turn_id = 1")
+          == p1_scalar_int(raw, "SELECT session_id FROM sessions WHERE guid = 'guid-x51-pin'"));
+    const int64_t want_ts = ragger::db_epoch(*ragger::parse_db_timestamp(ts_str));
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns WHERE turn_id = 1") == want_ts);
+    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns WHERE turn_id = 1") == 1764300000);
+    CHECK(p1_scalar_int(raw, "SELECT embedding IS NULL FROM turns WHERE turn_id = 1") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT embedding_version IS NULL FROM turns WHERE turn_id = 1") == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// One turn stored: exactly two archive lines, `p` values user then agent;
+// d = started_on -> ms for the user line, created_at -> ms for the agent
+// line; m/s carry the model and GUID; r = 0; i and a empty.
+void x51_test_two_archive_lines(ragger::Embedder& emb) {
+    std::println("  x51_test_two_archive_lines...");
+    cleanup();
+    x51_clear_archive();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string ts_str = "2026-11-28 12:00:00";
+    const int64_t ts = ragger::db_epoch(*ragger::parse_db_timestamp(ts_str));
+    const int64_t started = ts - 60;   // same month, earlier
+    const int id = db.store_turn("x51 q", "x51 a", "x51-model", /*defer_embedding=*/true,
+                                 "guid-x51-two", ts_str, "", "", started);
+    CHECK(id > 0);
+    const auto lines = x51_lines(x51_month_file(started));
+    CHECK(lines.size() == 2);
+    if (lines.size() == 2) {
+        const auto j0 = nlohmann::ordered_json::parse(lines[0]);
+        const auto j1 = nlohmann::ordered_json::parse(lines[1]);
+        CHECK(j0["p"].get<std::string>() == "user");
+        CHECK(j1["p"].get<std::string>() == "agent");
+        CHECK(j0["t"].get<std::string>() == "x51 q");
+        CHECK(j1["t"].get<std::string>() == "x51 a");
+        CHECK(j0["d"].get<int64_t>() == ragger::epoch_ms_from_seconds(started));
+        CHECK(j1["d"].get<int64_t>() == ragger::epoch_ms_from_seconds(ts));
+        CHECK(j0["m"].get<std::string>() == "x51-model");
+        CHECK(j1["m"].get<std::string>() == "x51-model");
+        CHECK(j0["s"].get<std::string>() == "guid-x51-two");
+        CHECK(j0["a"].get<std::string>() == "");
+        CHECK(j0["r"].get<int>() == 0);
+        CHECK(j0["i"].get<std::string>() == "");
+        CHECK(j1["r"].get<int>() == 0);
+        CHECK(j1["i"].get<std::string>() == "");
+    }
+    cleanup();
+}
+
+// Turn with empty assistant text: exactly one line (the user side).
+// started_on is NULL here, so d falls back to created_at -> ms.
+void x51_test_empty_assistant_one_line(ragger::Embedder& emb) {
+    std::println("  x51_test_empty_assistant_one_line...");
+    cleanup();
+    x51_clear_archive();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string ts_str = "2026-11-28 12:00:00";
+    const int64_t ts = ragger::db_epoch(*ragger::parse_db_timestamp(ts_str));
+    const int id = db.store_turn("x51 partial q", "", "x51-model", /*defer_embedding=*/true,
+                                 "guid-x51-empty", ts_str);
+    CHECK(id > 0);
+    const auto lines = x51_lines(x51_month_file(ts));
+    CHECK(lines.size() == 1);
+    if (lines.size() == 1) {
+        const auto j = nlohmann::ordered_json::parse(lines[0]);
+        CHECK(j["p"].get<std::string>() == "user");
+        CHECK(j["d"].get<int64_t>() == ragger::epoch_ms_from_seconds(ts));
+    }
+    cleanup();
+}
+
+// No staged `messages` rows are created by this path (a complete turn is
+// already assembled; staging it would let the assembly tick rebuild it).
+void x51_test_no_staged_rows(ragger::Embedder& emb) {
+    std::println("  x51_test_no_staged_rows...");
+    cleanup();
+    x51_clear_archive();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int id = db.store_turn("x51 stage q", "x51 stage a", "", /*defer_embedding=*/true,
+                                 "guid-x51-stage");
+    CHECK(id > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Archive directory unwritable (chmod 0500): the turn is still stored and
+// the call does not throw (rule 11). Permissions restored before teardown.
+void x51_test_archive_unwritable(ragger::Embedder& emb) {
+    std::println("  x51_test_archive_unwritable...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const fs::path dir = fs::path(ragger::ragger_base_dir()) / "messages";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    for (const auto& e : fs::directory_iterator(dir))
+        fs::remove(e.path());   // force the append to create the month file
+    CHECK(chmod(dir.c_str(), 0500) == 0);
+    int id = 0;
+    bool threw = false;
+    try { id = db.store_turn("x51 noarch q", "x51 noarch a", "", /*defer_embedding=*/true,
+                             "guid-x51-noarch"); }
+    catch (...) { threw = true; }
+    chmod(dir.c_str(), 0700);   // restore so teardown's remove_all works
+    CHECK(!threw);
+    CHECK(id > 0);
+    CHECK(fs::is_empty(dir));   // the archive write genuinely failed (no month file)
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns WHERE turn_id = "
+                             + std::to_string(id)) == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Same-exchange finalize: a partial turn (user only, one user line) that
+// the next store_turn fills in place archives the arriving agent text as
+// its agent line — d = the turn's created_at (unchanged by the merge).
+// The already-held resend path (nothing changed) writes no line at all.
+void x51_test_finalize_writes_agent_line(ragger::Embedder& emb) {
+    std::println("  x51_test_finalize_writes_agent_line...");
+    cleanup();
+    x51_clear_archive();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int t = db.store_turn("x51 fin q", "", "", /*defer_embedding=*/true,
+                                "guid-x51-fin");
+    CHECK(t > 0);
+    const int t2 = db.store_turn("x51 fin q", "x51 fin a", "", /*defer_embedding=*/true,
+                                 "guid-x51-fin");
+    CHECK(t2 == t);   // same exchange: merged into the existing row
+    db.store_turn("x51 fin q", "x51 fin a", "", /*defer_embedding=*/true,
+                  "guid-x51-fin");   // already-held resend: no new line
+    const auto lines = x51_lines(x51_month_file(ragger::db_epoch()));
+    CHECK(lines.size() == 2);
+    if (lines.size() == 2) {
+        const auto j0 = nlohmann::ordered_json::parse(lines[0]);
+        const auto j1 = nlohmann::ordered_json::parse(lines[1]);
+        CHECK(j0["p"].get<std::string>() == "user");
+        CHECK(j1["p"].get<std::string>() == "agent");
+        CHECK(j1["t"].get<std::string>() == "x51 fin a");
+        sqlite3* raw = p1_open_raw();
+        const int64_t created =
+            p1_scalar_int(raw, "SELECT created_at FROM turns WHERE turn_id = "
+                                   + std::to_string(t));
+        sqlite3_close(raw);
+        CHECK(j1["d"].get<int64_t>() == ragger::epoch_ms_from_seconds(created));
+    }
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -10602,6 +10822,14 @@ int main() {
     x49_test_other_session_untouched(emb);
     x49_test_no_assistant_assembled_empty(emb);
     x49_test_no_staged_messages(emb);
+
+    // X51: complete-turn intake also writes archive lines.
+    x51_test_store_turn_bytes_unchanged(emb);
+    x51_test_two_archive_lines(emb);
+    x51_test_empty_assistant_one_line(emb);
+    x51_test_no_staged_rows(emb);
+    x51_test_archive_unwritable(emb);
+    x51_test_finalize_writes_agent_line(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

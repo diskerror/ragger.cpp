@@ -563,6 +563,25 @@ static std::string tags_from_metadata(const json& metadata) {
         std::string u = normalize_path(user_text);
         std::string a = normalize_path(assistant_text);
 
+        // X51: archive lines beside the stored turn (design §4/§5) — the same
+        // writer and the same role/party mapping as X46's store_message. `i`
+        // is empty (the host sent no per-message id on this path) and r is 0.
+        // append() is noexcept and logs its own failures, so an unwritable
+        // archive never fails the turn (rule 11). This path never stages
+        // `messages` rows: a complete turn is already assembled, and staging
+        // it would let the assembly tick rebuild it.
+        auto write_archive_line = [&](const std::string& role, const std::string& text,
+                                      int64_t d_seconds) {
+            ArchiveMessage rec;
+            rec.party        = party_for_role(role);
+            rec.text         = text;
+            rec.model        = model_name;
+            rec.session_guid = session_guid;
+            rec.d_ms         = epoch_ms_from_seconds(d_seconds);
+            rec.r            = 0;
+            MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
+        };
+
         // Same-exchange handling (PHASE9B step 10). Only the FINAL assistant
         // text of a turn is kept; a rejected draft is never stored as its own
         // turn (that would capture the agent's discarded thinking), and no
@@ -590,6 +609,7 @@ static std::string tags_from_metadata(const json& metadata) {
         int probe_id = -1;
         std::optional<std::string> merged;   // set only when the probe matched
         std::optional<int64_t> probe_started;  // X32: stored started_on (nullopt = NULL)
+        std::optional<int64_t> probe_created;  // X51: stored created_at (agent line's d)
         if (!a.empty() && source_timestamp.empty() && !session_guid.empty()) {
             if (const auto sid = find_session(session_guid)) {
                 Stmt p(db,
@@ -599,6 +619,7 @@ static std::string tags_from_metadata(const json& metadata) {
                 if (p.step() && p.column_text(1) == u &&
                     (db_epoch() - p.column_int64(3)) <= 300) {
                     probe_id = p.column_int(0);
+                    probe_created = p.column_int64(3);
                     if (!p.is_null(4)) probe_started = p.column_int64(4);
                     // LR S57: the rule itself is merge_assistant_text (shared
                     // with finalize_turn); nullopt = already held, nothing to
@@ -648,6 +669,8 @@ static std::string tags_from_metadata(const json& metadata) {
                         throw std::runtime_error(std::format(
                             lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
                 }
+                // X51: no archive line here — nothing was written (a resend
+                // of text already held); its lines went out when it arrived.
                 tx.commit(); return probe_id;
             }
             // X32: same rule on the merge write: min(stored, new), NULL loses.
@@ -688,6 +711,12 @@ static std::string tags_from_metadata(const json& metadata) {
             tx.commit();
             invalidate_raw_turn_cache();  // LR S75
             invalidate_turn_cache();      // X22: the turn-summary row's shape changed
+            // X51: the arriving agent text is new content on an existing
+            // turn (finalize / continuation) — archive it. d = the turn's
+            // created_at, which the merge never moves. The user side was
+            // archived when the partial row was first stored, so only the
+            // agent line goes out here.
+            write_archive_line("assistant", a, *probe_created);
             return probe_id;
         }
 
@@ -719,6 +748,13 @@ static std::string tags_from_metadata(const json& metadata) {
         touch_session_span(session_id, ts);
         tx.commit();
         invalidate_raw_turn_cache();  // LR S75
+        // X51: one archive line per side, user first (design §4/§5). d for
+        // the user line = the turn's started_on, falling back to created_at
+        // when started_on is NULL; d for the agent line = created_at; both
+        // converted s -> ms. No agent line when the turn has no agent text.
+        write_archive_line("user", u, started_epoch != 0 ? started_epoch : ts);
+        if (!a.empty())
+            write_archive_line("assistant", a, ts);
         return new_id;
     }
 
