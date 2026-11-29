@@ -221,6 +221,10 @@ int64_t RaggerMemory::store_message(const std::string& role,
                                    agent, source_id, created_ms);
 }
 
+int RaggerMemory::assemble_settled_groups(int64_t now_ms) {
+    return backend_->assemble_settled_groups(now_ms);
+}
+
 bool RaggerMemory::finalize_turn(int turn_id, const std::string& assistant_text,
                                  const std::string& model_name) {
     return backend_->finalize_turn(turn_id, assistant_text, model_name);

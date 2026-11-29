@@ -137,6 +137,31 @@ public:
                                   const std::string& source_id  = "",
                                   int64_t created_ms            = 0) = 0;
 
+    /// X47: assemble settled message groups into turns, and close idle
+    /// ones (design §4). A group is the staged `messages` rows of one
+    /// session_id; it is settled when its newest received_at is older
+    /// than 60 s (hard-coded, as is the 10-minute idle close — no
+    /// settings keys). For each settled group that contains an assistant
+    /// message, write or rewrite the turn in one transaction: user_text
+    /// and assistant_text are the group's messages of each role joined
+    /// with a blank line in created_at order (the assistant side is
+    /// re-joined from ALL of them every time, never appended to),
+    /// started_on = MIN(created_at), created_at = MAX(created_at), both
+    /// converted ms -> s, model_id from the newest assistant message.
+    /// Staged rows are NOT deleted at assembly — they are deleted at
+    /// close, because a rebuild needs the whole message set. A group
+    /// whose newest message is older than 10 minutes closes: assembled
+    /// first (even with no assistant message — empty assistant_text),
+    /// then its staged rows are deleted, in one transaction with the
+    /// assembly. A settled group with no assistant message and under 10
+    /// minutes old is left alone (it is waiting for a reply). A group
+    /// whose session row vanished is logged and left in place. Assembly
+    /// never raises (rule 11): a failure rolls that group's transaction
+    /// back, keeps the staged rows, and the next tick retries — the
+    /// repair is idempotent. Returns the number of turns written or
+    /// rebuilt. Called from the housekeeping tick.
+    virtual int assemble_settled_groups(int64_t now_ms) = 0;
+
     /// All raw turns belonging to a session GUID, oldest first. Empty if the
     /// session is unknown. Grouping primitive for context building.
     virtual std::vector<TurnRecord> turns_by_session(

@@ -755,6 +755,26 @@ static std::string tags_from_metadata(const json& metadata) {
             std::chrono::system_clock::now().time_since_epoch()).count();
         const int64_t created = created_ms != 0 ? created_ms : now_ms;
 
+        // X47 close trigger: a new user message opens a new group, so any
+        // settled group of this session that already has an assistant
+        // message closes first (assemble if needed + delete staged rows,
+        // one transaction). A settled group with no assistant message
+        // stays open — this message joins it; the idle rule deals with
+        // it. Runs before the staging transaction opens, so a close
+        // failure can never take this insert down with it (rule 11);
+        // find_session (not get_or_create) — no session row, no group.
+        if (role == "user") {
+            if (const auto sid = find_session(session_guid)) {
+                try {
+                    close_settled_group(*sid, now_ms);
+                } catch (const std::exception& e) {
+                    Diskerror::Logger::warn(std::format(
+                        "store_message: closing settled group of session {} failed "
+                        "({}); staging the new message anyway", *sid, e.what()));
+                }
+            }
+        }
+
         Transaction tx(db);
         int model_id = get_or_create_model(model_name);
         int session_id = get_or_create_session(session_guid);
@@ -789,6 +809,221 @@ static std::string tags_from_metadata(const json& metadata) {
         MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
 
         return new_id;
+    }
+
+
+    // ---- X47: assembly on the settle timer, and closing (design §4) ----
+    // A group is the staged `messages` rows of one session_id, ordered by
+    // received_at. Both constants are hard-coded — no settings keys.
+    static constexpr int64_t kSettleMs    = 60000;   // 60 s: settled
+    static constexpr int64_t kIdleCloseMs = 600000;  // 10 min: idle close
+
+    // Assemble one session's staged group into a turn. The turn is
+    // resolved by (session_id, started_on): that pair identifies the
+    // group's turn because started_on is the group's earliest message
+    // (MIN(created_at)) and staged rows are not deleted until close — so
+    // a rebuild on a later tick finds the same turn again. (No turn_id
+    // column on `messages`: this document allows exactly one schema
+    // change, the X44 table.)
+    //
+    // ORDER: read the group (outside the txn) -> BEGIN -> INSERT/UPDATE
+    // turns -> index -> [close: DELETE staged rows] -> commit. Assembly
+    // and close are ONE transaction; a throw anywhere rolls the whole
+    // unit back, the staged rows survive, and the next tick retries —
+    // which is why the write below is idempotent (a group whose stored
+    // turn already holds exactly the derived text/timestamps/model
+    // writes nothing). Embedding is left NULL (embedding_version too):
+    // the housekeeping backfill fills it on this same tick, so assembly
+    // never holds the write lock across a model call.
+    int Backend::Impl::assemble_one_group(int session_id, bool close_group) {
+        // Failure path: a group whose session row vanished. Do not crash,
+        // do not write; log and leave the staged rows in place.
+        {
+            Stmt q(db, "SELECT 1 FROM sessions WHERE session_id = ?");
+            q.bind(1, session_id);
+            if (!q.step()) {
+                Diskerror::Logger::warn(std::format(
+                    "assemble_settled_groups: session {} has staged messages but no "
+                    "sessions row; leaving the staged rows in place", session_id));
+                return 0;
+            }
+        }
+
+        // Gather the group in created_at order (message_id breaks ties);
+        // both text sides are joined in this order with the blank-line
+        // separator capture already uses ("\n\n"). The assistant side is
+        // re-joined from ALL of them every time, never appended to —
+        // that is what makes a late or out-of-order message correct.
+        struct StagedRow { int64_t id; std::string role; std::string text; };
+        std::vector<StagedRow> rows;
+        std::string user_text, assistant_text;
+        int model_id = 0;                       // newest assistant message's model
+        int64_t min_ms = 0, max_ms = 0;
+        {
+            Stmt s(db, "SELECT message_id, role, text, created_at, COALESCE(model_id, 0) "
+                       "FROM messages WHERE session_id = ? "
+                       "ORDER BY created_at ASC, message_id ASC");
+            s.bind(1, session_id);
+            while (s.step()) {
+                rows.push_back({s.column_int64(0), s.column_text(1), s.column_text(2)});
+                std::string& side = s.column_text(1) == "user" ? user_text : assistant_text;
+                if (!side.empty()) side += "\n\n";
+                side += s.column_text(2);
+                const int64_t c = s.column_int64(3);
+                if (rows.size() == 1) { min_ms = c; max_ms = c; }
+                else if (c < min_ms) min_ms = c;
+                else if (c > max_ms) max_ms = c;
+                if (s.column_text(1) != "user") model_id = s.column_int(4);
+            }
+        }
+        if (rows.empty()) return 0;
+        const int64_t started_s = epoch_seconds_from_ms(min_ms);
+        const int64_t created_s = epoch_seconds_from_ms(max_ms);
+
+        // Resolve the group's existing turn (see the (session_id,
+        // started_on) note above).
+        int turn_id = 0;
+        std::string cur_u, cur_a;
+        int64_t cur_created = 0;
+        int cur_model = 0;
+        {
+            Stmt t(db, "SELECT turn_id, user_text, assistant_text, created_at, "
+                       "COALESCE(model_id, 0) FROM turns "
+                       "WHERE session_id = ? AND started_on = ?");
+            t.bind(1, session_id);
+            t.bind(2, started_s);
+            if (t.step()) {
+                turn_id     = t.column_int(0);
+                cur_u       = t.column_text(1);
+                cur_a       = t.column_text(2);   // NULL reads as ""
+                cur_created = t.column_int64(3);
+                cur_model   = t.column_int(4);
+            }
+        }
+        // Idempotence: nothing to write when the stored turn already
+        // holds exactly this group — the second tick with no new messages
+        // changes nothing, and a retry after a rolled-back failure is a
+        // no-op once the row is in place.
+        const bool same = turn_id != 0 && cur_u == user_text && cur_a == assistant_text &&
+                          cur_created == created_s && cur_model == model_id;
+        if (same && !close_group) return 0;
+
+        Transaction tx(db);
+        if (!same) {
+            if (turn_id) {
+                // Rewrite. started_on is the lookup key and never moves;
+                // the embedding pair goes NULL so the backfill re-embeds
+                // the new text (the same "flagged for backfill" policy a
+                // degraded store_turn uses).
+                Stmt up(db, "UPDATE turns SET user_text = ?, assistant_text = ?, "
+                            "model_id = ?, created_at = ?, embedding_version = NULL, "
+                            "embedding = NULL WHERE turn_id = ?");
+                up.bind(1, user_text);
+                if (assistant_text.empty()) up.bind_null(2); else up.bind(2, assistant_text);
+                if (model_id) up.bind(3, model_id); else up.bind_null(3);
+                up.bind(4, created_s);
+                up.bind(5, turn_id);
+                if (!up.exec())
+                    throw std::runtime_error(std::format(
+                        "assemble_one_group UPDATE: {}", sqlite3_errmsg(db)));
+            } else {
+                Stmt ins(db, "INSERT INTO turns (model_id, session_id, user_text, "
+                             "assistant_text, embedding_version, embedding, created_at, "
+                             "started_on) VALUES (?,?,?,?,NULL,NULL,?,?)");
+                if (model_id) ins.bind(1, model_id); else ins.bind_null(1);
+                ins.bind(2, session_id);
+                ins.bind(3, user_text);
+                if (assistant_text.empty()) ins.bind_null(4); else ins.bind(4, assistant_text);
+                ins.bind(5, created_s);
+                ins.bind(6, started_s);
+                if (!ins.exec())
+                    throw std::runtime_error(std::format(
+                        "assemble_one_group INSERT: {}", sqlite3_errmsg(db)));
+                turn_id = static_cast<int>(sqlite3_last_insert_rowid(db));
+            }
+            text_index_->index_record("turns", turn_id,
+                                      assistant_text.empty() ? user_text
+                                                             : user_text + "\n" + assistant_text);
+        }
+        if (close_group) {
+            // Close: delete the staged rows, in the SAME transaction as
+            // the assembly above (design §4).
+            std::string placeholders;
+            for (size_t i = 0; i < rows.size(); ++i)
+                placeholders += (i ? ",?" : "?");
+            Stmt del(db, "DELETE FROM messages WHERE session_id = ? AND message_id IN ("
+                         + placeholders + ")");
+            del.bind(1, session_id);
+            for (size_t i = 0; i < rows.size(); ++i)
+                del.bind(static_cast<int>(i + 2), rows[i].id);
+            if (!del.exec())
+                throw std::runtime_error(std::format(
+                    "assemble_one_group close DELETE: {}", sqlite3_errmsg(db)));
+        }
+        tx.commit();
+        if (!same) invalidate_raw_turn_cache();
+        return same ? 0 : 1;
+    }
+
+
+    // Sweep every staged group (design §4). Selection is one GROUP BY:
+    // session, newest received_at, whether an assistant message is
+    // present. settled = newest older than 60 s (each new message resets
+    // the timer, so a multi-block reply assembles once); idle = newest
+    // older than 10 min -> close (assemble first even with no assistant
+    // message, then delete the staged rows). A settled group with no
+    // assistant message and under 10 min old waits for its reply.
+    // Rule 11: a group that throws is logged and skipped — its
+    // transaction rolled back, the staged rows are intact, and the next
+    // tick retries. Returns the number of turns written or rebuilt.
+    int Backend::Impl::assemble_settled_groups(int64_t now_ms) {
+        struct Group { int session_id; int64_t newest_ms; bool has_assistant; };
+        std::vector<Group> groups;
+        {
+            Stmt s(db, "SELECT session_id, MAX(received_at), "
+                       "SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) "
+                       "FROM messages GROUP BY session_id ORDER BY session_id ASC");
+            while (s.step())
+                groups.push_back({s.column_int(0), s.column_int64(1), s.column_int(2) > 0});
+        }
+        int written = 0;
+        for (const auto& g : groups) {
+            const bool settled = g.newest_ms < now_ms - kSettleMs;
+            const bool idle    = g.newest_ms < now_ms - kIdleCloseMs;
+            if (!settled) continue;
+            if (!g.has_assistant && !idle) continue;
+            try {
+                written += assemble_one_group(g.session_id, idle);
+            } catch (const std::exception& e) {
+                Diskerror::Logger::warn(std::format(
+                    "assemble_settled_groups: session {} assembly failed ({}); "
+                    "staged rows kept, retrying next tick", g.session_id, e.what()));
+            }
+        }
+        return written;
+    }
+
+
+    // X47 close trigger used by store_message: close the session's
+    // staged group when it is settled AND already has an assistant
+    // message. No staged rows, no assistant message, or still settling ->
+    // nothing to do. Throws propagate to store_message's guard (which
+    // logs and stages the message anyway).
+    void Backend::Impl::close_settled_group(int session_id, int64_t now_ms) {
+        int64_t newest_ms = 0;
+        int assistants = 0;
+        {
+            Stmt s(db, "SELECT MAX(received_at), "
+                       "SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) "
+                       "FROM messages WHERE session_id = ?");
+            s.bind(1, session_id);
+            if (!s.step() || s.is_null(0)) return;   // nothing staged
+            newest_ms  = s.column_int64(0);
+            assistants = s.column_int(1);
+        }
+        if (assistants == 0) return;
+        if (newest_ms >= now_ms - kSettleMs) return;  // not settled yet
+        assemble_one_group(session_id, /*close_group=*/true);
     }
 
 

@@ -513,6 +513,27 @@ struct Backend::Impl {
                           const std::string& source_id,
                           int64_t created_ms);
 
+    // X47: settle-timer assembly + idle close of staged message groups.
+    // Contract in storage_backend.h (assemble_settled_groups).
+    int assemble_settled_groups(int64_t now_ms);
+
+    // X47: assemble one session's staged group into a turn (write or
+    // rewrite, resolved by (session_id, started_on) — see the comment at
+    // the definition). `close_group` also deletes the group's staged
+    // rows, in the SAME transaction as the assembly. Returns 1 when a
+    // turn was written or rewritten, 0 when nothing changed (idempotent:
+    // a tick that would store exactly what is already stored writes
+    // nothing). Throws on a write failure — the RAII Transaction rolls
+    // the whole unit back so the staged rows survive for a retry.
+    int assemble_one_group(int session_id, bool close_group);
+
+    // X47 close trigger (store_message): if the session's staged group is
+    // settled (newest received_at older than the settle window) and
+    // already has an assistant message, close it before a new user
+    // message is staged. A group with no assistant message stays open —
+    // the new message joins it; the idle rule deals with it.
+    void close_settled_group(int session_id, int64_t now_ms);
+
     // Shared implementation for turn queries over a session GUID.
     // asc=true → oldest-first (ORDER BY turn_id ASC, no limit).
     // asc=false → newest-first (ORDER BY timestamp DESC, turn_id DESC) with optional limit.

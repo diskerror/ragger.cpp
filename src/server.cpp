@@ -253,6 +253,26 @@ struct Server::Impl {
     /// Run one housekeeping pass: catch up missing summaries, and backfill
     /// any NULL embeddings.
     void run_housekeeping() {
+        // 1. X47: assemble settled message groups into turns, and close
+        //    groups idle for 10 minutes (design §4). Runs before the
+        //    embedding backfill below so a freshly assembled turn is
+        //    embedded on this same tick. Capture must never raise
+        //    (rule 11): the backend guards each group; this wrapper is
+        //    the belt for the sweep itself.
+        try {
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const int assembled = memory.assemble_settled_groups(now_ms);
+            if (assembled > 0) {
+                Diskerror::Logger::info(std::format(
+                    "Housekeeping: assembled {} turn(s) from settled message groups",
+                    assembled));
+            }
+        } catch (const std::exception& e) {
+            Diskerror::Logger::warn(std::format(
+                "Housekeeping: message assembly failed: {}", e.what()));
+        }
+
         // 2. Catch up unsummarized turns.
         if (summarizer_) {
             summarizer_->enqueue_catch_up();

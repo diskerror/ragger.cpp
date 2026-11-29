@@ -68,6 +68,9 @@ public:
                           const std::string& agent      = "",
                           const std::string& source_id  = "",
                           int64_t created_ms            = 0) override;
+    /// X47: settle-timer assembly + idle close of staged message groups.
+    /// See StorageBackend::assemble_settled_groups for the contract.
+    int assemble_settled_groups(int64_t now_ms) override;
     std::vector<TurnRecord> turns_by_session(
         const std::string& session_guid) override;
     bool finalize_turn(int turn_id,

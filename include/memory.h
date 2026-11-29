@@ -68,6 +68,10 @@ public:
                           const std::string& agent      = "",
                           const std::string& source_id  = "",
                           int64_t created_ms            = 0);
+    /// X47: assemble settled message groups into turns and close idle
+    /// ones (housekeeping tick). Returns turns written or rebuilt.
+    /// See StorageBackend::assemble_settled_groups for the contract.
+    int assemble_settled_groups(int64_t now_ms);
     /// Finalize a partial turn (set assistant_text + embed + model).
     bool finalize_turn(int turn_id,
                        const std::string& assistant_text,

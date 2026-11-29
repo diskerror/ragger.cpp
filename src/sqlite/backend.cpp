@@ -73,6 +73,12 @@ int64_t Backend::store_message(const std::string& role,
                                 source_id, created_ms);
 }
 
+// X47: settle-timer assembly + idle close (see storage_backend.h).
+int Backend::assemble_settled_groups(int64_t now_ms) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->assemble_settled_groups(now_ms);
+}
+
 std::vector<TurnRecord> Backend::turns_by_session(
         const std::string& session_guid) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
