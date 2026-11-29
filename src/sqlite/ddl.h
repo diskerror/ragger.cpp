@@ -48,6 +48,28 @@ inline std::string sessions(const std::string& name) {
             ))", name);
 }
 
+// messages (X44) — staging area for the message workspace / eager-but-settled
+// turn assembly (messages-and-turn-archive-2026-11-28). One row per arriving
+// message; rows are deleted at close. created_at/received_at are epoch
+// MILLISECONDS — a contract, not a type (INTEGER either way). Deliberately
+// NO index (near-empty staging area), no embedding column, no terms junction,
+// no view (transient, never inspected as history). Additive like knowledge:
+// created by the launch gate on every open, no migration leg, no version
+// stamp — kExpectedDbVersion stays "0.17".
+inline std::string messages() {
+    return R"(CREATE TABLE messages (
+                message_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id      INTEGER NOT NULL REFERENCES sessions(session_id),
+                role            TEXT    NOT NULL,
+                text            TEXT    NOT NULL,
+                created_at      INTEGER NOT NULL,
+                model_id        INTEGER REFERENCES models(model_id),
+                agent           TEXT,
+                source_id       TEXT,
+                received_at     INTEGER NOT NULL
+            ))";
+}
+
 // knowledge (PHASE7) — ONE table for decision | insight | note, replacing
 // decisions + insights. kind has no CHECK (the vocabulary may grow).
 // supersedes is self-referential and MAY cross kinds (insight -> decision

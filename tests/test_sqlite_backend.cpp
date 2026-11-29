@@ -2657,7 +2657,10 @@ void test_p9_schema_assembly(ragger::Embedder& emb) {
     // junctions, settings) has none.
     std::set<std::string> allowed_no_view = {
         "sqlite_sequence", "semqlite_config", "settings", "terms",
-        "knowledge_episode_evidence", "knowledge_document_evidence"};
+        "knowledge_episode_evidence", "knowledge_document_evidence",
+        // X44: messages is a transient staging area, never inspected as
+        // history — deliberately no messages_view.
+        "messages"};
     for (const auto& tt : ragger::sqlite::kTextTables)
         allowed_no_view.insert(tt.junction);
     std::vector<std::string> tables;
@@ -9372,6 +9375,106 @@ void x16_t4_startup_warns_on_stale_flag(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X44: the `messages` staging table, created by the launch gate.
+// -----------------------------------------------------------------------
+
+// Fresh DB: `messages` exists with exactly the nine canonical columns in
+// order; no index whose name contains `messages` (the staging area is
+// deliberately unindexed); no `messages_view` (transient, never inspected
+// as history); db_version stays exactly "0.17".
+void x44_test_messages_fresh_schema(ragger::Embedder& emb) {
+    std::println("  x44_test_messages_fresh_schema...");
+    cleanup();
+    { ragger::sqlite::Backend db(emb, TEMP_DB); db.close(); }
+
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+                             "AND name = 'messages'") == 1);
+    {
+        const std::vector<std::string> want = {
+            "message_id", "session_id", "role", "text", "created_at",
+            "model_id", "agent", "source_id", "received_at"};
+        sqlite3_stmt* st = nullptr;
+        CHECK(sqlite3_prepare_v2(raw,
+            "SELECT name FROM pragma_table_info('messages') ORDER BY cid",
+            -1, &st, nullptr) == SQLITE_OK);
+        std::vector<std::string> got;
+        while (sqlite3_step(st) == SQLITE_ROW)
+            got.push_back(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)));
+        sqlite3_finalize(st);
+        if (got != want) {
+            auto joined = [](const std::vector<std::string>& v) {
+                std::string s;
+                for (const auto& e : v) { if (!s.empty()) s += ", "; s += e; }
+                return s;
+            };
+            std::println("    messages columns are ({}), want ({})", joined(got), joined(want));
+        }
+        CHECK(got == want);
+    }
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+                             "AND name LIKE '%messages%'") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' "
+                             "AND name = 'messages_view'") == 0);
+    CHECK(p1_scalar_text(raw, "SELECT value FROM settings WHERE key = 'db_version'") == "0.17");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Open an existing DB twice: the second open changes nothing — the
+// sqlite_master sql for `messages` is byte-identical — and raises no
+// error; db_version is still exactly "0.17".
+void x44_test_messages_reopen_idempotent(ragger::Embedder& emb) {
+    std::println("  x44_test_messages_reopen_idempotent...");
+    cleanup();
+    std::string sql_first;
+    {
+        ragger::sqlite::Backend db(emb, TEMP_DB);
+        sqlite3* raw = p1_open_raw();
+        sql_first = p1_scalar_text(raw, "SELECT sql FROM sqlite_master "
+                                        "WHERE type = 'table' AND name = 'messages'");
+        sqlite3_close(raw);
+        db.close();
+    }
+    {
+        ragger::sqlite::Backend db(emb, TEMP_DB);  // second open must not error
+        sqlite3* raw = p1_open_raw();
+        CHECK(p1_scalar_text(raw, "SELECT sql FROM sqlite_master "
+                                  "WHERE type = 'table' AND name = 'messages'") == sql_first);
+        CHECK(p1_scalar_text(raw, "SELECT value FROM settings WHERE key = 'db_version'") == "0.17");
+        sqlite3_close(raw);
+        db.close();
+    }
+    cleanup();
+}
+
+// A DB whose `messages` table was dropped, reopened: the gate recreates
+// it (the additive CREATE IF NOT EXISTS runs on every open); db_version
+// is still exactly "0.17".
+void x44_test_messages_recreated_after_drop(ragger::Embedder& emb) {
+    std::println("  x44_test_messages_recreated_after_drop...");
+    cleanup();
+    { ragger::sqlite::Backend db(emb, TEMP_DB); db.close(); }
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, "DROP TABLE messages", nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+                                 "AND name = 'messages'") == 0);
+        sqlite3_close(raw);
+    }
+    {
+        ragger::sqlite::Backend db(emb, TEMP_DB);  // gate recreates the table
+        sqlite3* raw = p1_open_raw();
+        CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' "
+                                 "AND name = 'messages'") == 1);
+        CHECK(p1_scalar_text(raw, "SELECT value FROM settings WHERE key = 'db_version'") == "0.17");
+        sqlite3_close(raw);
+        db.close();
+    }
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -9540,6 +9643,11 @@ int main() {
     x16_t4_startup_warns_on_stale_flag(emb);
 
     test_splice_turn_text(emb);   // import repair: grow, never rewrite
+
+    // X44: the messages staging table, created by the launch gate.
+    x44_test_messages_fresh_schema(emb);
+    x44_test_messages_reopen_idempotent(emb);
+    x44_test_messages_recreated_after_drop(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

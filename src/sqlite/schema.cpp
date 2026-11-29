@@ -498,6 +498,12 @@ std::string setting_or(Impl& self, const char* key, const char* fallback);
         exec(ddl::if_not_exists(ddl::knowledge_document_evidence()));
         exec(ddl::if_not_exists(ddl::knowledge_document_evidence_indexes()));
 
+        // messages (X44) — staging area for the message workspace / turn
+        // assembly. Additive like knowledge: created on every open, never
+        // rebuilt, no index, no view, no migration leg — kExpectedDbVersion
+        // stays "0.17". created_at/received_at are epoch milliseconds.
+        exec(ddl::if_not_exists(ddl::messages()));
+
         // episodes (PHASE5) — narrative segments. Created AFTER migrations
         // (like the evidence tables) so it never takes part in a rebuild
         // dance; the 0.16->0.17 leg creates and populates it itself (§2).

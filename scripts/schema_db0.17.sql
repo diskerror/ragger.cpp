@@ -277,6 +277,21 @@ CREATE INDEX idx_episodes_embedding_version ON episodes(embedding_version);
 CREATE UNIQUE INDEX idx_episodes_session_span_uniq
             ON episodes(session_id, span_start);
 
+-- X44: message staging area for the message workspace / turn assembly.
+-- created_at/received_at are epoch MILLISECONDS (a contract, not a type).
+-- Deliberately unindexed, no view (transient, never inspected as history).
+CREATE TABLE messages (
+                message_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id      INTEGER NOT NULL REFERENCES sessions(session_id),
+                role            TEXT    NOT NULL,
+                text            TEXT    NOT NULL,
+                created_at      INTEGER NOT NULL,
+                model_id        INTEGER REFERENCES models(model_id),
+                agent           TEXT,
+                source_id       TEXT,
+                received_at     INTEGER NOT NULL
+            );
+
 CREATE INDEX idx_turn_summaries_turn_id    ON turn_summaries(turn_id);
 
 CREATE INDEX idx_turn_summaries_session_id ON turn_summaries(session_id);
