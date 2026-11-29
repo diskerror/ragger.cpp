@@ -2,14 +2,14 @@
  * message_archive.h — append-only JSONL message archive (design doc §5).
  *
  * One JSON object per line, appended to a monthly file
- * `<dir>/YYYY-MM.jsonl`, written the moment a message arrives. The month is
+ * `<dir>/messages-YYYY-MM.jsonl`, written the moment a message arrives. The month is
  * chosen from the message's own `d` (epoch milliseconds) in LOCAL time.
  *
  * This class is pure file I/O: it knows nothing about SQLite, the backend,
  * or turns. That is what makes it cheap to test. Rotation/compression of
  * finished months lives here too (X50, rotate()); append never rewrites a
- * `.gz` — a late message for an already-compressed month simply reopens the
- * plain `YYYY-MM.jsonl` beside it, and the next rotate() merges them.
+ * a late message for an already-compressed month simply reopens the
+ * plain `messages-YYYY-MM.jsonl` beside it, and the next rotate() merges them.
  *
  * Failure policy (rule 11): append() never throws. On any failure it logs
  * at warning level and returns false; capture must never be lost because
@@ -54,20 +54,32 @@ int64_t epoch_ms_from_seconds(int64_t seconds);
 /// (1764300123999 -> 1764300123).
 int64_t epoch_seconds_from_ms(int64_t ms);
 
+/// X53: the archive directory's name under the ragger base — `<base>/history`
+/// (the `history/` directory leaves room for other record types later; each
+/// file's `messages-` prefix names its type). ONE constant so the three
+/// construction sites (src/sqlite/write.cpp, src/server.cpp) and the tests
+/// cannot disagree.
+inline constexpr const char* kArchiveDirName = "history";
+
+/// Full archive directory for the current base: <base>/history. The three
+/// production construction sites all build it here, so they cannot drift.
+std::filesystem::path message_archive_dir();
+
 class MessageArchive {
 public:
-    /// `dir` is <base>/messages; it is created on first append if missing,
-    /// including parents.
+    /// `dir` is <base>/history (see kArchiveDirName / message_archive_dir());
+    /// it is created on first append if missing, including parents.
     explicit MessageArchive(std::filesystem::path dir);
 
     /// Append one record as a single compact JSONL line, flushed. Returns
     /// false (and logs a warning) on any failure. Never throws.
     bool append(const ArchiveMessage& m) noexcept;
 
-    /// X50: rotate finished months. For every `YYYY-MM.jsonl` in the
-    /// directory whose month is strictly earlier than the month of
+    /// X50: rotate finished months. For every `messages-YYYY-MM.jsonl` in
+    /// the directory whose month is strictly earlier than the month of
     /// `now_ms` (local time — the same zone append() uses), write
-    /// `YYYY-MM.jsonl.gz` at gzip level 9, then VERIFY before deleting:
+    /// `messages-YYYY-MM.jsonl.gz` at gzip level 9, then VERIFY before
+    /// deleting:
     /// decompress the `.gz` and compare byte count and a content hash
     /// against the original. Only on an exact match is the plain file
     /// deleted. On any mismatch or error both files are kept, nothing is

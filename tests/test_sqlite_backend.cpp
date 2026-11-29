@@ -9587,7 +9587,7 @@ void x46_test_archive_unwritable(ragger::Embedder& emb) {
     std::println("  x46_test_archive_unwritable...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    const fs::path dir = fs::path(ragger::ragger_base_dir()) / "messages";
+    const fs::path dir = fs::path(ragger::ragger_base_dir()) / ragger::kArchiveDirName;
     std::error_code ec;
     fs::create_directories(dir, ec);
     CHECK(!ec);
@@ -10400,7 +10400,7 @@ void x49_test_no_staged_messages(ragger::Embedder& emb) {
 // The scratch base's archive dir is shared by the whole binary (X46 wrote
 // there too), so each x51 case starts from an empty one.
 static void x51_clear_archive() {
-    const fs::path dir = fs::path(ragger::ragger_base_dir()) / "messages";
+    const fs::path dir = fs::path(ragger::ragger_base_dir()) / ragger::kArchiveDirName;
     std::error_code ec;
     if (fs::is_directory(dir, ec))
         for (const auto& e : fs::directory_iterator(dir))
@@ -10414,8 +10414,8 @@ static fs::path x51_month_file(int64_t epoch_seconds) {
     std::tm tmv{};
     localtime_r(&t, &tmv);
     char buf[24];
-    std::snprintf(buf, sizeof buf, "%04d-%02d.jsonl", tmv.tm_year + 1900, tmv.tm_mon + 1);
-    return fs::path(ragger::ragger_base_dir()) / "messages" / buf;
+    std::snprintf(buf, sizeof buf, "messages-%04d-%02d.jsonl", tmv.tm_year + 1900, tmv.tm_mon + 1);
+    return fs::path(ragger::ragger_base_dir()) / ragger::kArchiveDirName / buf;
 }
 
 // Lines of an archive file; missing file -> empty (the count IS the
@@ -10542,7 +10542,7 @@ void x51_test_archive_unwritable(ragger::Embedder& emb) {
     std::println("  x51_test_archive_unwritable...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    const fs::path dir = fs::path(ragger::ragger_base_dir()) / "messages";
+    const fs::path dir = fs::path(ragger::ragger_base_dir()) / ragger::kArchiveDirName;
     std::error_code ec;
     fs::create_directories(dir, ec);
     CHECK(!ec);

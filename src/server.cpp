@@ -280,8 +280,7 @@ struct Server::Impl {
         //     deleted; design §5). Background work on a few hundred KB —
         //     rotate() logs its own errors and a later tick retries.
         try {
-            MessageArchive archive(std::filesystem::path(ragger_base_dir()) /
-                                   "messages");
+            MessageArchive archive(message_archive_dir());
             const int rotated = archive.rotate(now_ms);
             if (rotated > 0) {
                 Diskerror::Logger::info(std::format(

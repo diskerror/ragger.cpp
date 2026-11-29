@@ -11,6 +11,7 @@
 
 #include "Logger.h"
 #include "nlohmann_json.hpp"
+#include "util/fs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -20,6 +21,25 @@
 #include <zlib.h>
 
 namespace ragger {
+
+namespace {
+
+/// X53 file naming: month files are `messages-YYYY-MM.jsonl`, rotated to
+/// `messages-YYYY-MM.jsonl.gz`. The prefix names the record type — the
+/// history/ directory may hold other record types later. The rotate()
+/// recognizer derives every length from these constants; no magic numbers.
+constexpr const char* kFilePrefix = "messages-";
+constexpr const char* kFileSuffix = ".jsonl";
+constexpr size_t kMonthLen = 7;  // "YYYY-MM"
+constexpr size_t kPrefixLen = std::char_traits<char>::length(kFilePrefix);
+constexpr size_t kSuffixLen = std::char_traits<char>::length(kFileSuffix);
+
+} // namespace
+
+/// The one archive directory (see header): <base>/history.
+std::filesystem::path message_archive_dir() {
+    return std::filesystem::path(ragger_base_dir()) / kArchiveDirName;
+}
 
 // --- role/party mapping (the single home; see header) ----------------------
 
@@ -60,7 +80,8 @@ bool MessageArchive::append(const ArchiveMessage& m) noexcept {
         // Month file from the message's own `d`, in LOCAL time — the same
         // zone the rest of Ragger renders dates in (util/time.h). A month
         // already rotated to .gz is never touched: we always open the plain
-        // YYYY-MM.jsonl, creating it beside the .gz if needed (X50 merges).
+        // messages-YYYY-MM.jsonl, creating it beside the .gz if needed
+        // (X50 merges).
         const std::time_t sec =
             static_cast<std::time_t>(epoch_seconds_from_ms(m.d_ms));
         std::tm tm_local{};
@@ -78,7 +99,7 @@ bool MessageArchive::append(const ArchiveMessage& m) noexcept {
             return false;
         }
         const std::filesystem::path file =
-            dir_ / (std::string(month) + ".jsonl");
+            dir_ / (std::string(kFilePrefix) + month + kFileSuffix);
 
         // ordered_json keeps the contract's key order (p t m s d a r i);
         // plain nlohmann::json would sort them alphabetically.
@@ -200,8 +221,9 @@ bool gz_verified(const std::filesystem::path& gz_path, const std::string& expect
 /// replaced by a verified .gz and removed. On any mismatch or error: keep
 /// both files, delete nothing, log at error level — a later tick retries.
 bool rotate_month(const std::filesystem::path& dir, const std::string& month) {
-    const std::filesystem::path plain = dir / (month + ".jsonl");
-    const std::filesystem::path gz = dir / (month + ".jsonl.gz");
+    const std::filesystem::path plain =
+        dir / (std::string(kFilePrefix) + month + kFileSuffix);
+    const std::filesystem::path gz = plain.string() + ".gz";
 
     std::string original;
     if (!read_all(plain, original)) {
@@ -324,9 +346,17 @@ int MessageArchive::rotate(int64_t now_ms) noexcept {
         for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
             if (!entry.is_regular_file()) continue;
             const std::string name = entry.path().filename().string();
-            // "YYYY-MM.jsonl" = 7 + 6 characters.
-            if (name.size() != 13 || name.compare(7, 6, ".jsonl") != 0) continue;
-            const std::string month = name.substr(0, 7);
+            // X53 recognizer: a month file is exactly `messages-YYYY-MM.jsonl`
+            // — the prefix constant, a 7-char "YYYY-MM" month, the suffix
+            // constant, nothing else. Every length derives from the naming
+            // constants above. Anything else in the directory (a future
+            // `something-else-2026-10.jsonl`, an old bare-month name, a
+            // `.gz`) is ignored: never compressed, never deleted.
+            if (name.size() != kPrefixLen + kMonthLen + kSuffixLen) continue;
+            if (name.compare(0, kPrefixLen, kFilePrefix) != 0) continue;
+            if (name.compare(kPrefixLen + kMonthLen, kSuffixLen, kFileSuffix) != 0)
+                continue;
+            const std::string month = name.substr(kPrefixLen, kMonthLen);
             if (!is_month_key(month)) continue;
             // Strictly earlier than the current month; ISO "YYYY-MM" strings
             // compare correctly lexicographically. The current (and any

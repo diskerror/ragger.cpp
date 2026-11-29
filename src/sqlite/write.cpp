@@ -579,7 +579,7 @@ static std::string tags_from_metadata(const json& metadata) {
             rec.session_guid = session_guid;
             rec.d_ms         = epoch_ms_from_seconds(d_seconds);
             rec.r            = 0;
-            MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
+            MessageArchive(message_archive_dir()).append(rec);
         };
 
         // Same-exchange handling (PHASE9B step 10). Only the FINAL assistant
@@ -805,7 +805,7 @@ static std::string tags_from_metadata(const json& metadata) {
             rec.agent        = agent;
             rec.r            = 0;
             rec.source_id    = source_id;
-            MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
+            MessageArchive(message_archive_dir()).append(rec);
         };
 
         // X48 close trigger (fixes X47's settle-based one, per Hal's review):
