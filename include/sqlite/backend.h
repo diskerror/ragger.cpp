@@ -71,6 +71,9 @@ public:
     /// X47: settle-timer assembly + idle close of staged message groups.
     /// See StorageBackend::assemble_settled_groups for the contract.
     int assemble_settled_groups(int64_t now_ms) override;
+    /// X49: close one session's open group immediately (compaction trigger).
+    /// See StorageBackend::close_session_group for the contract.
+    int close_session_group(const std::string& session_guid) override;
     std::vector<TurnRecord> turns_by_session(
         const std::string& session_guid) override;
     bool finalize_turn(int turn_id,

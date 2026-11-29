@@ -162,6 +162,21 @@ public:
     /// rebuilt. Called from the housekeeping tick.
     virtual int assemble_settled_groups(int64_t now_ms) = 0;
 
+    /// X49: close ONE session's open group immediately — the compaction
+    /// trigger (design §4). A host asking for compaction has certainly
+    /// finished the turn: this is the only definite end-of-turn signal, and
+    /// it overrides the 60 s settle. Resolve `session_guid` to its session
+    /// row WITHOUT creating one (an unknown session has nothing staged); if
+    /// it exists, assemble its staged `messages` group regardless of age and
+    /// delete the staged rows, in one transaction (the same unit
+    /// assemble_one_group uses). A group with no assistant message assembles
+    /// with empty assistant_text; nothing staged is a no-op. Only this
+    /// session's rows are touched — other sessions are untouched. Returns the
+    /// number of turns written or rebuilt (0 when nothing was staged). May
+    /// throw on a write failure; the caller (build_context) guards it so a
+    /// failed close never fails the compaction (rule 11).
+    virtual int close_session_group(const std::string& session_guid) = 0;
+
     /// All raw turns belonging to a session GUID, oldest first. Empty if the
     /// session is unknown. Grouping primitive for context building.
     virtual std::vector<TurnRecord> turns_by_session(

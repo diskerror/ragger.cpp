@@ -79,6 +79,13 @@ int Backend::assemble_settled_groups(int64_t now_ms) {
     return pImpl->assemble_settled_groups(now_ms);
 }
 
+// X49: close one session's open group immediately (compaction trigger;
+// see storage_backend.h).
+int Backend::close_session_group(const std::string& session_guid) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->close_session_group(session_guid);
+}
+
 std::vector<TurnRecord> Backend::turns_by_session(
         const std::string& session_guid) {
     std::lock_guard<std::mutex> lk(pImpl->mu);

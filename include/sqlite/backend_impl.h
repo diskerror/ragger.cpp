@@ -527,6 +527,14 @@ struct Backend::Impl {
     // the whole unit back so the staged rows survive for a retry.
     int assemble_one_group(int session_id, bool close_group);
 
+    // X49: close one session's open group immediately (the compaction
+    // trigger). Resolve the GUID WITHOUT creating a session row; if it
+    // exists, assemble its staged group regardless of age and delete the
+    // staged rows (assemble_one_group with close_group=true). Unknown
+    // session or nothing staged -> 0. Throws on a write failure; the caller
+    // guards it (rule 11).
+    int close_session_group(const std::string& session_guid);
+
     // X48 close trigger (store_message), replacing X47's settle check: the
     // turn boundary is the staged group's newest ASSISTANT message's
     // created_at vs the arriving user message's created_at

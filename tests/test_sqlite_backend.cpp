@@ -12,6 +12,7 @@
 #include "inference.h"
 #include "Logger.h"
 #include "sqlite/backend.h"
+#include "memory.h"
 #include "store_kind.h"
 #include "sqlite/status.h"
 #include "sqlite/tables.h"
@@ -10282,6 +10283,106 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X49: a compaction request closes the session's open group. A host
+// asking for compaction (build_context) has certainly finished the turn —
+// the only definite end-of-turn signal. Before the layers are gathered,
+// build_context closes that session's staged group: assemble it (ignoring
+// the 60 s settle) and delete the staged rows. Only the requested
+// session's group is closed; a failure must not fail the payload (rule 11).
+// These tests drive the real entry point (ragger::build_context) so the
+// wiring is pinned, not just the close primitive.
+// -----------------------------------------------------------------------
+
+// Session with a freshly staged (unsettled — seconds old, far under the
+// 60 s settle) group, compaction requested: the turn is assembled despite
+// the settle and the staged rows are gone.
+void x49_test_compaction_closes_open_group(ragger::Embedder& emb) {
+    std::println("  x49_test_compaction_closes_open_group...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string guid = "guid-x49-close";
+    // received_at is Ragger's own clock (now): the group is unsettled, so a
+    // housekeeping tick would NOT assemble it. Only the compaction close can.
+    mem.store_message("user", "hello", guid);
+    mem.store_message("assistant", "reply", guid);
+    const auto ctx = ragger::build_context(mem, guid, "");
+    CHECK(ctx.enabled);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "hello");
+    CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "reply");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);  // closed
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Another session's group is still staged, untouched.
+void x49_test_other_session_untouched(ragger::Embedder& emb) {
+    std::println("  x49_test_other_session_untouched...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    mem.store_message("user", "A-q", "guid-x49-A");
+    mem.store_message("assistant", "A-a", "guid-x49-A");
+    mem.store_message("user", "B-q", "guid-x49-B");
+    mem.store_message("assistant", "B-a", "guid-x49-B");
+    const auto ctx = ragger::build_context(mem, "guid-x49-A", "");
+    CHECK(ctx.enabled);
+    sqlite3* raw = p1_open_raw();
+    // A closed: turn written, staged rows gone.
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns t JOIN sessions s "
+                              "ON s.session_id = t.session_id WHERE s.guid = 'guid-x49-A'") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages m JOIN sessions s "
+                              "ON s.session_id = m.session_id WHERE s.guid = 'guid-x49-A'") == 0);
+    // B untouched: still staged, no turn.
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns t JOIN sessions s "
+                              "ON s.session_id = t.session_id WHERE s.guid = 'guid-x49-B'") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages m JOIN sessions s "
+                              "ON s.session_id = m.session_id WHERE s.guid = 'guid-x49-B'") == 2);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Group with no assistant message: assembled with empty assistant_text,
+// rows gone (compaction closes immediately, no waiting for a reply).
+void x49_test_no_assistant_assembled_empty(ragger::Embedder& emb) {
+    std::println("  x49_test_no_assistant_assembled_empty...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string guid = "guid-x49-noa";
+    mem.store_message("user", "only-user", guid);
+    const auto ctx = ragger::build_context(mem, guid, "");
+    CHECK(ctx.enabled);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);  // closed
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// No staged messages at all: no error, payload built normally.
+void x49_test_no_staged_messages(ragger::Embedder& emb) {
+    std::println("  x49_test_no_staged_messages...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const auto ctx = ragger::build_context(mem, "guid-x49-empty", "");
+    CHECK(ctx.enabled);   // payload built, no throw
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);
+    sqlite3_close(raw);
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -10495,6 +10596,12 @@ int main() {
     x48_test_rebuild_embedding_queued(emb);
     x48_test_after_close_splices(emb);
     x48_test_identical_rebuild_no_churn(emb);
+
+    // X49: a compaction request closes the session's open group.
+    x49_test_compaction_closes_open_group(emb);
+    x49_test_other_session_untouched(emb);
+    x49_test_no_assistant_assembled_empty(emb);
+    x49_test_no_staged_messages(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

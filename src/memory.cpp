@@ -875,6 +875,24 @@ SessionContext build_context(RaggerMemory& memory,
     auto* backend = memory.backend();
     if (!backend) return out;
 
+    // X49: a compaction request is the only definite end-of-turn signal
+    // Ragger gets (design §4). Close this session's open group BEFORE the
+    // layers are gathered, so the just-closed turn can appear in the
+    // payload: assemble it ignoring the 60 s settle, and delete the staged
+    // rows. Only the requested session's group is closed. Rule 11: a failure
+    // to close must not fail the compaction — log and build the payload
+    // anyway. NOTE (deviation): there is no separate compaction entry point
+    // in the code — a compaction request IS a build_context() call (the
+    // `build_context` MCP tool / GET /session/<id>), indistinguishable from
+    // any other read, so the close applies to every build_context() call.
+    try {
+        backend->close_session_group(session_id);
+    } catch (const std::exception& e) {
+        Diskerror::Logger::warn(std::format(
+            "build_context: close_session_group failed for session {}: {}; "
+            "building the payload anyway", session_id, e.what()));
+    }
+
     // The walk: turns + turn summaries newest-first. raw_turn / turn_summary
     // layers consume from these in chronological order (newest popped
     // first). Other layers (session/project/decisions) pull recent rows

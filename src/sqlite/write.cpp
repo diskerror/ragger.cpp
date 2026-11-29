@@ -1135,6 +1135,25 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
+    // X49: the compaction close (design §4). A host asking for compaction has
+    // certainly finished the turn — the only definite end-of-turn signal — so
+    // this closes ONE session's staged group immediately, ignoring the 60 s
+    // settle and the 10-minute idle rule that gate the housekeeping tick. The
+    // GUID is resolved WITHOUT creating a session row (an unknown session has
+    // nothing staged); if it resolves, the group is assembled and its staged
+    // rows deleted in one transaction via assemble_one_group(close_group=true)
+    // — the same unit the settle tick and the X48 boundary trigger use, so a
+    // group with no assistant message assembles with empty assistant_text and
+    // nothing staged is a clean no-op (rows.empty() -> 0). Only this session's
+    // rows are touched. Throws on a write failure; build_context guards it.
+    int Backend::Impl::close_session_group(const std::string& session_guid) {
+        if (session_guid.empty()) return 0;
+        const auto sid = find_session(session_guid);   // resolve, do NOT create
+        if (!sid) return 0;                            // no such session -> nothing staged
+        return assemble_one_group(*sid, /*close_group=*/true);
+    }
+
+
     // Shared implementation for turn queries over a session GUID.
     // asc=true → oldest-first (ORDER BY turn_id ASC, no limit).
     // asc=false → newest-first (ORDER BY timestamp DESC, turn_id DESC) with optional limit.
