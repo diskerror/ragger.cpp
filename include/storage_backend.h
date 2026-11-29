@@ -659,16 +659,23 @@ public:
     /// Hybrid search across the four corpora: vector cosine blended with the
     /// custom terms-index keyword relevance. (The `collections` filter is
     /// currently a no-op; kept for API compat.)
+    /// X52: `exclude_session` is a session GUID; when non-empty, turn-summary
+    /// and episode rows belonging to that session are dropped from the
+    /// results. Documents and knowledge are global (no session) and never
+    /// excluded. Empty (the default) excludes nothing — CLI search and agent
+    /// tool calls outside a session pass nothing and see everything.
     virtual SearchResponse search(const std::string& query,
                                   int limit = 5,
                                   float min_score = 0.0f,
-                                  std::vector<std::string> collections = {}) = 0;
+                                  std::vector<std::string> collections = {},
+                                  const std::string& exclude_session = "") = 0;
 
     /// Text-only search using the custom text index (keyword + phonetic
     /// scoring, no embeddings). Used when embeddings are degraded (drift
-    /// mismatch).
+    /// mismatch at startup). X52: `exclude_session` behaves as in search().
     virtual SearchResponse search_text_only(const std::string& query,
-                                            int limit = 5) = 0;
+                                            int limit = 5,
+                                            const std::string& exclude_session = "") = 0;
 
     /// Number of stored memories.
     virtual int count() const = 0;

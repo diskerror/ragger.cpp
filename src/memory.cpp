@@ -354,15 +354,16 @@ bool RaggerMemory::update_turn_meta(int turn_id, const std::string& timestamp,
 SearchResponse RaggerMemory::search(const std::string& query,
                                     int limit,
                                     float min_score,
-                                    std::vector<std::string> collections) {
+                                    std::vector<std::string> collections,
+                                    const std::string& exclude_session) {
     // While a re-embed is in progress the vectors are being rewritten, so a
     // vector query would mix old/new spaces or hit half-updated rows. Fall
-    // back to text-only search (custom terms index) exactly like the
-    // degraded path below, rather than returning a stub record — callers
+    // back to text-only search (custom terms index) exactly like the degraded
+    // path below, rather than returning a stub record — callers
     // (MCP clients especially) get real, if unranked, results instead of a
     // single unusable row.
     if (is_reembedding() || repair_pending()) {
-        SearchResponse busy = backend_->search_text_only(query, limit);
+        SearchResponse busy = backend_->search_text_only(query, limit, exclude_session);
         if (!busy.timing.is_object()) busy.timing = json::object();
         busy.timing["reembedding"] = true;
         return busy;
@@ -372,9 +373,10 @@ SearchResponse RaggerMemory::search(const std::string& query,
     // unavailable but lookups still work. S20: one snapshot per call.
     auto emb = embedder_snapshot();
     if (embeddings_degraded_ || !emb->ready()) {
-        return backend_->search_text_only(query, limit);
+        return backend_->search_text_only(query, limit, exclude_session);
     }
-    SearchResponse resp = backend_->search(query, limit, min_score, std::move(collections));
+    SearchResponse resp = backend_->search(query, limit, min_score,
+                                           std::move(collections), exclude_session);
 #ifdef RAGGER_STATS
     if (stats_ && stats_->enabled()) {
         double elapsed = -1.0;
@@ -974,10 +976,16 @@ SessionContext build_context(RaggerMemory& memory,
                 break;
             }
             case LayerKind::GeneralSearch: {
-                // Session-AGNOSTIC relevance pass: surface the most relevant
-                // context from anywhere in the corpus (all summaries +
-                // documents) that earlier session-scoped layers did NOT
-                // already emit. "Insight by association."
+                // Relevance pass with the asking session EXCLUDED (X52, design
+                // §6): surface the most relevant context from anywhere else in
+                // the corpus (other sessions' summaries + documents +
+                // knowledge) that earlier session-scoped layers did NOT
+                // already emit. "Insight by association" — but the agent
+                // already has its own session's material via RawTurn /
+                // TurnSummary / Episode, so re-retrieving it here is noise.
+                // The exclusion is applied at THIS call site (the relevance
+                // pass), never in the shared session-scoped reads, so those
+                // layers keep returning the current session's material.
                 int wanted = layer.limit > 0 ? layer.limit : 5;
 
                 // Query = current session's latest user turn + up to the 2
@@ -996,7 +1004,7 @@ SessionContext build_context(RaggerMemory& memory,
                 // Over-fetch so that after dedup we still have enough to emit
                 // `wanted` survivors. K is a small buffer.
                 const int K = 8;
-                auto resp = memory.search(query, wanted + K, 0.0f, {});
+                auto resp = memory.search(query, wanted + K, 0.0f, {}, session_id);
 
                 // Collect survivors best-first. Dedup against text already
                 // pushed by earlier layers into `rev`.

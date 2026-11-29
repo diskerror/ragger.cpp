@@ -361,15 +361,18 @@ Backend::episodes_by_session_desc(
 
 SearchResponse Backend::search(const std::string& query, int limit,
                                      float min_score,
-                                     std::vector<std::string> collections) {
+                                     std::vector<std::string> collections,
+                                     const std::string& exclude_session) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
-    return pImpl->search(query, limit, min_score, std::move(collections));
+    return pImpl->search(query, limit, min_score, std::move(collections),
+                         exclude_session);
 }
 
 SearchResponse Backend::search_text_only(const std::string& query,
-                                               int limit) {
+                                               int limit,
+                                               const std::string& exclude_session) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
-    return pImpl->search_text_only(query, limit);
+    return pImpl->search_text_only(query, limit, exclude_session);
 }
 
 int Backend::count() const { std::lock_guard<std::mutex> lk(pImpl->mu); return pImpl->count(); }

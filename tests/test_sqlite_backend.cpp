@@ -10603,6 +10603,180 @@ void x51_test_finalize_writes_agent_line(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X52: general lookups exclude the current session (design §6). The
+// relevance / general_search layer must stop returning material from the
+// session that is asking; the session-scoped layers (raw_turn, turn_summary,
+// episode) keep returning it — excluding those would gut compaction. A
+// request with no session excludes nothing. Tests drive the real
+// build_context entry point and inspect chunks by kind.
+// -----------------------------------------------------------------------
+
+// Seed `guid` with `n` turns, each finalized with a distinct turn summary
+// that contains the rare token `token`. Returns the summary texts (oldest
+// first). Turn timestamps increase with i, so the highest i is newest.
+static std::vector<std::string> x52_seed_summaries(ragger::RaggerMemory& mem,
+                                                   const std::string& guid,
+                                                   int n, const std::string& token) {
+    std::vector<std::string> texts;
+    for (int i = 0; i < n; ++i) {
+        char ts[32];
+        std::snprintf(ts, sizeof ts, "2026-06-01 %02d:%02d:00", 8 + i / 60, i % 60);
+        const std::string user = token + " question " + guid + " " + std::to_string(i);
+        const int t = mem.store_turn(user, "answer " + std::to_string(i),
+                                     "test-model", false, guid, ts);
+        CHECK(t > 0);
+        const std::string sum = token + " summary " + guid + " number " + std::to_string(i);
+        CHECK(mem.backend()->finalize_turn_summary(t, sum, "summarizer-model"));
+        texts.push_back(sum);
+    }
+    return texts;
+}
+
+static std::vector<std::string> x52_chunks_of(const ragger::SessionContext& ctx,
+                                              const std::string& kind) {
+    std::vector<std::string> out;
+    for (const auto& c : ctx.chunks)
+        if (c.kind == kind) out.push_back(c.text);
+    return out;
+}
+static bool x52_any_has(const std::vector<std::string>& hay, const std::string& needle) {
+    for (const auto& h : hay) if (h.find(needle) != std::string::npos) return true;
+    return false;
+}
+static bool x52_any_result_has(const std::vector<ragger::SearchResult>& rs,
+                               const std::string& needle) {
+    for (const auto& r : rs) if (r.text.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+// Two sessions each hold a strongly matching turn summary. Building context
+// for A: the relevance layer returns B's summary and never A's own.
+void x52_test_relevance_excludes_asking_session(ragger::Embedder& emb) {
+    std::println("  x52_test_relevance_excludes_asking_session...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string A = "guid-x52-rel-A", B = "guid-x52-rel-B";
+    // A carries 6 summaries so several are NOT emitted by the session-scoped
+    // layers; without the exclusion at least one would leak into the
+    // relevance pass.
+    auto a_sums = x52_seed_summaries(mem, A, 6, "QUANTUMFLUX");
+    auto b_sums = x52_seed_summaries(mem, B, 1, "QUANTUMFLUX");
+    const auto ctx = ragger::build_context(mem, A, "");
+    CHECK(ctx.enabled);
+    const auto gs = x52_chunks_of(ctx, "general_search");
+    // B's own summary surfaces in the relevance layer.
+    CHECK(x52_any_has(gs, b_sums[0]));
+    // None of A's summaries appear in the relevance layer.
+    for (const auto& s : a_sums)
+        CHECK(!x52_any_has(gs, s));
+    cleanup();
+}
+
+// Same setup: the session-scoped layers still return A's own material.
+void x52_test_session_scoped_layers_keep_own(ragger::Embedder& emb) {
+    std::println("  x52_test_session_scoped_layers_keep_own...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string A = "guid-x52-sc-A", B = "guid-x52-sc-B";
+    auto a_sums = x52_seed_summaries(mem, A, 6, "QUANTUMFLUX");
+    x52_seed_summaries(mem, B, 1, "QUANTUMFLUX");
+    const auto ctx = ragger::build_context(mem, A, "");
+    CHECK(ctx.enabled);
+    // TurnSummary layer still returns A's own summaries.
+    const auto ts = x52_chunks_of(ctx, "turn_summary");
+    bool any_a_summary = false;
+    for (const auto& s : a_sums) if (x52_any_has(ts, s)) { any_a_summary = true; break; }
+    CHECK(any_a_summary);
+    // RawTurn layer still returns A's own turns.
+    const auto rt = x52_chunks_of(ctx, "raw_turn");
+    CHECK(x52_any_has(rt, "QUANTUMFLUX question " + A));
+    cleanup();
+}
+
+// Same idea for the episode layer: A's episodes still surface for A.
+void x52_test_episode_layer_keeps_own(ragger::Embedder& emb) {
+    std::println("  x52_test_episode_layer_keeps_own...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string A = "guid-x52-ep-A";
+    std::vector<int> member_ids;
+    for (int i = 0; i < 3; ++i) {
+        char ts[32];
+        std::snprintf(ts, sizeof ts, "2026-06-01 %02d:00:00", 10 + i);
+        const int t = mem.store_turn("ep q " + std::to_string(i), "ep a",
+                                     "test-model", false, A, ts);
+        CHECK(mem.backend()->finalize_turn_summary(
+            t, "ep summary " + std::to_string(i), "summarizer-model"));
+        sqlite3* raw = p1_open_raw();
+        member_ids.push_back(static_cast<int>(p1_scalar_int(
+            raw, "SELECT turn_summary_id FROM turn_summaries WHERE turn_id = "
+                 + std::to_string(t))));
+        sqlite3_close(raw);
+    }
+    ragger::EpisodeClose ec;
+    ec.text = "X52 EPISODE ALPHA";
+    ec.model_name = "summarizer-model";
+    ec.session_guid = A;
+    ec.span_start = p5_epoch("2026-06-01 09:00:00");
+    ec.span_end   = p5_epoch("2026-06-01 13:00:00");
+    ec.member_turn_summary_ids = member_ids;
+    CHECK(mem.backend()->store_episode_close(ec) > 0);
+    const auto ctx = ragger::build_context(mem, A, "");
+    CHECK(ctx.enabled);
+    const auto ep = x52_chunks_of(ctx, "episode");
+    CHECK(x52_any_has(ep, "X52 EPISODE ALPHA"));
+    cleanup();
+}
+
+// Compaction recipe end to end for A: the payload is non-empty and still
+// contains A's own summaries — the regression this step must not cause.
+void x52_test_compaction_recipe_nonempty(ragger::Embedder& emb) {
+    std::println("  x52_test_compaction_recipe_nonempty...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string A = "guid-x52-comp-A";
+    auto a_sums = x52_seed_summaries(mem, A, 3, "COMPACTTOKEN");
+    const auto ctx = ragger::build_context(mem, A, "");
+    CHECK(ctx.enabled);
+    CHECK(!ctx.chunks.empty());
+    bool found_own = false;
+    for (const auto& c : ctx.chunks)
+        for (const auto& s : a_sums)
+            if (c.text.find(s) != std::string::npos) found_own = true;
+    CHECK(found_own);
+    cleanup();
+}
+
+// A search with no session id excludes nothing; passing one drops that
+// session's summaries but keeps the other's.
+void x52_test_search_no_session_excludes_nothing(ragger::Embedder& emb) {
+    std::println("  x52_test_search_no_session_excludes_nothing...");
+    cleanup();
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string A = "guid-x52-srch-A", B = "guid-x52-srch-B";
+    auto a_sums = x52_seed_summaries(mem, A, 1, "SEARCHTOKEN");
+    auto b_sums = x52_seed_summaries(mem, B, 1, "SEARCHTOKEN");
+    const std::string q = "SEARCHTOKEN";
+    // No session → both sessions' summaries present.
+    auto all = mem.search(q, 10, 0.0f, {});
+    CHECK(x52_any_result_has(all.results, a_sums[0]));
+    CHECK(x52_any_result_has(all.results, b_sums[0]));
+    // Excluding A → A's summary gone, B's kept.
+    auto excl = mem.search(q, 10, 0.0f, {}, A);
+    CHECK(!x52_any_result_has(excl.results, a_sums[0]));
+    CHECK(x52_any_result_has(excl.results, b_sums[0]));
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -10830,6 +11004,13 @@ int main() {
     x51_test_no_staged_rows(emb);
     x51_test_archive_unwritable(emb);
     x51_test_finalize_writes_agent_line(emb);
+
+    // X52: general lookups exclude the current session.
+    x52_test_relevance_excludes_asking_session(emb);
+    x52_test_session_scoped_layers_keep_own(emb);
+    x52_test_episode_layer_keeps_own(emb);
+    x52_test_compaction_recipe_nonempty(emb);
+    x52_test_search_no_session_excludes_nothing(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

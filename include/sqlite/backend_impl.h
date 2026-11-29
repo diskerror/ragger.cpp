@@ -838,12 +838,14 @@ struct Backend::Impl {
     // "knowledge" or "document" so callers can tell the corpora apart.
     SearchResponse search(const std::string& query, int limit,
                           float min_score,
-                          std::vector<std::string> /*collections*/);
+                          std::vector<std::string> /*collections*/,
+                          const std::string& exclude_session);
 
     // Text-only search: text-index keyword + phonetic scoring across all four
     // corpora. No embedding caches, no embedder call. Used when embeddings
     // are degraded (drift mismatch at startup).
-    SearchResponse search_text_only(const std::string& query, int limit);
+    SearchResponse search_text_only(const std::string& query, int limit,
+                                    const std::string& exclude_session);
 
     // ---- shared corpus scoring (LR S74) ---------------------------------
     // Blend one hybrid corpus (every row, unsorted): raw cosine + text-index
@@ -864,10 +866,14 @@ struct Backend::Impl {
                      bool use_kw = true);
     // Score one text corpus: text-index hits joined back to the row's text
     // + timestamp. Shared by search_text_only() and text_pools().
+    // X52: `session_col` names the corpus's integer session_id column (empty
+    // for session-less corpora); when `exclude_session_id` != 0 and
+    // `session_col` is set, rows of that session are filtered out in SQL.
     std::vector<SearchResult> text_score_corpus(
         const std::string& query, const char* table, const char* id_col,
         const char* text_col, const char* source_label, const char* ts_expr,
-        const std::string& extra_where, const char* from_clause);
+        const std::string& extra_where, const char* from_clause,
+        const char* session_col = "", int exclude_session_id = 0);
     // Text-only counterpart of hybrid_pools (degraded path, no embedder).
     std::map<std::string, std::vector<SearchResult>>
         text_pools(const std::string& query,

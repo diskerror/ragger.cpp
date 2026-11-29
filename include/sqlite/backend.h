@@ -196,15 +196,18 @@ public:
 
     /// Hybrid search across the four corpora: vector cosine blended with the
     /// custom terms-index keyword relevance. (`collections` is currently a
-    /// no-op; kept for API compat.)
+    /// no-op; kept for API compat.) X52: `exclude_session` drops that session's
+    /// turn-summary / episode rows; empty excludes nothing.
     SearchResponse search(const std::string& query,
                           int limit = 5,
                           float min_score = 0.0f,
-                          std::vector<std::string> collections = {}) override;
+                          std::vector<std::string> collections = {},
+                          const std::string& exclude_session = "") override;
 
     /// Text-only fallback: text-index keyword + phonetic scoring, no embeddings.
     SearchResponse search_text_only(const std::string& query,
-                                    int limit = 5) override;
+                                    int limit = 5,
+                                    const std::string& exclude_session = "") override;
 
     /// Number of stored memories.
     int count() const override;

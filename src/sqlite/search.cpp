@@ -103,9 +103,24 @@ namespace fs = std::filesystem;
 
     SearchResponse Backend::Impl::search(const std::string& query, int limit,
                           float min_score,
-                          std::vector<std::string> /*collections*/) {
+                          std::vector<std::string> /*collections*/,
+                          const std::string& exclude_session) {
         using clock = std::chrono::high_resolution_clock;
         auto t_start = clock::now();
+
+        // X52: resolve the asking session to its integer id once. When set,
+        // turn-summary / episode rows carrying that session_id are dropped
+        // below (documents and knowledge have no session and are never
+        // excluded). An unknown GUID resolves to nothing → excludes nothing.
+        const std::optional<int> excl_sid = exclude_session.empty()
+            ? std::optional<int>{}
+            : find_session(exclude_session);
+        auto excluded = [&](const SearchResult& r) {
+            if (!excl_sid) return false;
+            if (!r.metadata.contains("session_id")) return false;
+            const auto& s = r.metadata["session_id"];
+            return s.is_number_integer() && s.get<int>() == *excl_sid;
+        };
 
         ensure_doc_cache();
         ensure_knowledge_cache();
@@ -175,7 +190,7 @@ namespace fs = std::filesystem;
         std::vector<int> ranking;
         ranking.reserve(candidates.size());
         for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
-            if (candidates[i].score >= min_score)
+            if (candidates[i].score >= min_score && !excluded(candidates[i]))
                 ranking.push_back(i);
         }
         int total = static_cast<int>(ranking.size());
@@ -258,16 +273,26 @@ namespace fs = std::filesystem;
     std::vector<SearchResult> Backend::Impl::text_score_corpus(
             const std::string& query, const char* table, const char* id_col,
             const char* text_col, const char* source_label, const char* ts_expr,
-            const std::string& extra_where, const char* from_clause) {
+            const std::string& extra_where, const char* from_clause,
+            const char* session_col, int exclude_session_id) {
         std::vector<SearchResult> out;
         std::vector<TextScore> hits = text_index_->score_query(table, query);
         if (hits.empty()) return out;
 
+        // X52: when a session is excluded and this corpus has a session_id
+        // column, filter its rows out in SQL (extra_where never contains a
+        // `?`, so the exclude bind is always parameter #2).
+        const bool excl = session_col && session_col[0] && exclude_session_id != 0;
+        const std::string excl_clause =
+            excl ? std::string(" AND ") + session_col + " != ?" : std::string();
+
         for (const auto& hit : hits) {
             Stmt s(db, std::format(
-                "SELECT {}, {} FROM {} WHERE {} = ?{}",
-                text_col, ts_expr, from_clause ? from_clause : table, id_col, extra_where));
+                "SELECT {}, {} FROM {} WHERE {} = ?{}{}",
+                text_col, ts_expr, from_clause ? from_clause : table, id_col,
+                extra_where, excl_clause));
             s.bind(1, hit.id);
+            if (excl) s.bind(2, exclude_session_id);
             if (!s.step()) continue;
             std::string text = s.column_text(0);
             std::string ts   = s.column_text(1);
@@ -301,6 +326,9 @@ namespace fs = std::filesystem;
         // LR S75: corpora the OPT-IN agent layer scores but the flat quick
         // search (and the degraded all-corpora path) must never include.
         bool agent_only = false;
+        // X52: integer session_id column for session-scoped corpora (empty for
+        // global corpora). Used only by search_text_only's exclude path.
+        const char* session_col = "";
     };
     const std::vector<TextCorpusSpec>& text_corpora() {
         static const std::vector<TextCorpusSpec> kCorpora = [] {
@@ -328,11 +356,13 @@ namespace fs = std::filesystem;
             // inherits its source turn's timestamp in turn_datetime (the
             // (session_id, turn_datetime) pair is the join back to the turn).
             v.push_back({"turn_summary", "turn_summaries", "turn_summary_id", "text",
-                "datetime(turn_datetime,'unixepoch','localtime')", "", nullptr});
+                "datetime(turn_datetime,'unixepoch','localtime')", "", nullptr,
+                false, "session_id"});
             // Episodes (db 0.17). Marker rows (text='') are excluded here exactly
             // as ensure_episode_cache() excludes them from the vector corpus.
             v.push_back({"episode", "episodes", "episode_id", "text",
-                "datetime(span_end,'unixepoch','localtime')", " AND text != ''", nullptr});
+                "datetime(span_end,'unixepoch','localtime')", " AND text != ''", nullptr,
+                false, "session_id"});
             // LR S75: raw exchanges — opt-in agent layer only (never in the
             // flat search's all-corpora sweep). Same non-empty rule as the
             // vector loader.
@@ -360,17 +390,23 @@ namespace fs = std::filesystem;
     // Text-only search: text-index keyword + phonetic scoring across all four
     // corpora. No embedding caches, no embedder call. Used when embeddings
     // are degraded (drift mismatch at startup).
-    SearchResponse Backend::Impl::search_text_only(const std::string& query, int limit) {
+    SearchResponse Backend::Impl::search_text_only(const std::string& query, int limit,
+                                                   const std::string& exclude_session) {
         using clock = std::chrono::high_resolution_clock;
         auto t_start = clock::now();
 
         push_text_weights();
 
+        // X52: same session exclusion as search(), applied in SQL per corpus.
+        const int excl_id = exclude_session.empty()
+            ? 0 : find_session(exclude_session).value_or(0);
+
         std::vector<SearchResult> candidates;
         for (const auto& c : text_corpora()) {
             if (c.agent_only) continue;  // LR S75: opt-in layer, not in the sweep
             auto v = text_score_corpus(query, c.table, c.id_col, c.text_col,
-                                       c.source, c.ts_expr, c.extra_where, c.from_clause);
+                                       c.source, c.ts_expr, c.extra_where, c.from_clause,
+                                       c.session_col, excl_id);
             candidates.insert(candidates.end(),
                               std::make_move_iterator(v.begin()),
                               std::make_move_iterator(v.end()));

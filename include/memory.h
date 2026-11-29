@@ -177,10 +177,14 @@ public:
     // PHASE8: update_text is gone (text is never rewritten in place).
 
     /// Search. Returns results from the single configured DB.
+    /// X52: `exclude_session` (a session GUID) drops that session's
+    /// turn-summary / episode rows from the relevance results; empty excludes
+    /// nothing. Forwarded to whichever backend path (hybrid or degraded) runs.
     SearchResponse search(const std::string& query,
                           int limit = 5,
                           float min_score = 0.0f,
-                          std::vector<std::string> collections = {});
+                          std::vector<std::string> collections = {},
+                          const std::string& exclude_session = "");
     /// Total count in the single DB.
     int  count() const;
 
