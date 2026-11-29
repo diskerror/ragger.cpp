@@ -5,6 +5,7 @@
 #include "build_info.h"
 #include "server.h"
 #include "memory.h"
+#include "message_archive.h"
 #include "mcp.h"
 #include "agent_api.h"
 #include "user_store.h"
@@ -253,6 +254,9 @@ struct Server::Impl {
     /// Run one housekeeping pass: catch up missing summaries, and backfill
     /// any NULL embeddings.
     void run_housekeeping() {
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+
         // 1. X47: assemble settled message groups into turns, and close
         //    groups idle for 10 minutes (design §4). Runs before the
         //    embedding backfill below so a freshly assembled turn is
@@ -260,8 +264,6 @@ struct Server::Impl {
         //    (rule 11): the backend guards each group; this wrapper is
         //    the belt for the sweep itself.
         try {
-            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
             const int assembled = memory.assemble_settled_groups(now_ms);
             if (assembled > 0) {
                 Diskerror::Logger::info(std::format(
@@ -271,6 +273,24 @@ struct Server::Impl {
         } catch (const std::exception& e) {
             Diskerror::Logger::warn(std::format(
                 "Housekeeping: message assembly failed: {}", e.what()));
+        }
+
+        // 1b. X50: rotate finished months of the message archive to
+        //     .jsonl.gz (gzip -9, verified before the plain file is
+        //     deleted; design §5). Background work on a few hundred KB —
+        //     rotate() logs its own errors and a later tick retries.
+        try {
+            MessageArchive archive(std::filesystem::path(ragger_base_dir()) /
+                                   "messages");
+            const int rotated = archive.rotate(now_ms);
+            if (rotated > 0) {
+                Diskerror::Logger::info(std::format(
+                    "Housekeeping: rotated {} message archive file(s) to .gz",
+                    rotated));
+            }
+        } catch (const std::exception& e) {
+            Diskerror::Logger::warn(std::format(
+                "Housekeeping: message archive rotation failed: {}", e.what()));
         }
 
         // 2. Catch up unsummarized turns.

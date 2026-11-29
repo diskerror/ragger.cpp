@@ -195,6 +195,11 @@ target_link_libraries(c_lib_utils INTERFACE
 find_package(CURL REQUIRED)
 
 # ---------------------------------------------------------------------------
+# zlib (X50: gzip -9 rotation of the message archive; see message_archive.cpp)
+# ---------------------------------------------------------------------------
+find_package(ZLIB REQUIRED)
+
+# ---------------------------------------------------------------------------
 # OpenSSL (for SHA-256 hashing in auth)
 # ---------------------------------------------------------------------------
 find_package(OpenSSL REQUIRED)
@@ -344,6 +349,7 @@ target_link_libraries(ragger_core PUBLIC
     CURL::libcurl
     OpenSSL::Crypto
     OpenSSL::SSL
+    ZLIB::ZLIB
 )
 
 # ---------------------------------------------------------------------------

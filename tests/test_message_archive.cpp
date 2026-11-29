@@ -19,6 +19,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <vector>
+#include <zlib.h>
 
 namespace fs = std::filesystem;
 using namespace ragger;
@@ -203,6 +204,191 @@ static void x45_two_months(const fs::path& base) {
     CHECK(x45_lines(dir / "2026-02.jsonl").size() == 1);
 }
 
+// --- X50: monthly rotation (gzip -9, verified before delete) ----------------
+
+/// "now" for the rotation tests: a fixed local instant in December 2026, so
+/// the current-month boundary is pinned regardless of the machine's clock.
+/// rotate() derives the current month from its now_ms argument, never from
+/// the wall clock.
+static int64_t x50_now_ms() { return x45_local_ms(2026, 12, 15); }
+
+/// Read a whole file (already have x45_read for plain files).
+
+/// Decompress a .gz fully; CHECKs the stream is valid (a corrupt CRC makes
+/// gzread return -1).
+static std::string x50_gunzip(const fs::path& p) {
+    gzFile f = gzopen(p.c_str(), "rb");
+    CHECK(f != nullptr);
+    std::string out;
+    char buf[4096];
+    int n = 0;
+    while ((n = gzread(f, buf, sizeof(buf))) > 0) out.append(buf, size_t(n));
+    CHECK(n == 0);  // -1 => corrupt stream or CRC mismatch
+    CHECK(gzclose(f) == Z_OK);
+    return out;
+}
+
+/// Write a .gz fixture (used to simulate an already-rotated month).
+static void x50_gzip_write(const fs::path& p, const std::string& data) {
+    gzFile f = gzopen(p.c_str(), "wb9");
+    CHECK(f != nullptr);
+    size_t off = 0;
+    while (off < data.size()) {
+        const int w = gzwrite(f, data.data() + off, unsigned(data.size() - off));
+        CHECK(w > 0);
+        off += size_t(w);
+    }
+    CHECK(gzclose(f) == Z_OK);
+}
+
+/// The corruption seam: flip one byte of the stored CRC32 (8 bytes before
+/// EOF) so the next decompression fails its integrity check.
+static void x50_corrupt_gz(const fs::path& p) {
+    const auto size = fs::file_size(p);
+    CHECK(size > 8);
+    std::fstream f(p, std::ios::binary | std::ios::in | std::ios::out);
+    CHECK(f.is_open());
+    f.seekp(std::streamoff(size - 8));
+    char c = 0;
+    f.read(&c, 1);
+    f.seekp(std::streamoff(size - 8));
+    f.put(static_cast<char>(c ^ 0x5A));
+    f.flush();
+}
+
+/// One previous-month file: .gz created, plain file gone, decompressed
+/// content byte-identical to the original. The current month's file is left
+/// alone by the same call.
+static void x50_rotate_previous_month(const fs::path& base) {
+    const fs::path dir = base / "rotate_prev" / "messages";
+    MessageArchive ar(dir);
+    CHECK(ar.append(x45_msg("user", "november line", x45_local_ms(2026, 11, 3))));
+    CHECK(ar.append(x45_msg("agent", "december line", x45_local_ms(2026, 12, 3))));
+    const std::string nov_plain = x45_read(dir / "2026-11.jsonl");
+
+    CHECK(ar.rotate(x50_now_ms()) == 1);
+
+    CHECK(!fs::exists(dir / "2026-11.jsonl"));
+    CHECK(fs::exists(dir / "2026-11.jsonl.gz"));
+    CHECK(x50_gunzip(dir / "2026-11.jsonl.gz") == nov_plain);
+    // Current month untouched, still plain.
+    CHECK(fs::exists(dir / "2026-12.jsonl"));
+    CHECK(!fs::exists(dir / "2026-12.jsonl.gz"));
+}
+
+/// Current month's file: untouched, still plain; rotate counts nothing.
+static void x50_current_month_untouched(const fs::path& base) {
+    const fs::path dir = base / "rotate_current" / "messages";
+    MessageArchive ar(dir);
+    CHECK(ar.append(x45_msg("user", "december", x45_local_ms(2026, 12, 10))));
+
+    CHECK(ar.rotate(x50_now_ms()) == 0);
+
+    CHECK(fs::exists(dir / "2026-12.jsonl"));
+    CHECK(!fs::exists(dir / "2026-12.jsonl.gz"));
+}
+
+/// Corrupt the .gz after writing, before verify (injected via the test hook):
+/// both files still present, nothing deleted, error logged, nothing counted.
+static void x50_corrupt_gz_kept(const fs::path& base) {
+    const fs::path dir = base / "rotate_corrupt" / "messages";
+    MessageArchive ar(dir);
+    CHECK(ar.append(x45_msg("user", "must survive", x45_local_ms(2026, 11, 20))));
+    const std::string nov_plain = x45_read(dir / "2026-11.jsonl");
+
+    const fs::path log_file = base / "x50_corrupt.log";
+    int rotated = -1;
+    {
+        Diskerror::Logger log(log_file.string(), "info");
+        MessageArchive::set_rotate_test_hook(
+            [](const fs::path& gz) { x50_corrupt_gz(gz); });
+        rotated = ar.rotate(x50_now_ms());
+        MessageArchive::set_rotate_test_hook(nullptr);
+    }
+
+    CHECK(rotated == 0);
+    CHECK(fs::exists(dir / "2026-11.jsonl"));       // nothing deleted
+    CHECK(fs::exists(dir / "2026-11.jsonl.gz"));    // corrupt copy kept for review
+    CHECK(x45_read(dir / "2026-11.jsonl") == nov_plain);
+    const std::string logged = x45_read(log_file);
+    CHECK(logged.find("ERROR") != std::string::npos);
+    CHECK(logged.find("message archive rotate:") != std::string::npos);
+}
+
+/// Run rotate twice: second run compresses nothing, changes nothing.
+static void x50_rotate_twice(const fs::path& base) {
+    const fs::path dir = base / "rotate_twice" / "messages";
+    MessageArchive ar(dir);
+    CHECK(ar.append(x45_msg("user", "once", x45_local_ms(2026, 11, 1))));
+
+    CHECK(ar.rotate(x50_now_ms()) == 1);
+    const std::string gz_bytes = x45_read(dir / "2026-11.jsonl.gz");
+
+    CHECK(ar.rotate(x50_now_ms()) == 0);
+    CHECK(x45_read(dir / "2026-11.jsonl.gz") == gz_bytes);
+    CHECK(!fs::exists(dir / "2026-11.jsonl"));
+}
+
+/// Previous month with an existing .gz and a new plain file (the X45 case
+/// where a late message reopened a compressed month): both sets of lines
+/// present afterwards, in order, exactly once each.
+static void x50_merge_existing_gz(const fs::path& base) {
+    const fs::path dir = base / "rotate_merge" / "messages";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+
+    // The already-rotated month: two old lines inside the .gz.
+    const std::string old_content =
+        "{\"p\":\"user\",\"t\":\"old one\"}\n{\"p\":\"agent\",\"t\":\"old two\"}\n";
+    x50_gzip_write(dir / "2026-11.jsonl.gz", old_content);
+
+    // A late message reopens the plain file beside the .gz (X45 behaviour).
+    MessageArchive ar(dir);
+    CHECK(ar.append(x45_msg("user", "late one", x45_local_ms(2026, 11, 28))));
+    CHECK(ar.append(x45_msg("agent", "late two", x45_local_ms(2026, 11, 29))));
+    const std::string plain = x45_read(dir / "2026-11.jsonl");
+
+    CHECK(ar.rotate(x50_now_ms()) == 1);
+
+    CHECK(!fs::exists(dir / "2026-11.jsonl"));
+    // Old lines first, then the late ones — byte-exact concatenation.
+    CHECK(x50_gunzip(dir / "2026-11.jsonl.gz") == old_content + plain);
+    const auto lines = [&] {
+        std::vector<std::string> v;
+        std::istringstream in(x50_gunzip(dir / "2026-11.jsonl.gz"));
+        std::string line;
+        while (std::getline(in, line)) v.push_back(line);
+        return v;
+    }();
+    CHECK(lines.size() == 4);
+    CHECK(lines[0].find("old one") != std::string::npos);
+    CHECK(lines[1].find("old two") != std::string::npos);
+    CHECK(lines[2].find("late one") != std::string::npos);
+    CHECK(lines[3].find("late two") != std::string::npos);
+    // No temp file left behind.
+    for (const auto& e : fs::directory_iterator(dir))
+        CHECK(e.path().extension() != ".tmp");
+}
+
+/// Empty previous-month file: handled WITHOUT error. Chosen behaviour (stated
+/// per the step): it is compressed like any other file — a valid empty .gz —
+/// and counted. Asserted below.
+static void x50_empty_previous_month(const fs::path& base) {
+    const fs::path dir = base / "rotate_empty" / "messages";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    { std::ofstream f(dir / "2026-11.jsonl", std::ios::binary); CHECK(f.is_open()); }
+
+    MessageArchive ar(dir);
+    CHECK(ar.rotate(x50_now_ms()) == 1);  // compressed, not skipped
+
+    CHECK(!fs::exists(dir / "2026-11.jsonl"));
+    CHECK(fs::exists(dir / "2026-11.jsonl.gz"));
+    CHECK(x50_gunzip(dir / "2026-11.jsonl.gz").empty());
+}
+
 int main() {
     TestEnv env("message_archive");  // must be FIRST (RULES.md #17)
     const fs::path base = env.base();
@@ -215,6 +401,13 @@ int main() {
     x45_unwritable_dir(base);
     x45_two_months(base);
 
-    std::printf("test_message_archive: all X45 checks passed\n");
+    x50_rotate_previous_month(base);
+    x50_current_month_untouched(base);
+    x50_corrupt_gz_kept(base);
+    x50_rotate_twice(base);
+    x50_merge_existing_gz(base);
+    x50_empty_previous_month(base);
+
+    std::printf("test_message_archive: all X45/X50 checks passed\n");
     return 0;
 }

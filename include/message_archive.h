@@ -7,9 +7,9 @@
  *
  * This class is pure file I/O: it knows nothing about SQLite, the backend,
  * or turns. That is what makes it cheap to test. Rotation/compression of
- * finished months is NOT here (X50); append never rewrites a `.gz` — a late
- * message for an already-compressed month simply reopens the plain
- * `YYYY-MM.jsonl` beside it.
+ * finished months lives here too (X50, rotate()); append never rewrites a
+ * `.gz` — a late message for an already-compressed month simply reopens the
+ * plain `YYYY-MM.jsonl` beside it, and the next rotate() merges them.
  *
  * Failure policy (rule 11): append() never throws. On any failure it logs
  * at warning level and returns false; capture must never be lost because
@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace ragger {
@@ -62,6 +63,27 @@ public:
     /// Append one record as a single compact JSONL line, flushed. Returns
     /// false (and logs a warning) on any failure. Never throws.
     bool append(const ArchiveMessage& m) noexcept;
+
+    /// X50: rotate finished months. For every `YYYY-MM.jsonl` in the
+    /// directory whose month is strictly earlier than the month of
+    /// `now_ms` (local time — the same zone append() uses), write
+    /// `YYYY-MM.jsonl.gz` at gzip level 9, then VERIFY before deleting:
+    /// decompress the `.gz` and compare byte count and a content hash
+    /// against the original. Only on an exact match is the plain file
+    /// deleted. On any mismatch or error both files are kept, nothing is
+    /// deleted, the failure is logged at error level, and the month is not
+    /// counted — a later tick retries. If the `.gz` already exists (a late
+    /// message reopened a compressed month) it is never overwritten: the
+    /// two sets of lines are merged (old first), recompressed to a temp
+    /// name, verified, then swapped in. Returns the number of files
+    /// compressed. Never throws.
+    int rotate(int64_t now_ms) noexcept;
+
+    /// Test seam (X50): `hook` is invoked with the path of each freshly
+    /// written `.gz` immediately before verification, so a test can corrupt
+    /// it and prove verify-before-delete. Production never sets this.
+    static void set_rotate_test_hook(
+        std::function<void(const std::filesystem::path&)> hook);
 
 private:
     std::filesystem::path dir_;
