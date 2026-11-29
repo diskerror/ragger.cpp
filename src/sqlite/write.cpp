@@ -3,11 +3,13 @@
 #include "embedder.h"
 #include "config.h"
 #include "lang.h"
+#include "message_archive.h"
 #include "util/fs.h"
 #include "util/time.h"
 #include "Logger.h"
 
 
+#include <chrono>
 #include <regex>
 
 namespace ragger::sqlite {
@@ -717,6 +719,75 @@ static std::string tags_from_metadata(const json& metadata) {
         touch_session_span(session_id, ts);
         tx.commit();
         invalidate_raw_turn_cache();  // LR S75
+        return new_id;
+    }
+
+
+    // X46: stage one arriving message in `messages` and append its archive
+    // line, on arrival (design §4/§5). ORDER: validate -> BEGIN -> resolve
+    // model/session (the same helpers store_turn uses — no second copy) ->
+    // INSERT -> commit -> archive. Validation throws std::invalid_argument
+    // before the transaction opens, so a rejected call writes nothing.
+    // `role` is the DB vocabulary: exactly "user" | "assistant" — the
+    // archive's "agent" is rejected here (party_for_role maps assistant ->
+    // agent at the archive boundary only; the two vocabularies never mix in
+    // the DB). created_at/received_at are epoch MILLISECONDS (X44 contract):
+    // created_ms == 0 means "not supplied" and is filled from Ragger's clock;
+    // received_at is ALWAYS Ragger's own clock, never the caller's.
+    // The archive write happens inside this call, after the commit;
+    // MessageArchive::append is noexcept and logs its own failures, so an
+    // unwritable archive never fails the insert (rule 11).
+    int64_t Backend::Impl::store_message(const std::string& role,
+                                         const std::string& text,
+                                         const std::string& session_guid,
+                                         const std::string& model_name,
+                                         const std::string& agent,
+                                         const std::string& source_id,
+                                         int64_t created_ms) {
+        if (role != "user" && role != "assistant")
+            throw std::invalid_argument(
+                "store_message: role must be 'user' or 'assistant'");
+        if (session_guid.empty())
+            throw std::invalid_argument(
+                "store_message: session_guid must not be empty");
+
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const int64_t created = created_ms != 0 ? created_ms : now_ms;
+
+        Transaction tx(db);
+        int model_id = get_or_create_model(model_name);
+        int session_id = get_or_create_session(session_guid);
+        Stmt s(db,
+            "INSERT INTO messages (session_id, role, text, created_at, model_id, "
+            "agent, source_id, received_at) VALUES (?,?,?,?,?,?,?,?)");
+        s.bind(1, session_id);
+        s.bind(2, role);
+        s.bind(3, text);
+        s.bind(4, created);
+        if (model_id) s.bind(5, model_id); else s.bind_null(5);
+        if (agent.empty()) s.bind_null(6); else s.bind(6, agent);
+        if (source_id.empty()) s.bind_null(7); else s.bind(7, source_id);
+        s.bind(8, now_ms);
+        if (!s.exec())
+            throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
+        const int64_t new_id = sqlite3_last_insert_rowid(db);
+        tx.commit();
+
+        // Archive line on arrival. The base dir is ragger_base_dir() — in
+        // tests the TestEnv scratch base, never ~/.ragger. append() failing
+        // only loses the archive line, never the staged row (rule 11).
+        ArchiveMessage rec;
+        rec.party        = party_for_role(role);
+        rec.text         = text;
+        rec.model        = model_name;
+        rec.session_guid = session_guid;
+        rec.d_ms         = created;
+        rec.agent        = agent;
+        rec.r            = 0;
+        rec.source_id    = source_id;
+        MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
+
         return new_id;
     }
 

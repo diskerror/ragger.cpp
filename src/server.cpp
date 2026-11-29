@@ -644,6 +644,28 @@ struct Server::Impl {
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/turn", "200"));
     }
 
+    // POST /message: stage one arriving message (X46, design §4) — the
+    // message-workspace intake path. Mirrors handle_turn's shape; a
+    // validation failure (std::invalid_argument from store_message) becomes
+    // HTTP 400 with the exception's text via the guarded wrapper. No MCP
+    // tool and no tools/*.json entry: this is a capture path, not an agent
+    // verb. Body fields: role, text, session_guid, model, agent, source_id,
+    // created_ms. Returns {"message_id": N}.
+    void handle_message(const UserInfo& /*user*/, const httplib::Request& req,
+                        httplib::Response& res) {
+        auto body = json::parse(req.body);
+        const int64_t message_id = memory.store_message(
+            body.value("role", std::string()),
+            body.value("text", std::string()),
+            body.value("session_guid", std::string()),
+            body.value("model", std::string()),
+            body.value("agent", std::string()),
+            body.value("source_id", std::string()),
+            body.value("created_ms", int64_t{0}));
+        respond_json(res, json{{"message_id", message_id}});
+        Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/message", "200"));
+    }
+
     // GET /session/<guid>[?recipe=name]: assemble a recipe-shaped context payload.
     // LR S72 (R4): verb body moved to agent_build_context (agent_api.h);
     // the handler only maps path + query onto the shared args object (D21).
@@ -751,6 +773,7 @@ struct Server::Impl {
         svr.Post("/memory/update",      guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_memory_update(u, req, res); }));
         svr.Post("/memory/review",      guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_memory_review(u, req, res); }));
         svr.Post("/turn",               guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_turn(u, req, res); }));
+        svr.Post("/message",            guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_message(u, req, res); }));
         svr.Get(R"(/session/([^/]+))",  guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_session(u, req, res); }));
         svr.Post("/search_by_metadata", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_search_by_metadata(u, req, res); }));
 

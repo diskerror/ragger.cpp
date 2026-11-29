@@ -59,6 +59,15 @@ public:
                    const std::string& session_name = "",
                    const std::string& name_source = "",
                    int64_t started_epoch = 0) override;
+    /// Stage one arriving message (messages table) + archive line (X46).
+    /// See StorageBackend::store_message for the contract.
+    int64_t store_message(const std::string& role,
+                          const std::string& text,
+                          const std::string& session_guid,
+                          const std::string& model_name = "",
+                          const std::string& agent      = "",
+                          const std::string& source_id  = "",
+                          int64_t created_ms            = 0) override;
     std::vector<TurnRecord> turns_by_session(
         const std::string& session_guid) override;
     bool finalize_turn(int turn_id,

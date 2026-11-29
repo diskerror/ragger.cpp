@@ -58,6 +58,16 @@ public:
                    const std::string& session_name = "",
                    const std::string& name_source = "",
                    int64_t started_epoch = 0);
+    /// X46: stage one arriving message (messages table) and append its
+    /// archive line. Returns message_id; throws std::invalid_argument on a
+    /// validation failure. See StorageBackend::store_message for the contract.
+    int64_t store_message(const std::string& role,
+                          const std::string& text,
+                          const std::string& session_guid,
+                          const std::string& model_name = "",
+                          const std::string& agent      = "",
+                          const std::string& source_id  = "",
+                          int64_t created_ms            = 0);
     /// Finalize a partial turn (set assistant_text + embed + model).
     bool finalize_turn(int turn_id,
                        const std::string& assistant_text,

@@ -502,6 +502,17 @@ struct Backend::Impl {
                    const std::string& name_source = "",
                    int64_t started_epoch = 0);
 
+    // X46: stage one arriving message in `messages` and append its archive
+    // line. Contract in storage_backend.h (store_message). Validation throws
+    // std::invalid_argument BEFORE anything is written.
+    int64_t store_message(const std::string& role,
+                          const std::string& text,
+                          const std::string& session_guid,
+                          const std::string& model_name,
+                          const std::string& agent,
+                          const std::string& source_id,
+                          int64_t created_ms);
+
     // Shared implementation for turn queries over a session GUID.
     // asc=true → oldest-first (ORDER BY turn_id ASC, no limit).
     // asc=false → newest-first (ORDER BY timestamp DESC, turn_id DESC) with optional limit.

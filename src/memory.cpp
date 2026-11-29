@@ -210,6 +210,17 @@ int RaggerMemory::store_turn(const std::string& user_text,
                                 session_name, name_source, started_epoch);
 }
 
+int64_t RaggerMemory::store_message(const std::string& role,
+                                    const std::string& text,
+                                    const std::string& session_guid,
+                                    const std::string& model_name,
+                                    const std::string& agent,
+                                    const std::string& source_id,
+                                    int64_t created_ms) {
+    return backend_->store_message(role, text, session_guid, model_name,
+                                   agent, source_id, created_ms);
+}
+
 bool RaggerMemory::finalize_turn(int turn_id, const std::string& assistant_text,
                                  const std::string& model_name) {
     return backend_->finalize_turn(turn_id, assistant_text, model_name);

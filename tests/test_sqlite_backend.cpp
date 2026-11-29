@@ -40,6 +40,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -9475,6 +9476,154 @@ void x44_test_messages_recreated_after_drop(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X46: message intake — store_message stages a row in `messages` and
+// appends the archive line; validation rejects the archive vocabulary
+// ("agent") and an empty session GUID without writing anything.
+// created_at/received_at are epoch MILLISECONDS (X44 contract).
+// -----------------------------------------------------------------------
+
+static int64_t x46_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Store a user message: row present with role='user', received_at within a
+// few seconds of now, message_id returned. created_ms omitted -> created_at
+// is filled from the clock, not 0.
+void x46_test_store_user_message(ragger::Embedder& emb) {
+    std::println("  x46_test_store_user_message...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t before = x46_now_ms();
+    const int64_t id = db.store_message("user", "hello x46", "guid-x46-store");
+    const int64_t after = x46_now_ms();
+    CHECK(id > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);
+    const std::string where = " WHERE message_id = " + std::to_string(id);
+    CHECK(p1_scalar_text(raw, "SELECT role FROM messages" + where) == "user");
+    CHECK(p1_scalar_text(raw, "SELECT text FROM messages" + where) == "hello x46");
+    const int64_t recv = p1_scalar_int(raw, "SELECT received_at FROM messages" + where);
+    CHECK(recv >= before - 5000 && recv <= after + 5000);
+    const int64_t created = p1_scalar_int(raw, "SELECT created_at FROM messages" + where);
+    CHECK(created != 0);   // filled from the clock, not 0
+    CHECK(created >= before - 5000 && created <= after + 5000);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// created_ms supplied: stored exactly as given (a millisecond value that is
+// not a whole second, so a seconds/ms mix-up cannot pass).
+void x46_test_created_ms_exact(ragger::Embedder& emb) {
+    std::println("  x46_test_created_ms_exact...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t id = db.store_message(
+        "assistant", "reply", "guid-x46-created", "", "", "", 1764300123456);
+    CHECK(id > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM messages WHERE message_id = "
+                             + std::to_string(id)) == 1764300123456LL);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Validation: role="agent" throws std::invalid_argument and inserts no row
+// (the archive's vocabulary does not leak into the DB — nor does it create
+// the session); empty session_guid throws with no row; empty text is
+// accepted and inserts a row.
+void x46_test_validation(ragger::Embedder& emb) {
+    std::println("  x46_test_validation...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    bool threw = false;
+    try { db.store_message("agent", "x", "guid-x46-val"); }
+    catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { db.store_message("user", "x", ""); }
+    catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sessions WHERE guid = 'guid-x46-val'") == 0);
+    sqlite3_close(raw);
+    const int64_t id = db.store_message("user", "", "guid-x46-val");  // empty text accepted
+    CHECK(id > 0);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages WHERE message_id = "
+                             + std::to_string(id)) == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Unknown session GUID: the session row is created, same as store_turn.
+void x46_test_unknown_session_guid(ragger::Embedder& emb) {
+    std::println("  x46_test_unknown_session_guid...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    CHECK(db.store_message("user", "hi", "guid-x46-newsession") > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sessions WHERE guid = 'guid-x46-newsession'") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages m JOIN sessions s "
+                             "ON s.session_id = m.session_id "
+                             "WHERE s.guid = 'guid-x46-newsession'") == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Archive directory unwritable (chmod 0500, empty so the month file must be
+// created): the message row is still inserted and the call returns normally
+// (rule 11 — capture is never lost because the archive could not be
+// written). Permissions restored before any CHECK so teardown can remove.
+void x46_test_archive_unwritable(ragger::Embedder& emb) {
+    std::println("  x46_test_archive_unwritable...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const fs::path dir = fs::path(ragger::ragger_base_dir()) / "messages";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    CHECK(!ec);
+    for (const auto& e : fs::directory_iterator(dir))
+        fs::remove(e.path());   // force the append to create the month file
+    CHECK(chmod(dir.c_str(), 0500) == 0);
+    int64_t id = 0;
+    bool threw = false;
+    try { id = db.store_message("user", "archive down", "guid-x46-noarch"); }
+    catch (...) { threw = true; }
+    chmod(dir.c_str(), 0700);   // restore so teardown's remove_all works
+    CHECK(!threw);
+    CHECK(id > 0);
+    CHECK(fs::is_empty(dir));   // the archive write genuinely failed (no month file)
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages WHERE message_id = "
+                             + std::to_string(id)) == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Two messages, same session: both rows, distinct ids, received_at
+// non-decreasing.
+void x46_test_two_messages_same_session(ragger::Embedder& emb) {
+    std::println("  x46_test_two_messages_same_session...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t id1 = db.store_message("user", "one", "guid-x46-two");
+    const int64_t id2 = db.store_message("assistant", "two", "guid-x46-two");
+    CHECK(id1 > 0 && id2 > 0);
+    CHECK(id1 != id2);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);
+    const int64_t r1 = p1_scalar_int(raw, "SELECT received_at FROM messages WHERE message_id = "
+                             + std::to_string(id1));
+    const int64_t r2 = p1_scalar_int(raw, "SELECT received_at FROM messages WHERE message_id = "
+                             + std::to_string(id2));
+    CHECK(r2 >= r1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -9648,6 +9797,14 @@ int main() {
     x44_test_messages_fresh_schema(emb);
     x44_test_messages_reopen_idempotent(emb);
     x44_test_messages_recreated_after_drop(emb);
+
+    // X46: message intake — store_message stages a row + archive line.
+    x46_test_store_user_message(emb);
+    x46_test_created_ms_exact(emb);
+    x46_test_validation(emb);
+    x46_test_unknown_session_guid(emb);
+    x46_test_archive_unwritable(emb);
+    x46_test_two_messages_same_session(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

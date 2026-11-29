@@ -61,6 +61,18 @@ int Backend::store_turn(const std::string& user_text,
                              session_name, name_source, started_epoch);
 }
 
+int64_t Backend::store_message(const std::string& role,
+                               const std::string& text,
+                               const std::string& session_guid,
+                               const std::string& model_name,
+                               const std::string& agent,
+                               const std::string& source_id,
+                               int64_t created_ms) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->store_message(role, text, session_guid, model_name, agent,
+                                source_id, created_ms);
+}
+
 std::vector<TurnRecord> Backend::turns_by_session(
         const std::string& session_guid) {
     std::lock_guard<std::mutex> lk(pImpl->mu);

@@ -117,6 +117,26 @@ public:
                            const std::string& name_source = "",
                            int64_t started_epoch = 0) = 0;
 
+    /// X46: stage one arriving message in the `messages` table and append
+    /// its archive line, on arrival. `role` is the DB vocabulary — exactly
+    /// "user" or "assistant"; any other value (including the archive's
+    /// "agent") is rejected: the archive's vocabulary does not leak into the
+    /// DB. `session_guid` must be non-empty; `text` may be empty.
+    /// `created_ms` == 0 means "not supplied" and is filled from the clock;
+    /// `received_at` is always Ragger's own clock, never the caller's
+    /// (epoch milliseconds for both). The session row is resolved/created
+    /// exactly as store_turn does; `model_name` resolves through the models
+    /// table (NULL = unknown, no placeholder). The archive write happens in
+    /// the same call; its failure never fails the insert. Returns the new
+    /// message_id; throws std::invalid_argument on a validation failure.
+    virtual int64_t store_message(const std::string& role,       // "user" | "assistant"
+                                  const std::string& text,
+                                  const std::string& session_guid,
+                                  const std::string& model_name = "",
+                                  const std::string& agent      = "",
+                                  const std::string& source_id  = "",
+                                  int64_t created_ms            = 0) = 0;
+
     /// All raw turns belonging to a session GUID, oldest first. Empty if the
     /// session is unknown. Grouping primitive for context building.
     virtual std::vector<TurnRecord> turns_by_session(
