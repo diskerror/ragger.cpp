@@ -527,12 +527,16 @@ struct Backend::Impl {
     // the whole unit back so the staged rows survive for a retry.
     int assemble_one_group(int session_id, bool close_group);
 
-    // X47 close trigger (store_message): if the session's staged group is
-    // settled (newest received_at older than the settle window) and
-    // already has an assistant message, close it before a new user
-    // message is staged. A group with no assistant message stays open —
-    // the new message joins it; the idle rule deals with it.
-    void close_settled_group(int session_id, int64_t now_ms);
+    // X48 close trigger (store_message), replacing X47's settle check: the
+    // turn boundary is the staged group's newest ASSISTANT message's
+    // created_at vs the arriving user message's created_at
+    // (new_user_created_ms, event time) — no assistant message or a gap
+    // under kTurnGapMs (2000 ms): the new message JOINS the group; a gap
+    // of kTurnGapMs or more: the group CLOSES (assemble if needed + delete
+    // its staged rows, one transaction) and the new message starts a fresh
+    // group. received_at no longer gates this trigger; the 60 s settle
+    // stays for the housekeeping tick only.
+    void close_settled_group(int session_id, int64_t new_user_created_ms);
 
     // Shared implementation for turn queries over a session GUID.
     // asc=true → oldest-first (ORDER BY turn_id ASC, no limit).

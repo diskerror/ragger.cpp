@@ -9912,6 +9912,376 @@ void x47_test_assembly_failure_rolls_back(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X48a: the turn-boundary rule, replacing "settled" in
+// close_settled_group. When a user message arrives for a session with a
+// staged group, the decision is the staged group's NEWEST ASSISTANT
+// message's created_at vs the new message's created_at (event time;
+// store_message fills created from the clock when created_ms is not
+// supplied): no assistant message, or a gap under kTurnGapMs (2000 ms)
+// -> the message JOINS the group; a gap of 2000 ms or more -> the group
+// CLOSES (assemble if needed + delete its staged rows, one transaction)
+// and the new message starts a fresh group. received_at no longer gates
+// this trigger (the 60 s settle stays for the housekeeping tick only).
+// Fixtures age received_at to 100 s before x47_T: settled for a tick at
+// x47_T, but NOT idle (600 s), so only the trigger itself can close.
+// -----------------------------------------------------------------------
+
+static void x48a_stage(ragger::sqlite::Backend& db, const std::string& role,
+                       const std::string& text, const std::string& guid,
+                       int64_t created_ms) {
+    x47_stage(db, role, text, guid, created_ms, x47_T - 100000);
+}
+
+// No assistant staged + a second user message: the message JOINS the
+// group, and one turn carries both user texts. Rows are aged past the
+// idle window so the tick assembles (a no-assistant group waits for its
+// reply until the idle close, per X47).
+void x48a_test_no_assistant_second_user_joins(ragger::Embedder& emb) {
+    std::println("  x48a_test_no_assistant_second_user_joins...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x47_stage(db, "user", "q1", "guid-x48a-noa", x47_T - 120000, x47_T - 700000);
+    x47_stage(db, "user", "q2", "guid-x48a-noa", x47_T - 110000, x47_T - 700000);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);  // joined, not closed
+    sqlite3_close(raw);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "q1\n\nq2");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Newest assistant created 1 s before the new user message: under the
+// 2000 ms gap -> JOINS the group (one turn with both user texts and the
+// reply). The old settle-based trigger closed the group here — RED pin.
+void x48a_test_assistant_1s_before_joins(ragger::Embedder& emb) {
+    std::println("  x48a_test_assistant_1s_before_joins...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48a_stage(db, "user", "q1", "guid-x48a-1s", x47_T - 120000);
+    x48a_stage(db, "assistant", "a1", "guid-x48a-1s", x47_T - 3000);
+    x48a_stage(db, "user", "q2", "guid-x48a-1s", x47_T - 2000);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 3);  // joined, not closed
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
+    sqlite3_close(raw);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "q1\n\nq2");
+    CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "a1");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Assistant exactly 2000 ms before the new user message: the gap is
+// "2000 ms or more" -> CLOSE (assemble + delete staged rows), then the
+// new message is staged alone.
+void x48a_test_assistant_exactly_2s_before_closes(ragger::Embedder& emb) {
+    std::println("  x48a_test_assistant_exactly_2s_before_closes...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48a_stage(db, "user", "q1", "guid-x48a-2s", x47_T - 120000);
+    x48a_stage(db, "assistant", "a1", "guid-x48a-2s", x47_T - 4000);
+    x48a_stage(db, "user", "q2", "guid-x48a-2s", x47_T - 2000);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);  // only q2 staged
+    CHECK(p1_scalar_text(raw, "SELECT text FROM messages") == "q2");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);     // old group assembled
+    CHECK(p1_scalar_text(raw, "SELECT user_text || '|' || IFNULL(assistant_text,'') FROM turns")
+          == "q1|a1");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Assistant 5 s before: CLOSE, and the new message is staged alone.
+void x48a_test_assistant_5s_before_closes(ragger::Embedder& emb) {
+    std::println("  x48a_test_assistant_5s_before_closes...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48a_stage(db, "user", "q1", "guid-x48a-5s", x47_T - 120000);
+    x48a_stage(db, "assistant", "a1", "guid-x48a-5s", x47_T - 7000);
+    x48a_stage(db, "user", "q2", "guid-x48a-5s", x47_T - 2000);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT text FROM messages") == "q2");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT user_text || '|' || IFNULL(assistant_text,'') FROM turns")
+          == "q1|a1");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// A different session's staged group is untouched by session A's close.
+void x48a_test_other_session_untouched(ragger::Embedder& emb) {
+    std::println("  x48a_test_other_session_untouched...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48a_stage(db, "user", "B-q", "guid-x48a-otherB", x47_T - 120000);
+    x48a_stage(db, "assistant", "B-a", "guid-x48a-otherB", x47_T - 3000);
+    x48a_stage(db, "user", "A-q", "guid-x48a-otherA", x47_T - 120000);
+    x48a_stage(db, "assistant", "A-a", "guid-x48a-otherA", x47_T - 7000);
+    x48a_stage(db, "user", "A-q2", "guid-x48a-otherA", x47_T - 2000);   // closes A only
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages m JOIN sessions s "
+                             "ON s.session_id = m.session_id WHERE s.guid = 'guid-x48a-otherB'") == 2);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns t JOIN sessions s "
+                             "ON s.session_id = t.session_id WHERE s.guid = 'guid-x48a-otherB'") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages m JOIN sessions s "
+                             "ON s.session_id = m.session_id WHERE s.guid = 'guid-x48a-otherA'") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns t JOIN sessions s "
+                             "ON s.session_id = t.session_id WHERE s.guid = 'guid-x48a-otherA'") == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// -----------------------------------------------------------------------
+// X48: rebuilding a turn when a later reply arrives. A group that has
+// already been assembled and receives another assistant message rebuilds
+// the turn on the next settle: assistant_text re-joined from ALL staged
+// assistant messages, the embedding pair goes NULL (queued for the
+// backfill — the same observable p10_defer_binds_null uses), the turn's
+// summary `stale` is INCREMENTED, the containing episode's modified_on is
+// bumped while span_start/span_end stay, started_on never moves (lookup
+// key) and created_at moves to the newest message. An identical rebuild
+// (a tick with nothing new) bumps nothing.
+// Fixture: q at T-130 s, a1 at T-121 s, assembled by a tick at T; both
+// settled (60 s) and not idle (600 s).
+// -----------------------------------------------------------------------
+
+static void x48_assemble_once(ragger::sqlite::Backend& db, const std::string& guid) {
+    x47_stage(db, "user", "q", guid, x47_T - 130000, x47_T - 130000);
+    x47_stage(db, "assistant", "a1", guid, x47_T - 121000, x47_T - 121000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+}
+
+// Assemble, add a second assistant message, settle again: assistant_text
+// is both, blank-line joined, in created_at order; still ONE turn.
+void x48_test_rebuild_second_assistant(ragger::Embedder& emb) {
+    std::println("  x48_test_rebuild_second_assistant...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-rb");
+    x47_stage(db, "assistant", "a2", "guid-x48-rb", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "a1\n\na2");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Same rebuild: started_on is unchanged from the first assembly (the
+// lookup key); created_at moves to the newest message.
+void x48_test_rebuild_timestamps(ragger::Embedder& emb) {
+    std::println("  x48_test_rebuild_timestamps...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-ts");
+    sqlite3* raw = p1_open_raw();
+    const long long started0 = p1_scalar_int(raw, "SELECT started_on FROM turns");
+    const long long created0 = p1_scalar_int(raw, "SELECT created_at FROM turns");
+    sqlite3_close(raw);
+    CHECK(started0 == (x47_T - 130000) / 1000);
+    CHECK(created0 == (x47_T - 121000) / 1000);
+    x47_stage(db, "assistant", "a2", "guid-x48-ts", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == started0);
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == (x47_T - 100000) / 1000);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Rebuild with a turn summary present: that summary's stale is exactly
+// 1 higher than before (increment, never set).
+void x48_test_rebuild_bumps_stale(ragger::Embedder& emb) {
+    std::println("  x48_test_rebuild_bumps_stale...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-stale");
+    sqlite3* raw = p1_open_raw();
+    const long long turn_id = p1_scalar_int(raw, "SELECT turn_id FROM turns");
+    {
+        ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on)"
+                            " VALUES (?, 'summary text alpha', (SELECT created_at FROM turns WHERE turn_id = ?),"
+                            " 1700000000)");
+        s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
+        CHECK(s.exec());
+    }
+    const long long stale0 = p1_scalar_int(raw, "SELECT stale FROM turn_summaries");
+    sqlite3_close(raw);
+    CHECK(stale0 == 0);
+    x47_stage(db, "assistant", "a2", "guid-x48-stale", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == stale0 + 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Two rebuilds in a row: stale is 2 higher than the original.
+void x48_test_two_rebuilds_stale_2(ragger::Embedder& emb) {
+    std::println("  x48_test_two_rebuilds_stale_2...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-2rb");
+    sqlite3* raw = p1_open_raw();
+    const long long turn_id = p1_scalar_int(raw, "SELECT turn_id FROM turns");
+    {
+        ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on)"
+                            " VALUES (?, 'summary text bravo', (SELECT created_at FROM turns WHERE turn_id = ?),"
+                            " 1700000000)");
+        s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
+        CHECK(s.exec());
+    }
+    sqlite3_close(raw);
+    x47_stage(db, "assistant", "a2", "guid-x48-2rb", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a3", "guid-x48-2rb", x47_T - 90000, x47_T - 90000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == 2);
+    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "a1\n\na2\n\na3");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Rebuild with an episode containing the turn: the episode's modified_on
+// is newer; span_start/span_end are identical (membership did not change).
+void x48_test_rebuild_episode_touch(ragger::Embedder& emb) {
+    std::println("  x48_test_rebuild_episode_touch...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-ep");
+    sqlite3* raw = p1_open_raw();
+    const long long turn_id = p1_scalar_int(raw, "SELECT turn_id FROM turns");
+    {
+        CHECK(sqlite3_exec(raw, "INSERT INTO episodes (text, span_start, span_end, modified_on)"
+                                " VALUES ('episode text', 1000, 2000, 1000000000)",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on,"
+                            " episode_id) VALUES (?, 'summary text charlie',"
+                            " (SELECT created_at FROM turns WHERE turn_id = ?), 1700000000, 1)");
+        s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
+        CHECK(s.exec());
+    }
+    sqlite3_close(raw);
+    x47_stage(db, "assistant", "a2", "guid-x48-ep", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT modified_on > 1000000000 FROM episodes") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes") == 1000);
+    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes") == 2000);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// Rebuild refreshes the embedding: the pair goes NULL so the housekeeping
+// backfill re-embeds the new text — the same "queued" observable
+// p10_defer_binds_null asserts.
+void x48_test_rebuild_embedding_queued(ragger::Embedder& emb) {
+    std::println("  x48_test_rebuild_embedding_queued...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-emb");
+    sqlite3* raw = p1_open_raw();
+    // Stand in for the backfill having embedded the first assembly.
+    CHECK(sqlite3_exec(raw, "UPDATE turns SET embedding = x'01', embedding_version = 7",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+    x47_stage(db, "assistant", "a2", "guid-x48-emb", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT embedding IS NULL AND embedding_version IS NULL FROM turns") == 1);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// An assistant message arriving AFTER close (the staged rows are gone) is
+// not a rebuild: it falls through to the existing splice against the
+// stored turn and logs at info. The stored turn is untouched by the
+// rebuild path (created_at/started_on do not move — splice never moves
+// them), the message is NOT staged, and no second turn appears.
+void x48_test_after_close_splices(ragger::Embedder& emb) {
+    std::println("  x48_test_after_close_splices...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    // Idle close: the group is 610 s old, so the tick assembles AND closes.
+    x47_stage(db, "user", "q", "guid-x48-late", x47_T - 620000, x47_T - 620000);
+    x47_stage(db, "assistant", "reply", "guid-x48-late", x47_T - 610000, x47_T - 610000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);   // closed
+    const long long created0 = p1_scalar_int(raw, "SELECT created_at FROM turns");
+    const long long started0 = p1_scalar_int(raw, "SELECT started_on FROM turns");
+    sqlite3_close(raw);
+    std::vector<std::string> infos;
+    auto saved = Diskerror::Logger::info;
+    Diskerror::Logger::info = [&](const std::string& m) { infos.push_back(m); };
+    db.store_message("assistant", "reply continued", "guid-x48-late",
+                     "", "", "", x47_T - 500000);
+    Diskerror::Logger::info = saved;
+    bool logged = false;
+    for (const auto& m : infos)
+        if (m.find("splice") != std::string::npos) logged = true;
+    CHECK(logged);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);   // not staged
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);      // no new turn
+    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "reply continued");  // spliced
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == created0);   // rebuild path not taken
+    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == started0);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// A rebuild that produces identical text (a tick with nothing new after
+// a rebuild) bumps nothing: no stale bump, no episode touch — a tick
+// loop must not churn summaries.
+void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
+    std::println("  x48_test_identical_rebuild_no_churn...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x48_assemble_once(db, "guid-x48-same");
+    sqlite3* raw = p1_open_raw();
+    const long long turn_id = p1_scalar_int(raw, "SELECT turn_id FROM turns");
+    {
+        CHECK(sqlite3_exec(raw, "INSERT INTO episodes (text, span_start, span_end, modified_on)"
+                                " VALUES ('episode text', 1000, 2000, 1000000000)",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on,"
+                            " episode_id) VALUES (?, 'summary text delta',"
+                            " (SELECT created_at FROM turns WHERE turn_id = ?), 1700000000, 1)");
+        s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
+        CHECK(s.exec());
+    }
+    sqlite3_close(raw);
+    x47_stage(db, "assistant", "a2", "guid-x48-same", x47_T - 100000, x47_T - 100000);
+    CHECK(db.assemble_settled_groups(x47_T) == 1);   // rebuild: stale 1, episode touched
+    raw = p1_open_raw();
+    const long long stale1 = p1_scalar_int(raw, "SELECT stale FROM turn_summaries");
+    const long long mod1 = p1_scalar_int(raw, "SELECT modified_on FROM episodes");
+    const std::string snap = p1_scalar_text(raw,
+        "SELECT user_text || '|' || IFNULL(assistant_text,'') || '|' || created_at "
+        "|| '|' || IFNULL(started_on,-1) FROM turns");
+    sqlite3_close(raw);
+    CHECK(stale1 == 1);
+    CHECK(mod1 > 1000000000);
+    CHECK(db.assemble_settled_groups(x47_T) == 0);   // identical rebuild: writes nothing
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == stale1);
+    CHECK(p1_scalar_int(raw, "SELECT modified_on FROM episodes") == mod1);
+    CHECK(p1_scalar_text(raw,
+        "SELECT user_text || '|' || IFNULL(assistant_text,'') || '|' || created_at "
+        "|| '|' || IFNULL(started_on,-1) FROM turns") == snap);
+    sqlite3_close(raw);
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -10107,6 +10477,24 @@ int main() {
     x47_test_vanished_session(emb);
     x47_test_tick_twice(emb);
     x47_test_assembly_failure_rolls_back(emb);
+
+    // X48a: turn-boundary close trigger (replaces "settled" in
+    // close_settled_group).
+    x48a_test_no_assistant_second_user_joins(emb);
+    x48a_test_assistant_1s_before_joins(emb);
+    x48a_test_assistant_exactly_2s_before_closes(emb);
+    x48a_test_assistant_5s_before_closes(emb);
+    x48a_test_other_session_untouched(emb);
+
+    // X48: rebuilding a turn when a later reply arrives.
+    x48_test_rebuild_second_assistant(emb);
+    x48_test_rebuild_timestamps(emb);
+    x48_test_rebuild_bumps_stale(emb);
+    x48_test_two_rebuilds_stale_2(emb);
+    x48_test_rebuild_episode_touch(emb);
+    x48_test_rebuild_embedding_queued(emb);
+    x48_test_after_close_splices(emb);
+    x48_test_identical_rebuild_no_churn(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

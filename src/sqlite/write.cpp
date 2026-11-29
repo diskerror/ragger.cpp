@@ -755,22 +755,90 @@ static std::string tags_from_metadata(const json& metadata) {
             std::chrono::system_clock::now().time_since_epoch()).count();
         const int64_t created = created_ms != 0 ? created_ms : now_ms;
 
-        // X47 close trigger: a new user message opens a new group, so any
-        // settled group of this session that already has an assistant
-        // message closes first (assemble if needed + delete staged rows,
-        // one transaction). A settled group with no assistant message
-        // stays open — this message joins it; the idle rule deals with
-        // it. Runs before the staging transaction opens, so a close
-        // failure can never take this insert down with it (rule 11);
-        // find_session (not get_or_create) — no session row, no group.
+        // The archive line for this arrival (X45 writer, X46 contract). The
+        // base dir is ragger_base_dir() — in tests the TestEnv scratch base,
+        // never ~/.ragger. append() failing only loses the archive line,
+        // never the staged row (rule 11).
+        auto write_archive_line = [&] {
+            ArchiveMessage rec;
+            rec.party        = party_for_role(role);
+            rec.text         = text;
+            rec.model        = model_name;
+            rec.session_guid = session_guid;
+            rec.d_ms         = created;
+            rec.agent        = agent;
+            rec.r            = 0;
+            rec.source_id    = source_id;
+            MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
+        };
+
+        // X48 close trigger (fixes X47's settle-based one, per Hal's review):
+        // a new user message either JOINS the session's staged group or CLOSES
+        // it, decided by the staged group's newest ASSISTANT message — see
+        // close_settled_group for the rule and kTurnGapMs. The comparison is
+        // event time: the staged rows' created_at vs this message's `created`
+        // (already clock-filled above where created_ms was not supplied).
+        // Runs before the staging transaction opens, so a close failure can
+        // never take this insert down with it (rule 11); find_session (not
+        // get_or_create) — no session row, no group.
         if (role == "user") {
             if (const auto sid = find_session(session_guid)) {
                 try {
-                    close_settled_group(*sid, now_ms);
+                    close_settled_group(*sid, created);
                 } catch (const std::exception& e) {
                     Diskerror::Logger::warn(std::format(
                         "store_message: closing settled group of session {} failed "
                         "({}); staging the new message anyway", *sid, e.what()));
+                }
+            }
+        }
+
+        // X48: an assistant message arriving AFTER close — the staged rows
+        // are gone, so there is no group left to rebuild. This is not the
+        // rebuild path: fall through to the existing splice (splice_turn_text)
+        // against the session's stored turn and log at info that it happened
+        // (design §4: rare enough to notice). splice_turn_text grows a side
+        // only where one text contains the other, never rewrites, and never
+        // moves created_at/started_on — exactly the after-close semantics.
+        // No new splice logic. No staged rows AND no stored turn -> nothing
+        // to splice: the message stages normally and starts a new group. On
+        // the splice path the message is NOT staged (a lone staged assistant
+        // row would assemble into a duplicate turn), but its archive line is
+        // still written — the archive records arrivals. Returns 0: no
+        // message row. A splice that throws must not lose the message
+        // (rule 11): log and fall through to normal staging.
+        if (role == "assistant") {
+            if (const auto sid = find_session(session_guid)) {
+                bool staged = false;
+                {
+                    Stmt q(db, "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1");
+                    q.bind(1, *sid);
+                    staged = q.step();
+                }
+                if (!staged) {
+                    int turn_id = 0;
+                    {
+                        Stmt q(db, "SELECT turn_id FROM turns WHERE session_id = ? "
+                                   "ORDER BY turn_id DESC LIMIT 1");
+                        q.bind(1, *sid);
+                        if (q.step()) turn_id = q.column_int(0);
+                    }
+                    if (turn_id) {
+                        Diskerror::Logger::info(std::format(
+                            "store_message: assistant message for session {} arrived after "
+                            "its group closed; falling through to the existing splice on "
+                            "turn {}", *sid, turn_id));
+                        try {
+                            splice_turn_text(turn_id, std::string(), text,
+                                             std::string(), /*dry_run=*/false);
+                            write_archive_line();
+                            return 0;
+                        } catch (const std::exception& e) {
+                            Diskerror::Logger::warn(std::format(
+                                "store_message: after-close splice into turn {} failed ({}); "
+                                "staging the message instead", turn_id, e.what()));
+                        }
+                    }
                 }
             }
         }
@@ -794,19 +862,8 @@ static std::string tags_from_metadata(const json& metadata) {
         const int64_t new_id = sqlite3_last_insert_rowid(db);
         tx.commit();
 
-        // Archive line on arrival. The base dir is ragger_base_dir() — in
-        // tests the TestEnv scratch base, never ~/.ragger. append() failing
-        // only loses the archive line, never the staged row (rule 11).
-        ArchiveMessage rec;
-        rec.party        = party_for_role(role);
-        rec.text         = text;
-        rec.model        = model_name;
-        rec.session_guid = session_guid;
-        rec.d_ms         = created;
-        rec.agent        = agent;
-        rec.r            = 0;
-        rec.source_id    = source_id;
-        MessageArchive(fs::path(ragger_base_dir()) / "messages").append(rec);
+        // Archive line on arrival (see write_archive_line above).
+        write_archive_line();
 
         return new_id;
     }
@@ -817,6 +874,10 @@ static std::string tags_from_metadata(const json& metadata) {
     // received_at. Both constants are hard-coded — no settings keys.
     static constexpr int64_t kSettleMs    = 60000;   // 60 s: settled
     static constexpr int64_t kIdleCloseMs = 600000;  // 10 min: idle close
+    // X48: turn boundary for the store_message close trigger — a new user
+    // message whose created_at is this far (or more) after the staged group's
+    // newest assistant message starts a new group. Hard-coded, no settings key.
+    static constexpr int64_t kTurnGapMs   = 2000;
 
     // Assemble one session's staged group into a turn. The turn is
     // resolved by (session_id, started_on): that pair identifies the
@@ -907,6 +968,10 @@ static std::string tags_from_metadata(const json& metadata) {
         const bool same = turn_id != 0 && cur_u == user_text && cur_a == assistant_text &&
                           cur_created == created_s && cur_model == model_id;
         if (same && !close_group) return 0;
+        // X48: a rewrite of an existing turn is a REBUILD — its dependents
+        // (turn summary, episode) are flagged below. Captured before the
+        // write because the INSERT branch reuses turn_id.
+        const bool is_rebuild = turn_id != 0;
 
         Transaction tx(db);
         if (!same) {
@@ -944,6 +1009,34 @@ static std::string tags_from_metadata(const json& metadata) {
             text_index_->index_record("turns", turn_id,
                                       assistant_text.empty() ? user_text
                                                              : user_text + "\n" + assistant_text);
+            // X48 rebuild: the stored turn's text changed, so its dependents
+            // are flagged exactly the way store_turn's merge and
+            // splice_turn_text flag them — the same statements, one policy:
+            //   * the turn's summary `stale` counter is INCREMENTED (never
+            //     set to 1), so a merge during a refresh is not lost; content
+            //     rows only — a '' marker is never refreshed;
+            //   * the containing episode's modified_on is bumped; span_start/
+            //     span_end do NOT move (membership did not change).
+            // Only on a rebuild: a first assembly has no summary/episode row
+            // for this turn yet, and the `same` guard above means a tick that
+            // would write identical text reaches none of this — a tick loop
+            // never churns summaries. exec() failure throws inside the
+            // transaction, so the whole rebuild rolls back together.
+            if (is_rebuild) {
+                Stmt st(db, "UPDATE turn_summaries SET stale = stale + 1 "
+                            "WHERE turn_id = ? AND text IS NOT NULL AND text <> ''");
+                st.bind(1, turn_id);
+                if (!st.exec())
+                    throw std::runtime_error(std::format(
+                        "assemble_one_group stale: {}", sqlite3_errmsg(db)));
+                Stmt ep(db, "UPDATE episodes SET modified_on = unixepoch() WHERE episode_id IN "
+                            "(SELECT episode_id FROM turn_summaries "
+                            " WHERE turn_id = ? AND episode_id IS NOT NULL)");
+                ep.bind(1, turn_id);
+                if (!ep.exec())
+                    throw std::runtime_error(std::format(
+                        "assemble_one_group episode: {}", sqlite3_errmsg(db)));
+            }
         }
         if (close_group) {
             // Close: delete the staged rows, in the SAME transaction as
@@ -961,7 +1054,13 @@ static std::string tags_from_metadata(const json& metadata) {
                     "assemble_one_group close DELETE: {}", sqlite3_errmsg(db)));
         }
         tx.commit();
-        if (!same) invalidate_raw_turn_cache();
+        if (!same) {
+            invalidate_raw_turn_cache();
+            // X48: a rebuild changed the turn's turn_summaries row (stale),
+            // so the turn-summary cache goes too — same pair store_turn's
+            // merge invalidates.
+            if (is_rebuild) invalidate_turn_cache();
+        }
         return same ? 0 : 1;
     }
 
@@ -1004,25 +1103,34 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
-    // X47 close trigger used by store_message: close the session's
-    // staged group when it is settled AND already has an assistant
-    // message. No staged rows, no assistant message, or still settling ->
-    // nothing to do. Throws propagate to store_message's guard (which
-    // logs and stages the message anyway).
-    void Backend::Impl::close_settled_group(int session_id, int64_t now_ms) {
-        int64_t newest_ms = 0;
-        int assistants = 0;
+    // X48 close trigger used by store_message (replaces X47's settle check,
+    // Hal's review confirmed by Reid): the turn boundary is the staged
+    // group's NEWEST ASSISTANT message's created_at vs the arriving user
+    // message's created_at (event time; store_message already filled
+    // `new_user_created_ms` from the clock where created_ms was not
+    // supplied):
+    //   * no assistant message staged yet          -> the new message JOINS
+    //     (the user sent more text before the agent said anything savable —
+    //     "savable" = an assistant row, which by the capture contract never
+    //     holds thinking or tool calls/results);
+    //   * gap < kTurnGapMs (2000 ms)               -> JOINS (same exchange);
+    //   * gap >= kTurnGapMs                        -> CLOSE: assemble if
+    //     needed + delete the staged rows, one transaction; the caller then
+    //     stages the new message as a fresh group.
+    // received_at no longer gates this trigger (the 60 s settle stays for the
+    // housekeeping tick only). Nothing staged, or staged with no assistant
+    // message -> nothing to do. Throws propagate to store_message's guard
+    // (which logs and stages the message anyway).
+    void Backend::Impl::close_settled_group(int session_id, int64_t new_user_created_ms) {
+        int64_t newest_assistant_ms = 0;
         {
-            Stmt s(db, "SELECT MAX(received_at), "
-                       "SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) "
-                       "FROM messages WHERE session_id = ?");
+            Stmt s(db, "SELECT MAX(created_at) FROM messages "
+                       "WHERE session_id = ? AND role = 'assistant'");
             s.bind(1, session_id);
-            if (!s.step() || s.is_null(0)) return;   // nothing staged
-            newest_ms  = s.column_int64(0);
-            assistants = s.column_int(1);
+            if (!s.step() || s.is_null(0)) return;   // no assistant message -> joins
+            newest_assistant_ms = s.column_int64(0);
         }
-        if (assistants == 0) return;
-        if (newest_ms >= now_ms - kSettleMs) return;  // not settled yet
+        if (new_user_created_ms - newest_assistant_ms < kTurnGapMs) return;  // joins
         assemble_one_group(session_id, /*close_group=*/true);
     }
 
