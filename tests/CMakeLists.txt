@@ -120,3 +120,9 @@ if(Python3_FOUND)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/test_plugin_robustness.py)
     set_tests_properties(test_plugin_robustness PROPERTIES TIMEOUT 120)
 endif()
+
+# X45: the JSONL message archive writer (pure file I/O; base dir from
+# test_env.h — no test may write ~/.ragger).
+add_executable(test_message_archive test_message_archive.cpp)
+target_link_libraries(test_message_archive PRIVATE ragger_core)
+add_test(NAME test_message_archive COMMAND test_message_archive)

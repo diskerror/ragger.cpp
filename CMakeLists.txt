@@ -287,6 +287,7 @@ add_library(ragger_core STATIC
     src/user_commands.cpp
     src/export.cpp
     src/memory.cpp
+    src/message_archive.cpp
     src/stats_logger.cpp
     src/server.cpp
     src/inference.cpp
