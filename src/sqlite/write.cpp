@@ -1197,15 +1197,26 @@ static std::string tags_from_metadata(const json& metadata) {
             const std::string& session_guid, bool asc, int limit) {
         std::vector<TurnRecord> out;
         if (session_guid.empty()) return out;
+        // §1b-1 (X40): the turns ingredient orders and timestamps by
+        // started_on, never created_at — created_at is the END of the
+        // exchange and moves when a late reply rebuilds the turn, which
+        // would reshuffle the walk and the tail `skip`. started_on is
+        // NULL for rows written before X32, so COALESCE falls back to
+        // created_at there. The ascending (import) path is unchanged.
+        // turn_summaries_by_session_desc renders the same COALESCE so
+        // the walk's consumed_turn_ts link stays exact.
+        const std::string ts_expr = asc
+            ? "datetime(t.created_at,'unixepoch','localtime')"
+            : "datetime(COALESCE(t.started_on, t.created_at),'unixepoch','localtime')";
         std::string sql =
             "SELECT t.turn_id, t.user_text, t.assistant_text, m.name, "
-            "       datetime(t.created_at,'unixepoch','localtime') "
+            "       " + ts_expr + " "
             "FROM turns t "
             "JOIN sessions ss ON t.session_id = ss.session_id "
             "LEFT JOIN models m ON t.model_id = m.model_id "
             "WHERE ss.guid = ? ";
         sql += asc ? "ORDER BY t.turn_id ASC"
-                   : "ORDER BY t.created_at DESC, t.turn_id DESC";
+                   : "ORDER BY COALESCE(t.started_on, t.created_at) DESC, t.turn_id DESC";
         if (limit > 0) sql += " LIMIT ?";
         Stmt s(db, sql);
         s.bind(1, session_guid);
@@ -2478,17 +2489,23 @@ static std::string tags_from_metadata(const json& metadata) {
     // Turn summaries for a session, newest-first (PHASE5 B.5: reads
     // turn_summaries directly — the summaries.level='turn' rows this used to
     // query have been empty since 0.12).
+    // §1b-1 (X40): order and rendered timestamp follow the owning turn's
+    // started_on (COALESCE to turn_datetime when the turn row is gone or
+    // predates X32) — the SAME key turns_by_session_desc uses, so the
+    // walk's consumed_turn_ts exclusion stays exact when a late reply
+    // rebuild moves the turn's created_at.
     std::vector<SummaryRecord> Backend::Impl::turn_summaries_by_session_desc(
             const std::string& session_guid, int limit) {
         std::vector<SummaryRecord> out;
         if (session_guid.empty()) return out;
         std::string sql =
             "SELECT ts.turn_summary_id, ts.text, '', "
-            "       datetime(ts.turn_datetime,'unixepoch','localtime') "
+            "       datetime(COALESCE(t.started_on, ts.turn_datetime),'unixepoch','localtime') "
             "FROM turn_summaries ts "
             "JOIN sessions ss ON ts.session_id = ss.session_id "
+            "LEFT JOIN turns t ON ts.turn_id = t.turn_id "
             "WHERE ss.guid = ? AND ts.text != '' "
-            "ORDER BY ts.turn_datetime DESC, ts.turn_summary_id DESC";
+            "ORDER BY COALESCE(t.started_on, ts.turn_datetime) DESC, ts.turn_summary_id DESC";
         if (limit > 0) sql += " LIMIT ?";
         Stmt s(db, sql);
         s.bind(1, session_guid);

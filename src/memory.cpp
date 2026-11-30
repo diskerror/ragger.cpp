@@ -839,6 +839,21 @@ int approx_tokens(const std::string& s, float chars_per_token) {
     return static_cast<int>(static_cast<float>(s.size()) / chars_per_token);
 }
 
+// X40: `skip` for the relevance layers (search, documents), whose rows
+// are ordered by score rather than recency: drop the N newest qualifying
+// rows by timestamp before `limit` is applied. Ties drop the
+// earlier-listed (higher-ranked) row. The walk-based kinds (turns,
+// turn_summaries) handle `skip` with their walk pointers instead, so
+// skipped rows can be marked consumed.
+template <typename T, typename TS>
+void drop_n_newest(std::vector<T>& rows, int n, TS ts_of) {
+    for (int i = 0; i < n && !rows.empty(); ++i) {
+        auto newest = std::max_element(rows.begin(), rows.end(),
+            [&](const T& a, const T& b) { return ts_of(a) < ts_of(b); });
+        rows.erase(newest);
+    }
+}
+
 } // namespace
 
 SessionContext build_context(RaggerMemory& memory,
@@ -902,6 +917,14 @@ SessionContext build_context(RaggerMemory& memory,
     auto turns_desc        = backend->turns_by_session_desc(session_id, 0);
     auto turn_summaries    = backend->turn_summaries_by_session_desc(session_id, 0);
 
+    // X40: the episode boundary for `since_episode_boundary` layers. Read
+    // from STORED episodes rows only (last_episode_end) — never from a
+    // queued or requested close (§1b-3b) — so a not-yet-written episode's
+    // span is still emitted as turn summaries. An empty return means "no
+    // boundary", NEVER "boundary at zero": the selector is then a no-op
+    // and every summary qualifies.
+    const std::string episode_boundary = backend->last_episode_end(session_id);
+
     // Walk pointers — index into the newest-first arrays. Turn summaries
     // for raw turns already consumed are skipped via the timestamp
     // overlap check (the chronology link).
@@ -934,10 +957,23 @@ SessionContext build_context(RaggerMemory& memory,
     for (const auto& layer : recipe->layers) {
         switch (layer.kind) {
             case LayerKind::RawTurn: {
+                // X40: `skip` drops the N newest qualifying rows BEFORE
+                // `limit`. Skipped rows are still marked consumed: the
+                // host keeps them verbatim, so a later turn_summaries
+                // layer must not re-emit their summaries. `turns_desc` is
+                // ordered newest-first by COALESCE(started_on, created_at)
+                // — §1b-1: skip counts from the newest started_on, never
+                // created_at.
+                int to_skip = layer.skip;
                 int taken = 0;
                 while (walk_turn < turns_desc.size() &&
                        (layer.limit == 0 || taken < layer.limit)) {
                     const auto& t = turns_desc[walk_turn++];
+                    if (to_skip > 0) {
+                        --to_skip;
+                        consumed_turn_ts.push_back(t.timestamp);
+                        continue;
+                    }
                     rev.push_back({"raw_turn", format_raw_turn(t), t.timestamp});
                     consumed_turn_ts.push_back(t.timestamp);
                     ++taken;
@@ -945,15 +981,49 @@ SessionContext build_context(RaggerMemory& memory,
                 break;
             }
             case LayerKind::TurnSummary: {
+                // X40 `since_episode_boundary` (meaningful only here;
+                // accepted and ignored on every other kind): restrict to
+                // summaries after the last CLOSED episode's span_end —
+                // the span no episode has absorbed. `episode_boundary`
+                // is "" when no episode has ever closed for this session:
+                // that means "no boundary", never "boundary at zero", so
+                // the selector is a no-op and all summaries qualify.
+                // Strictly-after, not at-or-after: an episode's span_end
+                // IS its last member turn's timestamp (handle_episode_close
+                // writes candidates[end-1].epoch), so including it would
+                // re-emit a summary the episode already absorbed (§1b-3b:
+                // no gap, no duplicate).
+                int to_skip = layer.skip;
                 int taken = 0;
                 while (walk_summary < turn_summaries.size() &&
                        (layer.limit == 0 || taken < layer.limit)) {
                     const auto& s = turn_summaries[walk_summary++];
                     // Skip a summary whose source turn was already
-                    // emitted raw — chronology link by timestamp.
+                    // emitted raw — chronology link by timestamp. A
+                    // consumed row is already handled: it does not
+                    // consume a `skip` slot.
                     if (std::find(consumed_turn_ts.begin(),
                                   consumed_turn_ts.end(),
                                   s.timestamp) != consumed_turn_ts.end()) {
+                        continue;
+                    }
+                    if (layer.since_episode_boundary &&
+                        !episode_boundary.empty() &&
+                        !(s.timestamp > episode_boundary)) {
+                        continue;  // inside the closed span — not qualifying
+                    }
+                    if (to_skip > 0) {
+                        // X40: a skipped summary's turn must be marked
+                        // consumed in BOTH directions of the walk, or a
+                        // later RawTurn layer re-emits the turn the host
+                        // already keeps.
+                        --to_skip;
+                        while (walk_turn < turns_desc.size() &&
+                               turns_desc[walk_turn].timestamp >= s.timestamp) {
+                            consumed_turn_ts.push_back(
+                                turns_desc[walk_turn].timestamp);
+                            ++walk_turn;
+                        }
                         continue;
                     }
                     rev.push_back({"turn_summary", s.text, s.timestamp});
@@ -973,9 +1043,15 @@ SessionContext build_context(RaggerMemory& memory,
             }
             case LayerKind::Episode: {
                 // This session's episodes, newest-first (PHASE5 D.3).
+                // X40: `skip` drops the N newest qualifying rows before
+                // `limit` — over-fetch so `wanted` survivors remain.
                 int wanted = layer.limit > 0 ? layer.limit : 1;
+                int to_skip = layer.skip;
                 int taken = 0;
-                for (const auto& e : backend->episodes_by_session_desc(session_id, wanted)) {
+                const int fetch = layer.skip > 0 ? wanted + layer.skip : wanted;
+                for (const auto& e : backend->episodes_by_session_desc(session_id, fetch)) {
+                    if (to_skip > 0) { --to_skip; continue; }
+                    if (taken >= wanted) break;
                     rev.push_back({"episode", e.text, e.timestamp});
                     ++taken;
                 }
@@ -987,9 +1063,17 @@ SessionContext build_context(RaggerMemory& memory,
                 break;
             }
             case LayerKind::Decisions: {
+                // X40: `skip` — current_decisions() is newest-first, so
+                // drop the first `skip` rows of an over-fetched page.
                 int wanted = layer.limit > 0 ? layer.limit : 3;
-                for (const auto& text : backend->current_decisions(wanted)) {
+                int to_skip = layer.skip;
+                int taken = 0;
+                for (const auto& text :
+                         backend->current_decisions(wanted + to_skip)) {
+                    if (to_skip > 0) { --to_skip; continue; }
+                    if (taken >= wanted) break;
                     rev.push_back({"decision", text, ""});
+                    ++taken;
                 }
                 break;
             }
@@ -1009,9 +1093,19 @@ SessionContext build_context(RaggerMemory& memory,
                 // block read oldest-first, matching every other
                 // session-scoped layer (only GeneralSearch pushes the other
                 // way, because it wants best-first output).
+                // X40: `skip` drops the N newest qualifying rows before
+                // `limit` (newest-first page; limit 0 = unlimited stays
+                // unlimited when skip is 0).
+                const int fetch =
+                    layer.limit > 0 ? layer.limit + layer.skip : 0;
+                int to_skip = layer.skip;
+                int taken = 0;
                 for (const auto& k : backend->knowledge_for_context(
-                         layer.of_kind, layer.status, scope_guid, layer.limit)) {
+                         layer.of_kind, layer.status, scope_guid, fetch)) {
+                    if (to_skip > 0) { --to_skip; continue; }
+                    if (layer.limit > 0 && taken >= layer.limit) break;
                     rev.push_back({"knowledge", k.text, k.created_at});
+                    ++taken;
                 }
                 break;
             }
@@ -1034,14 +1128,21 @@ SessionContext build_context(RaggerMemory& memory,
                 if (query.empty()) break;  // nothing to search with → skip
 
                 // Over-fetch so that after dedup we still have enough to emit
-                // `wanted` survivors. K is a small buffer.
+                // `wanted` survivors. K is a small buffer. X40: `skip` adds
+                // to the over-fetch, then the N newest qualifying rows (by
+                // row timestamp) are dropped before survivors are taken —
+                // these rows are score-ordered, not recency-ordered.
                 const int K = 8;
-                auto resp = memory.search(query, wanted + K, 0.0f, {}, session_id);
+                auto resp = memory.search(query, wanted + K + layer.skip,
+                                          0.0f, {}, session_id);
 
                 // Collect survivors best-first. Dedup against text already
                 // pushed by earlier layers into `rev`.
+                auto candidates = resp.results;
+                drop_n_newest(candidates, layer.skip,
+                              [](const SearchResult& r) { return r.timestamp; });
                 std::vector<SearchResult> survivors;
-                for (const auto& r : resp.results) {
+                for (const auto& r : candidates) {
                     if (static_cast<int>(survivors.size()) >= wanted) break;
                     bool dup = false;
                     for (const auto& c : rev) {
@@ -1077,14 +1178,19 @@ SessionContext build_context(RaggerMemory& memory,
                 DocumentSearchQuery q;
                 q.query = query;
                 // Over-fetch so that after dedup we still have `wanted`
-                // survivors (same K convention as GeneralSearch).
+                // survivors (same K convention as GeneralSearch). X40:
+                // `skip` adds to the over-fetch, then the N newest
+                // qualifying hits (by row timestamp) are dropped before
+                // survivors are taken.
                 const int K = 8;
-                q.limit = wanted + K;
+                q.limit = wanted + K + layer.skip;
                 q.mode = "hybrid";  // falls back to text-only without an embedder
                 auto hits = backend->agent_document_search(q);
 
                 // Collect survivors best-first. Dedup against text already
                 // pushed by earlier layers into `rev`, same as GeneralSearch.
+                drop_n_newest(hits, layer.skip,
+                              [](const AgentHit& h) { return h.created; });
                 std::vector<AgentHit> survivors;
                 for (const auto& h : hits) {
                     if (static_cast<int>(survivors.size()) >= wanted) break;
@@ -1126,9 +1232,19 @@ SessionContext build_context(RaggerMemory& memory,
                 // push the other way, because they want best-first output).
                 // The chunk label is "session_title" (singular): it names
                 // one row, while the ingredient names the table.
+                // X40: `skip` drops the N most recently active qualifying
+                // rows before `limit` (0 = unlimited stays unlimited when
+                // skip is 0).
+                const int fetch =
+                    layer.limit > 0 ? layer.limit + layer.skip : 0;
+                int to_skip = layer.skip;
+                int taken = 0;
                 for (const auto& st : backend->recent_session_titles(
-                         layer.limit, session_id)) {
+                         fetch, session_id)) {
+                    if (to_skip > 0) { --to_skip; continue; }
+                    if (layer.limit > 0 && taken >= layer.limit) break;
                     rev.push_back({"session_title", st.name, st.ended_on});
+                    ++taken;
                 }
                 break;
             }

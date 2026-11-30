@@ -10,7 +10,9 @@
 #include "check.h"
 
 #include "nlohmann_json.hpp"
+#include <sqlite3.h>
 
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <print>
@@ -441,9 +443,273 @@ void x38_documents_layer_empty_db(const std::string& db_path) {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X40 — `skip` and `since_episode_boundary` in assembly.
+//
+// Fixture conventions: turns are stored at hourly slots on 2026-10-01
+// (hours 1..7, so the rendered timestamp is "2026-10-01 HH:00:00"); every
+// assertion about WHICH row a chunk came from is by timestamp, not text.
+// -----------------------------------------------------------------------
+
+// Local epoch for "%Y-%m-%d %H:%M:%S" — the same local-time convention
+// resolve_epoch() and datetime(...,'localtime') use.
+static long long x40_epoch(const char* ts) {
+    std::tm tm{};
+    strptime(ts, "%Y-%m-%d %H:%M:%S", &tm);
+    tm.tm_isdst = -1;
+    return static_cast<long long>(mktime(&tm));
+}
+
+// Seed n turns at hours first_hour..first_hour+n-1 on 2026-10-01; with
+// `summarize`, give each a turn summary. Returns turn ids chronological.
+static std::vector<int> x40_seed(ragger::RaggerMemory& mem, const std::string& guid,
+                                 int first_hour, int n, bool summarize) {
+    std::vector<int> ids;
+    for (int i = 0; i < n; ++i) {
+        const int h = first_hour + i;
+        const std::string ts = "2026-10-01 0" + std::to_string(h) + ":00:00";
+        const std::string tag = guid + " t" + std::to_string(h);
+        const int t = mem.store_turn(tag, "ans " + tag, "test-model",
+                                     true, guid, ts);
+        CHECK(t > 0);
+        if (summarize)
+            CHECK(mem.backend()->finalize_turn_summary(t, "summary " + tag,
+                                                       "summarizer-model"));
+        ids.push_back(t);
+    }
+    return ids;
+}
+
+static int x40_summary_id(const std::string& db_path, int turn_id) {
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    const std::string sql = "SELECT turn_summary_id FROM turn_summaries WHERE turn_id = " +
+                            std::to_string(turn_id);
+    CHECK(sqlite3_prepare_v2(raw, sql.c_str(), -1, &st, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_ROW);
+    const int id = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(raw);
+    return id;
+}
+
+static void x40_close_episode(ragger::RaggerMemory& mem, const std::string& db_path,
+                              const std::string& guid, const std::string& text,
+                              const std::vector<int>& turn_ids,
+                              const char* span_start, const char* span_end) {
+    ragger::EpisodeClose ec;
+    ec.text = text;
+    ec.model_name = "summarizer-model";
+    ec.session_guid = guid;
+    ec.span_start = x40_epoch(span_start);
+    ec.span_end = x40_epoch(span_end);
+    for (const int t : turn_ids) ec.member_turn_summary_ids.push_back(x40_summary_id(db_path, t));
+    CHECK(mem.backend()->store_episode_close(ec) > 0);
+}
+
+// Write every x40 recipe file. MUST run before the first build_context()
+// call in this process (the recipe cache loads once per recipes dir).
+static void x40_write_recipes() {
+    std::error_code ec;
+    const std::string rdir = ragger::config().resolved_recipes_dir();
+    std::filesystem::create_directories(rdir, ec);
+    auto w = [&](const char* file, const char* body) {
+        std::ofstream f(std::string(rdir) + "/" + file);
+        f << body;
+    };
+    w("x40_skip_turns.json",
+      R"({"name":"x40_skip_turns","layers":[{"kind":"turns","skip":1,"limit":2}]})");
+    w("x40_skip_beyond.json",
+      R"({"name":"x40_skip_beyond","layers":[{"kind":"turns","skip":10,"limit":2}]})");
+    w("x40_skip_consumed.json",
+      R"({"name":"x40_skip_consumed","layers":[{"kind":"turns","skip":1,"limit":1},)"
+      R"({"kind":"turn_summaries","limit":0}]})");
+    w("x40_boundary.json",
+      R"({"name":"x40_boundary","layers":[{"kind":"turn_summaries","limit":0,)"
+      R"("since_episode_boundary":true}]})");
+    // Layer order note: `rev` is reversed at the end, so the LAST-listed
+    // layer reads FIRST in the payload. To get "the stored episode, then
+    // the turn summaries", episodes must be listed after turn_summaries.
+    w("x40_ladder.json",
+      R"({"name":"x40_ladder","layers":[{"kind":"turn_summaries","limit":0,)"
+      R"("since_episode_boundary":true},{"kind":"episodes","limit":2}]})");
+    w("x40_started_on.json",
+      R"({"name":"x40_started_on","layers":[{"kind":"turns","skip":1,"limit":2}]})");
+}
+
+// X40 test 1: {"kind":"turns","skip":1,"limit":2} over a session of 5
+// turns emits turns 4 and 3 counting back from the newest (newest = 5),
+// not 5 and 4.
+void x40_skip_drops_newest(const std::string& db_path) {
+    std::print("  x40_skip_drops_newest...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s1";
+    x40_seed(mem, g, 1, 5, false);
+    const auto ctx = ragger::build_context(mem, g, "x40_skip_turns");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 2);
+    // Chronological output: turn 3 (03:00) then turn 4 (04:00). The newest
+    // (05:00) is skipped. Assert by timestamp, not text.
+    CHECK(ctx.chunks.size() == 2 && ctx.chunks[0].timestamp == "2026-10-01 03:00:00");
+    CHECK(ctx.chunks.size() < 2 || ctx.chunks[1].timestamp == "2026-10-01 04:00:00");
+    std::println(" OK");
+}
+
+// X40 test 2: [{turns, skip:1, limit:1}, {turn_summaries, limit:0}] never
+// emits a turn summary for the skipped newest turn (05:00) nor for the
+// emitted raw turn (04:00) — the skipped row must still be marked consumed.
+void x40_skip_marks_consumed(const std::string& db_path) {
+    std::print("  x40_skip_marks_consumed...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s2";
+    x40_seed(mem, g, 1, 5, true);
+    const auto ctx = ragger::build_context(mem, g, "x40_skip_consumed");
+    CHECK(ctx.enabled);
+    int raw = 0, sums = 0;
+    for (const auto& c : ctx.chunks) {
+        if (c.kind == "raw_turn") {
+            ++raw;
+            CHECK(c.timestamp == "2026-10-01 04:00:00");  // skipped 05:00
+        }
+        if (c.kind == "turn_summary") {
+            ++sums;
+            // Neither the skipped newest turn nor the emitted raw turn may
+            // re-appear as a summary (assert by timestamp).
+            CHECK(c.timestamp != "2026-10-01 04:00:00");
+            CHECK(c.timestamp != "2026-10-01 05:00:00");
+        }
+    }
+    CHECK(raw == 1);
+    CHECK(sums == 3);  // turns 1, 2, 5
+    std::println(" OK");
+}
+
+// X40 test 3: since_episode_boundary with one closed episode covering the
+// three oldest of five turns: only the summaries of the two newest turns
+// are emitted.
+void x40_since_episode_boundary(const std::string& db_path) {
+    std::print("  x40_since_episode_boundary...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s3";
+    const auto turns = x40_seed(mem, g, 1, 5, true);
+    // One closed episode over the three oldest turns: its span_end is the
+    // third turn's time (the shape handle_episode_close writes).
+    x40_close_episode(mem, db_path, g, "x40s3 episode",
+                      {turns[0], turns[1], turns[2]},
+                      "2026-10-01 01:00:00", "2026-10-01 03:00:00");
+    const auto ctx = ragger::build_context(mem, g, "x40_boundary");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 2);
+    for (const auto& c : ctx.chunks) CHECK(c.kind == "turn_summary");
+    CHECK(ctx.chunks.size() == 2 && ctx.chunks[0].timestamp == "2026-10-01 04:00:00");
+    CHECK(ctx.chunks.size() < 2 || ctx.chunks[1].timestamp == "2026-10-01 05:00:00");
+    std::println(" OK");
+}
+
+// X40 test 4: since_episode_boundary on a session with no closed episode:
+// all summaries emitted (no-op — an empty last_episode_end means "no
+// boundary", never "boundary at zero").
+void x40_boundary_no_episode(const std::string& db_path) {
+    std::print("  x40_boundary_no_episode...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s4";
+    x40_seed(mem, g, 1, 5, true);
+    const auto ctx = ragger::build_context(mem, g, "x40_boundary");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 5);
+    for (const auto& c : ctx.chunks) CHECK(c.kind == "turn_summary");
+    std::println(" OK");
+}
+
+// X40 test 5: skip larger than the number of rows: no chunks, no throw.
+void x40_skip_beyond_rows(const std::string& db_path) {
+    std::print("  x40_skip_beyond_rows...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s5";
+    x40_seed(mem, g, 1, 5, false);
+    const auto ctx = ragger::build_context(mem, g, "x40_skip_beyond");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.empty());
+    std::println(" OK");
+}
+
+// §1b-1 pin: order and `skip` count from the newest turns.started_on, never
+// created_at. A late reply rebuild moves turn A's created_at to the newest
+// slot; its started_on stays put, so B is still the newest turn and A is
+// what skip:1/limit:1 emits.
+void x40_skip_counts_from_started_on(const std::string& db_path) {
+    std::print("  x40_skip_counts_from_started_on...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s6";
+    const int ta = mem.store_turn("x40so A q", "a", "test-model", true, g,
+                                  "2026-10-01 11:00:00", "", "",
+                                  x40_epoch("2026-10-01 10:30:00"));
+    const int tb = mem.store_turn("x40so B q", "b", "test-model", true, g,
+                                  "2026-10-01 12:00:00", "", "",
+                                  x40_epoch("2026-10-01 11:30:00"));
+    CHECK(ta > 0 && tb > 0);
+    // Late reply rebuilds A: created_at moves to 13:00; started_on never moves.
+    CHECK(mem.update_turn_meta(ta, "2026-10-01 13:00:00"));
+    const auto ctx = ragger::build_context(mem, g, "x40_started_on");
+    CHECK(ctx.enabled);
+    // Newest by started_on is B (11:30) — skip:1 drops B, so only A is
+    // emitted even though A's created_at (13:00) is the newest row.
+    CHECK(ctx.chunks.size() == 1);
+    CHECK(ctx.chunks.size() == 1 &&
+          ctx.chunks[0].text.find("x40so A q") != std::string::npos);
+    std::println(" OK");
+}
+
+// §1b-3b test: one stored episode, then 4 turns whose close is queued but
+// not run -> payload = the stored episode, then all 4 turn summaries; no
+// gap, no duplicate. After the episode row lands, the next build shows the
+// episodes and not those 4 summaries.
+void x40_boundary_ladder_queued_close(const std::string& db_path) {
+    std::print("  x40_boundary_ladder_queued_close...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x40-s7";
+    const auto closed = x40_seed(mem, g, 1, 3, true);
+    x40_close_episode(mem, db_path, g, "x40s7 episode one",
+                      {closed[0], closed[1], closed[2]},
+                      "2026-10-01 01:00:00", "2026-10-01 03:00:00");
+    // The open tail: 4 more turns + summaries; their EpisodeClose is
+    // queued but NOT run — no second episodes row exists yet.
+    const auto tail = x40_seed(mem, g, 4, 4, true);
+    const auto ctx = ragger::build_context(mem, g, "x40_ladder");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 5);
+    // Episode first (chronological output), then exactly the 4 tail
+    // summaries — no gap, no duplicate of the closed span.
+    CHECK(ctx.chunks.size() == 5 && ctx.chunks[0].kind == "episode");
+    static const char* kTailTs[] = {"2026-10-01 04:00:00", "2026-10-01 05:00:00",
+                                    "2026-10-01 06:00:00", "2026-10-01 07:00:00"};
+    for (size_t i = 0; i + 1 < ctx.chunks.size() && i < 4; ++i) {
+        CHECK(ctx.chunks[i + 1].kind == "turn_summary");
+        CHECK(ctx.chunks[i + 1].timestamp == kTailTs[i]);
+    }
+    // The queued close lands: the episode row is written.
+    x40_close_episode(mem, db_path, g, "x40s7 episode two", tail,
+                      "2026-10-01 04:00:00", "2026-10-01 07:00:00");
+    const auto ctx2 = ragger::build_context(mem, g, "x40_ladder");
+    CHECK(ctx2.enabled);
+    CHECK(ctx2.chunks.size() == 2);
+    int episodes = 0, sums = 0;
+    for (const auto& c : ctx2.chunks) {
+        if (c.kind == "episode") ++episodes;
+        if (c.kind == "turn_summary") ++sums;
+    }
+    CHECK(episodes == 2);
+    CHECK(sums == 0);  // the boundary moved past all four tail summaries
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("x35_recipe");
     std::println("test_recipe:");
+    // Recipe files must exist before the first build_context() call (the
+    // cache loads once per recipes dir per process).
+    x40_write_recipes();
     x35_builtins_parse_unchanged();
     x35_legacy_count_alias();
     x35_layer_defaults();
@@ -463,6 +729,13 @@ int main() {
         std::filesystem::exists(env.model_dir() + "/onnx/model.onnx")) {
         x38_documents_layer_e2e(env.base() + "/x38_doc.db");
         x38_documents_layer_empty_db(env.base() + "/x38_doc_empty.db");
+        x40_skip_drops_newest(env.base() + "/x40_skip.db");
+        x40_skip_marks_consumed(env.base() + "/x40_consumed.db");
+        x40_since_episode_boundary(env.base() + "/x40_boundary.db");
+        x40_boundary_no_episode(env.base() + "/x40_no_ep.db");
+        x40_skip_beyond_rows(env.base() + "/x40_beyond.db");
+        x40_skip_counts_from_started_on(env.base() + "/x40_started.db");
+        x40_boundary_ladder_queued_close(env.base() + "/x40_ladder.db");
     } else {
         std::println("  x38_documents_layer_e2e: SKIPPED (no model)");
     }
