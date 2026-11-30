@@ -27,6 +27,12 @@
  *                      nothing: the project rollup layer is gone at 0.17.
  *   decisions        — current knowledge rows (kind='decision'), up to
  *                      `limit`
+ *   knowledge        — X37: any knowledge row (decision | insight | note),
+ *                      narrowed by `of_kind` and `status` and by `scope`
+ *                      (session = this session only, all = corpus-wide),
+ *                      up to `limit`, emitted oldest-first. `decisions`
+ *                      keeps its own behaviour and is NOT a special case
+ *                      of this kind.
  *   search (alias: general_search)
  *                      — up to `limit` relevance-ranked results from across
  *                      ALL turn summaries, episodes, knowledge and documents
@@ -61,6 +67,7 @@ enum class LayerKind {
     ProjectSummary,  // parses only; emits nothing (layer removed at 0.17)
     Decisions,
     GeneralSearch,
+    Knowledge,       // X37: generalized decisions — any knowledge row
 };
 
 /// How a layer chooses its rows. Default Recency, except GeneralSearch →

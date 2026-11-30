@@ -296,8 +296,9 @@ void x35_kind_alias_table() {
         {"search",          LayerKind::GeneralSearch},
         {"general_search",  LayerKind::GeneralSearch},
         {"project_summary", LayerKind::ProjectSummary},
-        // "knowledge", "documents" and "sessions" get their lines when
-        // X37/X38/X39 introduce their LayerKind enumerators.
+        {"knowledge",       LayerKind::Knowledge},
+        // "documents" and "sessions" get their lines when X38/X39
+        // introduce their LayerKind enumerators.
     };
     for (const auto& p : pairs) {
         const std::string doc =
@@ -334,6 +335,35 @@ void x35_match_parsing() {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X37: the `knowledge` kind and its filter fields parse.
+// -----------------------------------------------------------------------
+
+void x37_knowledge_layer_parses() {
+    std::print("  x37_knowledge_layer_parses...");
+    const Recipe r = ragger::parse_recipe(nlohmann::json::parse(R"({
+        "name": "x",
+        "layers": [
+            {"kind": "knowledge", "of_kind": "insight", "scope": "all", "limit": 4},
+            {"kind": "knowledge"}
+        ]
+    })"), "x");
+    CHECK(r.layers.size() == 2);
+    const RecipeLayer& k = r.layers[0];
+    CHECK(k.kind == LayerKind::Knowledge);
+    CHECK(k.of_kind == "insight");
+    CHECK(k.status.empty());
+    CHECK(k.scope == ragger::LayerScope::All);
+    CHECK(k.limit == 4);
+    // Default scope is the current session (X37 contract).
+    const RecipeLayer& d = r.layers[1];
+    CHECK(d.kind == LayerKind::Knowledge);
+    CHECK(d.scope == ragger::LayerScope::Session);
+    CHECK(d.of_kind.empty());
+    CHECK(d.status.empty());
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("x35_recipe");
     std::println("test_recipe:");
@@ -349,6 +379,7 @@ int main() {
     x35_unknown_kind_skips_layer();
     x35_kind_alias_table();
     x35_match_parsing();
+    x37_knowledge_layer_parses();
     std::println("test_recipe: all OK");
     return 0;
 }

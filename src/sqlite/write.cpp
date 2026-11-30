@@ -3068,6 +3068,50 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
+    // X37: the read behind the `knowledge` ingredient — same table, same
+    // newest-first order, but every filter is a parameter instead of a
+    // literal. The `status == ""` case is current_decisions()'s active-set
+    // predicate copied VERBATIM (`status = 'current'`), and so is its habit
+    // of skipping empty-text rows: the two reads must never disagree about
+    // what "active" means, and the test asserts they return the same set for
+    // decision rows. If current_decisions() ever changes, change this too.
+    std::vector<KnowledgeRow> Backend::Impl::knowledge_for_context(
+            const std::string& kind, const std::string& status,
+            const std::string& session_guid, int limit) {
+        std::vector<KnowledgeRow> out;
+        std::string sql =
+            "SELECT k.knowledge_id, k.kind, k.text, "
+            "       datetime(k.created_at,'unixepoch','localtime') "
+            "FROM knowledge k";
+        // Corpus-wide when no guid; otherwise only rows whose session_id
+        // resolves to that guid (an unknown guid matches nothing — the
+        // ruling every other session-scoped read follows).
+        if (!session_guid.empty())
+            sql += " JOIN sessions ss ON k.session_id = ss.session_id";
+        sql += " WHERE 1=1";
+        if (!kind.empty())   sql += " AND k.kind = ?";
+        if (status.empty())  sql += " AND k.status = 'current'";
+        else                 sql += " AND k.status = ?";
+        if (!session_guid.empty()) sql += " AND ss.guid = ?";
+        sql += " ORDER BY k.created_at DESC, k.knowledge_id DESC";
+        if (limit > 0) sql += " LIMIT ?";   // 0 = unlimited
+        Stmt s(db, sql);
+        // Binds follow the order the placeholders appear in the SQL above.
+        int idx = 1;
+        if (!kind.empty())        s.bind(idx++, kind);
+        if (!status.empty())      s.bind(idx++, status);
+        if (!session_guid.empty()) s.bind(idx++, session_guid);
+        if (limit > 0)            s.bind(idx, limit);
+        while (s.step()) {
+            auto text = s.column_text(2);
+            if (text.empty()) continue;   // verbatim: see current_decisions()
+            out.push_back({s.column_int(0), s.column_text(1),
+                           std::move(text), s.column_text(3)});
+        }
+        return out;
+    }
+
+
     // LR S60: the old CLI-only status setter is gone — `decision
     // set-status` now goes through agent_update on knowledge:<id>, like
     // every other status change. One write path, one status discipline.

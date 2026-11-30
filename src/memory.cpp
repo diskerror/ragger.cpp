@@ -975,6 +975,28 @@ SessionContext build_context(RaggerMemory& memory,
                 }
                 break;
             }
+            case LayerKind::Knowledge: {
+                // X37: the generalized decisions layer. `of_kind` filters
+                // knowledge.kind ("" = any), `status` filters
+                // knowledge.status ("" = the default active set, exactly
+                // current_decisions()'s definition), and `scope` picks the
+                // corpus: Session (the default) passes this session's guid,
+                // All passes "" (corpus-wide). `limit` counts rows; 0 means
+                // unlimited, which is the backend's documented contract.
+                const std::string scope_guid =
+                    layer.scope == LayerScope::All ? std::string() : session_id;
+                // ORDERING: knowledge_for_context returns newest-first and
+                // `rev` is newest-first, so pushing in the returned order
+                // pushes NEWEST-FIRST — the final reverse then makes this
+                // block read oldest-first, matching every other
+                // session-scoped layer (only GeneralSearch pushes the other
+                // way, because it wants best-first output).
+                for (const auto& k : backend->knowledge_for_context(
+                         layer.of_kind, layer.status, scope_guid, layer.limit)) {
+                    rev.push_back({"knowledge", k.text, k.created_at});
+                }
+                break;
+            }
             case LayerKind::GeneralSearch: {
                 // Relevance pass with the asking session EXCLUDED (X52, design
                 // §6): surface the most relevant context from anywhere else in

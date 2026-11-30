@@ -59,6 +59,19 @@ struct KnowledgeResult {
     std::vector<std::pair<int,float>> possible_supersedes;
 };
 
+/// A knowledge row read back for a context layer (X37,
+/// knowledge_for_context). No existing record fits: SummaryRecord has no
+/// `kind`, and KnowledgeResult describes a WRITE, not a read.
+/// `created_at` is the rendered local wall-time ("YYYY-MM-DD HH:MM:SS"),
+/// the same convention as SummaryRecord::timestamp, so X41's `render` and
+/// the chunk timestamp can use it directly.
+struct KnowledgeRow {
+    int         id;
+    std::string kind;                 ///< decision | insight | note
+    std::string text;
+    std::string created_at;
+};
+
 struct SearchResult {
     int         id;
     std::string text;

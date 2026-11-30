@@ -142,6 +142,9 @@ public:
     std::optional<std::string> turn_assistant_text(int turn_id) override;
     std::vector<std::string> current_decisions(int limit) override;
     std::vector<std::string> decisions_by_status(const std::string& status, int limit) override;
+    std::vector<KnowledgeRow> knowledge_for_context(
+        const std::string& kind, const std::string& status,
+        const std::string& session_guid, int limit) override;
     std::vector<TurnRecord> unsummarized_turns(int limit = 0) override;
 
     // --- v0.12.0 turn_id-based turn-summary methods (schema migration) ---

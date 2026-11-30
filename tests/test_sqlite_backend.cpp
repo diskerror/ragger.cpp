@@ -10777,6 +10777,175 @@ void x52_test_search_no_session_excludes_nothing(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X37: knowledge_for_context — the generalized read behind the new
+// `knowledge` ingredient. Rows of all three kinds across two sessions with
+// mixed statuses; every clause of the contract gets its own assert.
+// -----------------------------------------------------------------------
+
+// Create a session (store_turn creates the sessions row) so a knowledge
+// row's session_guid has something to resolve to.
+static void x37_make_session(ragger::sqlite::Backend& db, const std::string& guid) {
+    const int t = db.store_turn("x37 question " + guid, "x37 answer " + guid,
+                                "test-model", false, guid, "2026-08-01 09:00:00");
+    CHECK(t > 0);
+}
+
+static std::vector<std::string> x37_texts(const std::vector<ragger::KnowledgeRow>& rows) {
+    std::vector<std::string> out;
+    for (const auto& r : rows) out.push_back(r.text);
+    return out;
+}
+
+void x37_test_knowledge_for_context(ragger::Embedder& emb) {
+    std::println("  x37_test_knowledge_for_context...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+
+    const std::string A = "x37-sess-A", B = "x37-sess-B";
+    x37_make_session(db, A);
+    x37_make_session(db, B);
+    const int ep = p1_make_episode(db, "x37-evidence");
+
+    ragger::KnowledgeInput in;
+    in.kind = "decision";
+    in.trigger = "Use when testing X37";
+    in.session_guid = A;
+    in.source_timestamp = "2026-08-01 10:00:00";
+    in.text = "x37 decision one in A";
+    const int d_a = db.store_knowledge(in).id;
+
+    in.session_guid = B;
+    in.source_timestamp = "2026-08-01 11:00:00";
+    in.text = "x37 decision two in B";
+    const int d_b = db.store_knowledge(in).id;
+
+    // A retired decision: created current, then curated — current ->
+    // retired is a legal transition, and 'retired' is never creatable.
+    in.session_guid = A;
+    in.source_timestamp = "2026-08-01 12:00:00";
+    in.text = "x37 decision retired in A";
+    const int d_ret = db.store_knowledge(in).id;
+    {
+        ragger::UpdateRequest u;
+        u.id = "knowledge:" + std::to_string(d_ret);
+        u.status = "retired";
+        db.agent_update(u);
+    }
+
+    in.trigger.clear();
+    in.evidence = {ep};
+    in.kind = "insight";
+    in.session_guid = A;
+    in.source_timestamp = "2026-08-01 13:00:00";
+    in.text = "x37 insight in A";
+    const int i_a = db.store_knowledge(in).id;
+
+    in.evidence.clear();
+    in.kind = "note";
+    in.session_guid = B;
+    in.source_timestamp = "2026-08-01 14:00:00";
+    in.text = "x37 note in B";
+    const int n_b = db.store_knowledge(in).id;
+    (void)d_b; (void)n_b;
+
+    // 1. of_kind filter: only insights.
+    {
+        const auto rows = db.knowledge_for_context("insight", "", "", 0);
+        CHECK(rows.size() == 1);
+        CHECK(!rows.empty() && rows[0].kind == "insight");
+        CHECK(!rows.empty() && rows[0].id == i_a);
+        CHECK(!rows.empty() && rows[0].text == "x37 insight in A");
+        // X41's render needs a usable timestamp on every row.
+        CHECK(!rows.empty() && !rows[0].created_at.empty());
+    }
+
+    // 2. kind "" = any kind. status "" is the default ACTIVE set, so the
+    //    retired row stays out: 4 rows, all three kinds represented.
+    {
+        const auto rows = db.knowledge_for_context("", "", "", 0);
+        CHECK(rows.size() == 4);
+        bool saw_decision = false, saw_insight = false, saw_note = false;
+        for (const auto& r : rows) {
+            if (r.kind == "decision") saw_decision = true;
+            if (r.kind == "insight")  saw_insight  = true;
+            if (r.kind == "note")     saw_note     = true;
+        }
+        CHECK(saw_decision); CHECK(saw_insight); CHECK(saw_note);
+    }
+
+    // 3. session_guid set: only that session's rows.
+    {
+        const auto rows = db.knowledge_for_context("", "", A, 0);
+        CHECK(rows.size() == 2);            // d_a + i_a (retired excluded)
+        for (const auto& r : rows)
+            CHECK(r.text.find(" in A") != std::string::npos);
+    }
+
+    // 4. limit=2 returns 2, newest-first.
+    {
+        const auto rows = db.knowledge_for_context("", "", "", 2);
+        CHECK(rows.size() == 2);
+        if (rows.size() == 2) {
+            CHECK(rows[0].text == "x37 note in B");       // 14:00 — newest
+            CHECK(rows[1].text == "x37 insight in A");    // 13:00
+            CHECK(rows[0].created_at >= rows[1].created_at);
+        }
+    }
+
+    // 5. status="retired" returns only retired rows.
+    {
+        const auto rows = db.knowledge_for_context("", "retired", "", 0);
+        CHECK(rows.size() == 1);
+        CHECK(!rows.empty() && rows[0].id == d_ret);
+    }
+
+    // 6. status "" is EXACTLY current_decisions()'s set for decision rows —
+    //    the two must never disagree about what "active" means.
+    {
+        const auto k = db.knowledge_for_context("decision", "", "", 0);
+        const auto c = db.current_decisions(100);
+        CHECK(x37_texts(k) == c);
+        CHECK(c.size() == 2);
+    }
+
+    db.close();
+    cleanup();
+}
+
+// X37 compatibility pin: `decisions` is NOT rewritten as a special case of
+// `knowledge`. A recipe using "decisions" still emits chunks tagged
+// "decision" — never "knowledge" — with exactly the texts
+// current_decisions() returns, in the same order.
+void x37_test_decisions_layer_unchanged(ragger::Embedder& emb) {
+    std::println("  x37_test_decisions_layer_unchanged...");
+    cleanup();
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(TEMP_DB);
+    const std::string A = "x37-dec-A";
+    const int t = mem.store_turn("x37 dec question", "x37 dec answer",
+                                 "test-model", false, A, "2026-08-02 09:00:00");
+    CHECK(t > 0);
+    ragger::KnowledgeInput in;
+    in.kind = "decision";
+    in.trigger = "Use when checking X37 compatibility";
+    in.session_guid = A;
+    in.source_timestamp = "2026-08-02 10:00:00";
+    in.text = "x37 pinned decision";
+    CHECK(mem.store_knowledge(in).id > 0);
+
+    const auto ctx = ragger::build_context(mem, A, "");   // natural_fading
+    CHECK(ctx.enabled);
+    const auto dec = x52_chunks_of(ctx, "decision");
+    CHECK(x52_any_has(dec, "x37 pinned decision"));
+    // The new kind never renames the old one's chunks.
+    for (const auto& c : ctx.chunks) CHECK(c.kind != "knowledge");
+    // natural_fading's decisions layer asks for 3 — same call, same rows.
+    CHECK(dec == mem.current_decisions(3));
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -11011,6 +11180,11 @@ int main() {
     x52_test_episode_layer_keeps_own(emb);
     x52_test_compaction_recipe_nonempty(emb);
     x52_test_search_no_session_excludes_nothing(emb);
+
+    // X37: the knowledge ingredient's backend read, and the pin that the
+    // `decisions` layer is untouched by it.
+    x37_test_knowledge_for_context(emb);
+    x37_test_decisions_layer_unchanged(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

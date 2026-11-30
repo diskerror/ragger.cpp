@@ -288,6 +288,13 @@ std::vector<std::string> Backend::decisions_by_status(const std::string& status,
     return pImpl->decisions_by_status(status, limit);
 }
 
+std::vector<KnowledgeRow> Backend::knowledge_for_context(
+        const std::string& kind, const std::string& status,
+        const std::string& session_guid, int limit) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->knowledge_for_context(kind, status, session_guid, limit);
+}
+
 std::vector<TurnRecord> Backend::unsummarized_turns(int limit) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
     return pImpl->unsummarized_turns(limit);

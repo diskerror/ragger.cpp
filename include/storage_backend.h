@@ -401,6 +401,17 @@ public:
     virtual std::vector<std::string> decisions_by_status(const std::string& status,
                                                          int limit) = 0;
 
+    /// Knowledge rows for a context layer, newest-first.
+    /// `kind`   — "" means any kind.
+    /// `status` — "" means the default active set, exactly as
+    ///            current_decisions() defines it; otherwise an exact match.
+    /// `session_guid` — "" means corpus-wide; otherwise only rows whose
+    ///            session_id resolves to that guid.
+    /// `limit`  — 0 means unlimited.
+    virtual std::vector<KnowledgeRow> knowledge_for_context(
+        const std::string& kind, const std::string& status,
+        const std::string& session_guid, int limit) = 0;
+
     /// Turns that don't yet have a `turn_summaries` row — LEFT JOIN
     /// turn_summaries ON turn_id WHERE none exists; partial turns
     /// (assistant_text NULL) are excluded.

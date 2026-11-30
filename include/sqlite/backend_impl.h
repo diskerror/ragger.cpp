@@ -820,6 +820,15 @@ struct Backend::Impl {
     // session's context).
     std::vector<std::string> decisions_by_status(const std::string& status, int limit);
 
+    // X37: knowledge rows for a context layer, newest-first — the read
+    // behind the `knowledge` ingredient. See storage_backend.h for the
+    // filter contract; the `status == ""` case reuses current_decisions()'s
+    // active-set predicate verbatim (the two must never disagree).
+    std::vector<KnowledgeRow> knowledge_for_context(const std::string& kind,
+                                                    const std::string& status,
+                                                    const std::string& session_guid,
+                                                    int limit);
+
     // PHASE8: the old summary text-update / tag-setter / generic update_text are gone
     // (text is never rewritten in place; tags/status change via agent_update).
 

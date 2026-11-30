@@ -32,10 +32,12 @@ const std::unordered_map<std::string, LayerKind>& layer_kind_map() {
         // Parses but emits nothing at 0.17 (project rollups removed).
         {"project_summary", LayerKind::ProjectSummary},
         {"decisions",       LayerKind::Decisions},
+        // X37: the generalized decisions kind — any knowledge row.
+        {"knowledge",       LayerKind::Knowledge},
         {"search",          LayerKind::GeneralSearch},
         {"general_search",  LayerKind::GeneralSearch},  // alias
-        // "knowledge", "documents" and "sessions" join this table in
-        // X37/X38/X39 together with their LayerKind enumerators.
+        // "documents" and "sessions" join this table in X38/X39 together
+        // with their LayerKind enumerators.
     };
     return m;
 }
