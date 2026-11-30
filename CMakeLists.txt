@@ -269,6 +269,7 @@ add_library(ragger_core STATIC
     src/episode_boundaries.cpp
     src/recipe.cpp
     src/recipe_cli.cpp
+    src/budget.cpp
     src/embedder.cpp
     src/tokenizer_wrapper.cpp
     src/fts_tokenize.cpp

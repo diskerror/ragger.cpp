@@ -132,3 +132,8 @@ add_test(NAME test_message_archive COMMAND test_message_archive)
 add_executable(test_recipe test_recipe.cpp)
 target_link_libraries(test_recipe PRIVATE ragger_core)
 add_test(NAME test_recipe COMMAND test_recipe)
+
+# X36: the budget allocator (pure arithmetic; no DB, no backend).
+add_executable(test_budget test_budget.cpp)
+target_link_libraries(test_budget PRIVATE ragger_core)
+add_test(NAME test_budget COMMAND test_budget)
