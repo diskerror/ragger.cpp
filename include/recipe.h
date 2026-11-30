@@ -33,6 +33,12 @@
  *                      up to `limit`, emitted oldest-first. `decisions`
  *                      keeps its own behaviour and is NOT a special case
  *                      of this kind.
+ *   documents        — X38: relevance-ranked chunks from the documents
+ *                      corpus ONLY (never diluted by conversational rows
+ *                      the way `search` is), up to `limit`, emitted
+ *                      best-first. Query = the same string `search` builds:
+ *                      current session's latest user turn + up to 2 most
+ *                      recent turn summaries.
  *   search (alias: general_search)
  *                      — up to `limit` relevance-ranked results from across
  *                      ALL turn summaries, episodes, knowledge and documents
@@ -68,6 +74,7 @@ enum class LayerKind {
     Decisions,
     GeneralSearch,
     Knowledge,       // X37: generalized decisions — any knowledge row
+    Document,        // X38: document chunks only (documents table)
 };
 
 /// How a layer chooses its rows. Default Recency, except GeneralSearch →

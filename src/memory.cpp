@@ -913,6 +913,24 @@ SessionContext build_context(RaggerMemory& memory,
     std::vector<ContextChunk> rev;
     auto consumed_turn_ts = std::vector<std::string>{};  // for overlap skip
 
+    // X38: the relevance query shared by every relevance-style layer
+    // (GeneralSearch, Document): the current session's latest user turn +
+    // up to the 2 most recent turn summaries, concatenated into one
+    // string. Both layers MUST build their query through this helper so
+    // they stay in step.
+    auto relevance_query = [&]() -> std::string {
+        std::string query;
+        if (!turns_desc.empty() && !turns_desc[0].user_text.empty()) {
+            query += turns_desc[0].user_text;
+        }
+        for (size_t i = 0; i < turn_summaries.size() && i < 2; ++i) {
+            if (turn_summaries[i].text.empty()) continue;
+            if (!query.empty()) query += "\n";
+            query += turn_summaries[i].text;
+        }
+        return query;
+    };
+
     for (const auto& layer : recipe->layers) {
         switch (layer.kind) {
             case LayerKind::RawTurn: {
@@ -1011,16 +1029,8 @@ SessionContext build_context(RaggerMemory& memory,
                 int wanted = layer.limit > 0 ? layer.limit : 5;
 
                 // Query = current session's latest user turn + up to the 2
-                // most recent turn summaries, concatenated into one string.
-                std::string query;
-                if (!turns_desc.empty() && !turns_desc[0].user_text.empty()) {
-                    query += turns_desc[0].user_text;
-                }
-                for (size_t i = 0; i < turn_summaries.size() && i < 2; ++i) {
-                    if (turn_summaries[i].text.empty()) continue;
-                    if (!query.empty()) query += "\n";
-                    query += turn_summaries[i].text;
-                }
+                // most recent turn summaries (shared helper, X38).
+                const std::string query = relevance_query();
                 if (query.empty()) break;  // nothing to search with → skip
 
                 // Over-fetch so that after dedup we still have enough to emit
@@ -1050,6 +1060,54 @@ SessionContext build_context(RaggerMemory& memory,
                 // reverse when pushing.
                 for (auto it = survivors.rbegin(); it != survivors.rend(); ++it) {
                     rev.push_back({"general_search", it->text, it->timestamp});
+                }
+                break;
+            }
+            case LayerKind::Document: {
+                // X38: document chunks ONLY — never diluted by
+                // conversational rows the way GeneralSearch is. Reuses the
+                // existing document-specific search path
+                // (agent_document_search / DocumentSearchQuery); no new
+                // SQL. The query string is the same one GeneralSearch
+                // builds, via the shared relevance_query() helper above.
+                int wanted = layer.limit > 0 ? layer.limit : 5;
+                const std::string query = relevance_query();
+                if (query.empty()) break;  // nothing to search with → skip
+
+                DocumentSearchQuery q;
+                q.query = query;
+                // Over-fetch so that after dedup we still have `wanted`
+                // survivors (same K convention as GeneralSearch).
+                const int K = 8;
+                q.limit = wanted + K;
+                q.mode = "hybrid";  // falls back to text-only without an embedder
+                auto hits = backend->agent_document_search(q);
+
+                // Collect survivors best-first. Dedup against text already
+                // pushed by earlier layers into `rev`, same as GeneralSearch.
+                std::vector<AgentHit> survivors;
+                for (const auto& h : hits) {
+                    if (static_cast<int>(survivors.size()) >= wanted) break;
+                    bool dup = false;
+                    for (const auto& c : rev) {
+                        if (c.text == h.snippet) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    survivors.push_back(h);
+                }
+
+                // ORDERING: `rev` is built newest-first and the final step
+                // assigns out.chunks = rev.rbegin()..rev.rend(), i.e. the
+                // order within rev is FLIPPED. We want the documents block
+                // to read best-first in the final output, so push its hits
+                // worst-first into rev (the flip then yields best-first).
+                // agent_document_search returns hits sorted best-first, so
+                // iterate in reverse when pushing — exactly as
+                // GeneralSearch does. The chunk label is "document"
+                // (singular): it names one row, while the ingredient names
+                // the table.
+                for (auto it = survivors.rbegin(); it != survivors.rend(); ++it) {
+                    rev.push_back({"document", it->snippet, it->created});
                 }
                 break;
             }

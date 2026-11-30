@@ -36,8 +36,10 @@ const std::unordered_map<std::string, LayerKind>& layer_kind_map() {
         {"knowledge",       LayerKind::Knowledge},
         {"search",          LayerKind::GeneralSearch},
         {"general_search",  LayerKind::GeneralSearch},  // alias
-        // "documents" and "sessions" join this table in X38/X39 together
-        // with their LayerKind enumerators.
+        // X38: the documents corpus as its own ingredient.
+        {"documents",       LayerKind::Document},
+        // "sessions" joins this table in X39 together with its LayerKind
+        // enumerator.
     };
     return m;
 }

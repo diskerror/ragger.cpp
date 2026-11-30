@@ -1,16 +1,18 @@
 /**
- * X35 — recipe schema v2 parse tests.
- *
- * Pins the parse contract for Recipe / RecipeLayer: built-in compatibility,
- * the kind alias table, and the new per-ingredient fields. No assembly
- * behaviour is exercised here — X35 is parsing only.
+ * X35 — recipe schema v2 parse tests (X35 itself is parsing only), plus
+ * the X37/X38 ingredient additions: parse pins and, for X38, the
+ * `documents` layer exercised end to end through build_context().
  */
 #include "recipe.h"
+#include "config_access.h"
+#include "memory.h"
 #include "test_env.h"
 #include "check.h"
 
 #include "nlohmann_json.hpp"
 
+#include <filesystem>
+#include <fstream>
 #include <print>
 #include <string>
 #include <vector>
@@ -297,8 +299,9 @@ void x35_kind_alias_table() {
         {"general_search",  LayerKind::GeneralSearch},
         {"project_summary", LayerKind::ProjectSummary},
         {"knowledge",       LayerKind::Knowledge},
-        // "documents" and "sessions" get their lines when X38/X39
-        // introduce their LayerKind enumerators.
+        {"documents",       LayerKind::Document},
+        // "sessions" gets its line when X39 introduces its LayerKind
+        // enumerator.
     };
     for (const auto& p : pairs) {
         const std::string doc =
@@ -364,6 +367,81 @@ void x37_knowledge_layer_parses() {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X38: the `documents` layer end to end. A recipe whose only layer is
+// `documents`, over a scratch DB holding two document chunks and one
+// turn, emits ONLY document chunks — best-first, with `limit` respected.
+// On a DB with no documents the layer emits nothing and does not throw.
+// -----------------------------------------------------------------------
+
+void x38_documents_layer_e2e(const std::string& db_path) {
+    std::print("  x38_documents_layer_e2e...");
+    // build_context() is gated off by default (rule §2.5 of the step doc).
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    // The recipe cache loads once per recipes dir per process, so the
+    // custom files must exist BEFORE the first build_context() call in
+    // this binary (no other test here calls build_context).
+    std::error_code ec;
+    const std::string rdir = ragger::config().resolved_recipes_dir();
+    std::filesystem::create_directories(rdir, ec);
+    {
+        std::ofstream f(rdir + "/x38_docs.json");
+        f << R"({"name":"x38_docs","layers":[{"kind":"documents","limit":5}]})";
+    }
+    {
+        std::ofstream f(rdir + "/x38_docs_one.json");
+        f << R"({"name":"x38_docs_one","layers":[{"kind":"documents","limit":1}]})";
+    }
+
+    const std::string strong = "Otters build dams from branches and mud.";
+    const std::string weak   = "Sea otters float on their backs.";
+
+    ragger::RaggerMemory mem(db_path);
+    const std::string A = "x38-doc-sess";
+    CHECK(mem.store_turn("how do otters build dams", "answer",
+                         "test-model", false, A, "2026-09-01 09:00:00") > 0);
+    ragger::DocumentChunk d;
+    d.path  = "/docs/x38-otters.md";
+    d.title = "Otter engineering";
+    d.chunk_index = 1;
+    d.text  = strong;   // matches otters + build + dams — the stronger hit
+    CHECK(mem.store_document(d) > 0);
+    d.path  = "/docs/x38-otter-float.md";
+    d.title = "Resting";
+    d.text  = weak;     // matches otters only — the weaker hit
+    CHECK(mem.store_document(d) > 0);
+
+    const auto ctx = ragger::build_context(mem, A, "x38_docs");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 2);
+    // Only document chunks — no conversational rows dilute the layer.
+    for (const auto& c : ctx.chunks) CHECK(c.kind == "document");
+    // Best-first: the stronger match leads in the final output.
+    CHECK(!ctx.chunks.empty() && ctx.chunks[0].text == strong);
+    CHECK(ctx.chunks.size() < 2 || ctx.chunks[1].text == weak);
+
+    // `limit` respected: exactly 1 chunk, and it is the best one.
+    const auto one = ragger::build_context(mem, A, "x38_docs_one");
+    CHECK(one.enabled);
+    CHECK(one.chunks.size() == 1);
+    CHECK(!one.chunks.empty() && one.chunks[0].text == strong);
+    std::println(" OK");
+}
+
+void x38_documents_layer_empty_db(const std::string& db_path) {
+    std::print("  x38_documents_layer_empty_db...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string A = "x38-doc-empty";
+    CHECK(mem.store_turn("how do otters build dams", "answer",
+                         "test-model", false, A, "2026-09-01 09:00:00") > 0);
+    // Same recipe, DB with no documents at all: no chunks, no throw.
+    const auto ctx = ragger::build_context(mem, A, "x38_docs");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.empty());
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("x35_recipe");
     std::println("test_recipe:");
@@ -380,6 +458,15 @@ int main() {
     x35_kind_alias_table();
     x35_match_parsing();
     x37_knowledge_layer_parses();
+    // The e2e tests need the embedding model (store_turn/store_document
+    // embed); skip them the same way test_sqlite_backend does without it.
+    if (std::filesystem::exists(env.model_dir() + "/model.onnx") ||
+        std::filesystem::exists(env.model_dir() + "/onnx/model.onnx")) {
+        x38_documents_layer_e2e(env.base() + "/x38_doc.db");
+        x38_documents_layer_empty_db(env.base() + "/x38_doc_empty.db");
+    } else {
+        std::println("  x38_documents_layer_e2e: SKIPPED (no model)");
+    }
     std::println("test_recipe: all OK");
     return 0;
 }
