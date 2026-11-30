@@ -300,8 +300,7 @@ void x35_kind_alias_table() {
         {"project_summary", LayerKind::ProjectSummary},
         {"knowledge",       LayerKind::Knowledge},
         {"documents",       LayerKind::Document},
-        // "sessions" gets its line when X39 introduces its LayerKind
-        // enumerator.
+        {"sessions",        LayerKind::SessionTitle},   // X39
     };
     for (const auto& p : pairs) {
         const std::string doc =

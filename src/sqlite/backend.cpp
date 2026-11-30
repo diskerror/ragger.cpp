@@ -295,6 +295,12 @@ std::vector<KnowledgeRow> Backend::knowledge_for_context(
     return pImpl->knowledge_for_context(kind, status, session_guid, limit);
 }
 
+std::vector<SessionTitleRow> Backend::recent_session_titles(
+        int limit, const std::string& exclude_guid) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->recent_session_titles(limit, exclude_guid);
+}
+
 std::vector<TurnRecord> Backend::unsummarized_turns(int limit) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
     return pImpl->unsummarized_turns(limit);

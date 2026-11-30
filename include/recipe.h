@@ -39,6 +39,12 @@
  *                      best-first. Query = the same string `search` builds:
  *                      current session's latest user turn + up to 2 most
  *                      recent turn summaries.
+ *   sessions         — X39: the N most recently active NAMED sessions as a
+ *                      scannable list (chunk label "session_title", text =
+ *                      the title), for the session-start recipe. "Most
+ *                      recently active" = COALESCE(ended_on, started_on,
+ *                      created_at). The current session is always excluded
+ *                      (the agent is in it).
  *   search (alias: general_search)
  *                      — up to `limit` relevance-ranked results from across
  *                      ALL turn summaries, episodes, knowledge and documents
@@ -75,6 +81,7 @@ enum class LayerKind {
     GeneralSearch,
     Knowledge,       // X37: generalized decisions — any knowledge row
     Document,        // X38: document chunks only (documents table)
+    SessionTitle,    // X39: session titles (sessions table)
 };
 
 /// How a layer chooses its rows. Default Recency, except GeneralSearch →

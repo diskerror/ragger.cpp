@@ -3112,6 +3112,41 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
+    // X39: the read behind the `sessions` ingredient — named sessions,
+    // most recently active first. "Most recently active" is
+    // COALESCE(ended_on, started_on, created_at): any of the first two
+    // columns may be NULL (a session that never closed has ended_on NULL;
+    // a raw-inserted one may have neither), so never assume ended_on is
+    // set. Rows with a NULL or empty name are skipped — the ingredient is
+    // a list of TITLES. `exclude_guid` ("" = none) drops the current
+    // session; `limit` 0 means unlimited. The returned `ended_on` carries
+    // the COALESCE activity time rendered as local wall-time, matching
+    // knowledge_for_context's timestamp convention.
+    std::vector<SessionTitleRow> Backend::Impl::recent_session_titles(
+            int limit, const std::string& exclude_guid) {
+        std::vector<SessionTitleRow> out;
+        std::string sql =
+            "SELECT guid, name, "
+            "       datetime(COALESCE(ended_on, started_on, created_at),"
+            "                'unixepoch','localtime') "
+            "FROM sessions "
+            "WHERE name IS NOT NULL AND name != ''";
+        if (!exclude_guid.empty()) sql += " AND guid != ?";
+        // session_id DESC breaks ties deterministically when two sessions
+        // share an activity second (same discipline as knowledge_for_context).
+        sql += " ORDER BY COALESCE(ended_on, started_on, created_at) DESC,"
+               " session_id DESC";
+        if (limit > 0) sql += " LIMIT ?";   // 0 = unlimited
+        Stmt s(db, sql);
+        int idx = 1;
+        if (!exclude_guid.empty()) s.bind(idx++, exclude_guid);
+        if (limit > 0)             s.bind(idx, limit);
+        while (s.step())
+            out.push_back({s.column_text(0), s.column_text(1), s.column_text(2)});
+        return out;
+    }
+
+
     // LR S60: the old CLI-only status setter is gone — `decision
     // set-status` now goes through agent_update on knowledge:<id>, like
     // every other status change. One write path, one status discipline.

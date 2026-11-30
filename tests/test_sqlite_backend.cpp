@@ -10946,6 +10946,85 @@ void x37_test_decisions_layer_unchanged(ragger::Embedder& emb) {
     cleanup();
 }
 
+// -----------------------------------------------------------------------
+// X39: recent_session_titles — the read behind the `sessions` ingredient.
+// Four sessions: two named with different activity times, one unnamed, one
+// being the "current" one. The read returns the two named others,
+// most-recently-active first, excluding the current; limit=1 returns only
+// the newest. One named session has ended_on forced to NULL so the
+// COALESCE(ended_on, started_on, created_at) ordering rule is pinned, not
+// just assumed.
+// -----------------------------------------------------------------------
+
+static std::vector<std::string> x39_guids(const std::vector<ragger::SessionTitleRow>& rows) {
+    std::vector<std::string> out;
+    for (const auto& r : rows) out.push_back(r.guid);
+    return out;
+}
+
+void x39_test_recent_session_titles(ragger::Embedder& emb) {
+    std::println("  x39_test_recent_session_titles...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+
+    const std::string OLD = "x39-sess-old", NEW = "x39-sess-new",
+                      NAMELESS = "x39-sess-nameless", CUR = "x39-sess-current";
+    // store_turn creates the sessions row, names it, and derives the span
+    // from source_timestamp (touch_session_span).
+    CHECK(db.store_turn("x39 old question", "a", "test-model", false, OLD,
+                        "2026-10-01 09:00:00", "Older named session", "user") > 0);
+    CHECK(db.store_turn("x39 new question", "a", "test-model", false, NEW,
+                        "2026-10-03 09:00:00", "Newest named session", "user") > 0);
+    CHECK(db.store_turn("x39 nameless question", "a", "test-model", false, NAMELESS,
+                        "2026-10-04 09:00:00") > 0);   // unnamed: skipped by the read
+    CHECK(db.store_turn("x39 current question", "a", "test-model", false, CUR,
+                        "2026-10-05 09:00:00", "Current session", "user") > 0);
+
+    // Pin the COALESCE rule: the older session loses ended_on (a session
+    // that never closed), so its activity time must come from started_on.
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, "UPDATE sessions SET ended_on = NULL WHERE guid = 'x39-sess-old'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+
+    // 1. The two named others, newest-first, unnamed + current excluded.
+    {
+        const auto rows = db.recent_session_titles(0, CUR);
+        const std::vector<std::string> want{NEW, OLD};
+        CHECK(x39_guids(rows) == want);
+        CHECK(rows.size() == 2);
+        if (rows.size() == 2) {
+            CHECK(rows[0].name == "Newest named session");
+            CHECK(rows[1].name == "Older named session");
+            // The activity time is rendered local wall-time on every row —
+            // including the one whose ended_on is NULL (COALESCE fallback
+            // to started_on), which is the whole point of the rule.
+            CHECK(rows[0].ended_on == "2026-10-03 09:00:00");
+            CHECK(rows[1].ended_on == "2026-10-01 09:00:00");
+        }
+    }
+
+    // 2. limit=1 returns only the newest.
+    {
+        const auto rows = db.recent_session_titles(1, CUR);
+        CHECK(rows.size() == 1);
+        CHECK(!rows.empty() && rows[0].guid == NEW);
+    }
+
+    // 3. exclude_guid "" excludes nothing: all three named rows, newest
+    //    first; the nameless session never appears.
+    {
+        const auto rows = db.recent_session_titles(0, "");
+        CHECK(rows.size() == 3);
+        for (const auto& r : rows) CHECK(r.guid != NAMELESS);
+    }
+
+    db.close();
+    cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -11185,6 +11264,9 @@ int main() {
     // `decisions` layer is untouched by it.
     x37_test_knowledge_for_context(emb);
     x37_test_decisions_layer_unchanged(emb);
+
+    // X39: the sessions ingredient's backend read.
+    x39_test_recent_session_titles(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

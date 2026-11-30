@@ -412,6 +412,14 @@ public:
         const std::string& kind, const std::string& status,
         const std::string& session_guid, int limit) = 0;
 
+    /// Named sessions, most recently active first. Rows with a NULL or empty
+    /// name are skipped. `exclude_guid` ("" = none) drops the current session.
+    /// "Most recently active" = COALESCE(ended_on, started_on, created_at)
+    /// descending — any of the first two columns may be NULL, so never
+    /// assume `ended_on` is set (X39). `limit` 0 means unlimited.
+    virtual std::vector<SessionTitleRow> recent_session_titles(
+        int limit, const std::string& exclude_guid) = 0;
+
     /// Turns that don't yet have a `turn_summaries` row — LEFT JOIN
     /// turn_summaries ON turn_id WHERE none exists; partial turns
     /// (assistant_text NULL) are excluded.

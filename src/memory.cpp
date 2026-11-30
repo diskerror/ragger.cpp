@@ -1111,6 +1111,27 @@ SessionContext build_context(RaggerMemory& memory,
                 }
                 break;
             }
+            case LayerKind::SessionTitle: {
+                // X39: the `sessions` ingredient — the N most recently
+                // active NAMED sessions as a scannable list, for the
+                // session-start recipe (the only inject allowed to draw on
+                // other sessions). The current session is ALWAYS excluded:
+                // the agent is in it. `limit` counts rows; 0 = unlimited
+                // (the backend's documented contract).
+                // ORDERING: recent_session_titles returns most-recently-
+                // active first and `rev` is newest-first, so pushing in the
+                // returned order pushes NEWEST-FIRST — the final reverse
+                // then makes this block read oldest-first, matching every
+                // other session-scoped layer (only GeneralSearch/Document
+                // push the other way, because they want best-first output).
+                // The chunk label is "session_title" (singular): it names
+                // one row, while the ingredient names the table.
+                for (const auto& st : backend->recent_session_titles(
+                         layer.limit, session_id)) {
+                    rev.push_back({"session_title", st.name, st.ended_on});
+                }
+                break;
+            }
         }
     }
 

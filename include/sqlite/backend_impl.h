@@ -829,6 +829,12 @@ struct Backend::Impl {
                                                     const std::string& session_guid,
                                                     int limit);
 
+    // X39: named sessions for the `sessions` ingredient, most recently
+    // active first (COALESCE(ended_on, started_on, created_at) DESC). See
+    // storage_backend.h for the filter contract.
+    std::vector<SessionTitleRow> recent_session_titles(int limit,
+                                                       const std::string& exclude_guid);
+
     // PHASE8: the old summary text-update / tag-setter / generic update_text are gone
     // (text is never rewritten in place; tags/status change via agent_update).
 

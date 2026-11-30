@@ -72,6 +72,19 @@ struct KnowledgeRow {
     std::string created_at;
 };
 
+/// A named sessions row read back for a context layer (X39,
+/// recent_session_titles). `ended_on` carries the session's LAST-ACTIVITY
+/// time — COALESCE(ended_on, started_on, created_at), the value the read
+/// orders by — rendered as local wall-time ("YYYY-MM-DD HH:MM:SS"), the
+/// same convention as KnowledgeRow::created_at, so X41's `render` and the
+/// chunk timestamp can use it directly. It is NOT the raw `ended_on`
+/// column: that column may be NULL while the session was active.
+struct SessionTitleRow {
+    std::string guid;
+    std::string name;
+    std::string ended_on;
+};
+
 struct SearchResult {
     int         id;
     std::string text;

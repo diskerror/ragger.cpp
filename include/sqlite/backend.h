@@ -145,6 +145,8 @@ public:
     std::vector<KnowledgeRow> knowledge_for_context(
         const std::string& kind, const std::string& status,
         const std::string& session_guid, int limit) override;
+    std::vector<SessionTitleRow> recent_session_titles(
+        int limit, const std::string& exclude_guid) override;
     std::vector<TurnRecord> unsummarized_turns(int limit = 0) override;
 
     // --- v0.12.0 turn_id-based turn-summary methods (schema migration) ---

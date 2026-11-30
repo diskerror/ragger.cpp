@@ -36,6 +36,7 @@ const char* layer_kind_name(LayerKind k) {
         case LayerKind::Decisions:      return "decisions";
         case LayerKind::Knowledge:      return "knowledge";
         case LayerKind::Document:       return "documents";
+        case LayerKind::SessionTitle:   return "sessions";
         case LayerKind::GeneralSearch:  return "search";
     }
     return "?";
