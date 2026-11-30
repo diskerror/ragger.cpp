@@ -10,19 +10,25 @@
  *
  * Recipes are JSON files in `~/.ragger/recipes/<name>.json`. The loader
  * scans the directory at server startup; built-in defaults are returned
- * when the directory is missing or empty. Layer kinds:
+ * when the directory is missing or empty. Layer kinds — the canonical JSON
+ * name is the core table name; older ad-hoc names stay as aliases so
+ * shipped recipes keep loading:
  *
- *   raw_turn         — N raw turns, newest-first (consumes the walk)
- *   turn_summary     — N turn summaries, newest-first (consumes the walk)
- *   episode          — current session's episodes (newest-first), up to
- *                      `limit`. The JSON kind "session_summary" is accepted
- *                      as an alias of "episode" so user copies of old
- *                      recipes keep working.
+ *   turns (alias: raw_turn)   — N raw turns, newest-first (consumes the walk)
+ *   turn_summaries (alias: turn_summary)
+ *                               — N turn summaries, newest-first (consumes
+ *                      the walk)
+ *   episodes (aliases: episode, session_summary)
+ *                               — current session's episodes (newest-first),
+ *                      up to `limit`. The JSON kind "session_summary" is
+ *                      accepted as an alias of "episode" so user copies of
+ *                      old recipes keep working.
  *   project_summary  — still parses (user recipes keep loading) but emits
  *                      nothing: the project rollup layer is gone at 0.17.
  *   decisions        — current knowledge rows (kind='decision'), up to
  *                      `limit`
- *   general_search   — up to `limit` relevance-ranked results from across
+ *   search (alias: general_search)
+ *                      — up to `limit` relevance-ranked results from across
  *                      ALL turn summaries, episodes, knowledge and documents
  *                      (session-agnostic),
  *                      excluding anything earlier layers already emitted.
@@ -31,9 +37,16 @@
  *
  * `limit` is per-layer. `max_tokens` is a
  * hard ceiling; assembly truncates from the oldest end once exceeded.
+ *
+ * Rows versus tokens (X35): `limit` and `skip` count ROWS and are absolute —
+ * a `limit` of 5 never becomes 6 because the budget was generous. `weight`,
+ * `min_tokens`, `max_tokens` and the global `max_tokens` budget count TOKENS.
+ * An ingredient stops at whichever currency runs out first. The existing
+ * `limit` semantics do not change in any step of this work.
  */
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,10 +63,45 @@ enum class LayerKind {
     GeneralSearch,
 };
 
+/// How a layer chooses its rows. Default Recency, except GeneralSearch →
+/// Relevance (relevance by construction). Parsed at X35; honoured only for
+/// kinds that already support it — other kinds fall back to recency at
+/// assembly time.
+enum class LayerMatch { Recency, Relevance };
+
+/// Which sessions a layer may draw rows from. Default Session, except
+/// GeneralSearch → All.
+enum class LayerScope { Session, All };
+
+/// How much of each row to emit. Unset → resolved by role (X41).
+enum class LayerRender { Handle, Snippet, Full };
+
 struct RecipeLayer {
     LayerKind kind;
     int       limit = 0;  // 0 = unlimited for that layer
+
+    // X35 schema-v2 fields. Parsed and stored here; wired by later steps
+    // (X36 budget, X40 skip/boundary, X41 render, X42 fallback/degrade).
+    // The defaults reproduce pre-v2 behaviour exactly.
+    float       weight      = 1.0f;  // share of budget relative to siblings (X36)
+    int         min_tokens  = 0;     // floor; below it the ingredient degrades or is dropped (X36)
+    int         max_tokens  = 0;     // per-ingredient ceiling; 0 = none (X36)
+    int         priority    = 5;     // shed order, lowest first (X36)
+    LayerMatch  match       = LayerMatch::Recency;
+    int         skip        = 0;     // drop the N newest qualifying rows (X40)
+    int         skip_oldest = 0;     // drop the N oldest qualifying rows (X43)
+    bool        since_episode_boundary = false;  // start at last_episode_end (X40)
+    LayerScope  scope       = LayerScope::Session;
+    std::string of_kind;             // knowledge.kind filter (X37); "" = any
+    std::string status;              // knowledge.status filter (X37); "" = any
+    std::optional<LayerRender> render;    // unset → resolved by role (X41)
+    std::optional<LayerKind>   fallback;  // kind to use for a MISSING row (X42)
+    std::optional<LayerKind>   degrade;   // coarser kind when it does not FIT (X42)
 };
+
+/// What a recipe does to the host's context: Replace overwrites it, Add
+/// appends to it.
+enum class RecipeRole { Replace, Add };
 
 struct Recipe {
     std::string              name;
@@ -63,6 +111,10 @@ struct Recipe {
     // chars-per-token approximation used for max_tokens enforcement.
     // 4.0 is a reasonable default for English-language LLM tokenizers.
     float                    chars_per_token = 4.0f;
+    // JSON "role": "replace" | "add". Default Replace.
+    // Rationale: all five shipped recipes are replace-shaped, so the default
+    // preserves their meaning.
+    RecipeRole               role = RecipeRole::Replace;
 };
 
 /// Parse a recipe from JSON. Throws on malformed input; unknown layer

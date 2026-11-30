@@ -126,3 +126,9 @@ endif()
 add_executable(test_message_archive test_message_archive.cpp)
 target_link_libraries(test_message_archive PRIVATE ragger_core)
 add_test(NAME test_message_archive COMMAND test_message_archive)
+
+# X35: recipe schema v2 parse contract (role, kind aliases, per-ingredient
+# parameters). Pure parsing — no DB, base dir from test_env.h.
+add_executable(test_recipe test_recipe.cpp)
+target_link_libraries(test_recipe PRIVATE ragger_core)
+add_test(NAME test_recipe COMMAND test_recipe)

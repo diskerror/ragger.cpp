@@ -25,13 +25,16 @@ namespace {
 constexpr const char* kSentinel = "default";
 
 const char* layer_kind_name(LayerKind k) {
+    // X35: print the canonical (table-name) JSON name for each kind —
+    // that is the name a user should learn. The old names stay accepted on
+    // input as aliases (see layer_kind_map() in recipe.cpp).
     switch (k) {
-        case LayerKind::RawTurn:        return "raw_turn";
-        case LayerKind::TurnSummary:    return "turn_summary";
-        case LayerKind::Episode:        return "episode";
+        case LayerKind::RawTurn:        return "turns";
+        case LayerKind::TurnSummary:    return "turn_summaries";
+        case LayerKind::Episode:        return "episodes";
         case LayerKind::ProjectSummary: return "project_summary";
         case LayerKind::Decisions:      return "decisions";
-        case LayerKind::GeneralSearch:  return "general_search";
+        case LayerKind::GeneralSearch:  return "search";
     }
     return "?";
 }
