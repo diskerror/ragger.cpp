@@ -59,15 +59,19 @@ public:
                    const std::string& name_source = "",
                    int64_t started_epoch = 0);
     /// X46: stage one arriving message (messages table) and append its
-    /// archive line. Returns message_id; throws std::invalid_argument on a
-    /// validation failure. See StorageBackend::store_message for the contract.
-    int64_t store_message(const std::string& role,
-                          const std::string& text,
-                          const std::string& session_guid,
-                          const std::string& model_name = "",
-                          const std::string& agent      = "",
-                          const std::string& source_id  = "",
-                          int64_t created_ms            = 0);
+    /// archive line. X54: returns {message_id, archived} — message_id is 0
+    /// for an archive-only message (empty session_guid) or the after-close
+    /// splice path. Throws std::invalid_argument on a validation failure.
+    /// See StorageBackend::store_message for the contract.
+    MessageStoreResult store_message(const std::string& role,
+                                     const std::string& text,
+                                     const std::string& session_guid,
+                                     const std::string& model_name = "",
+                                     const std::string& agent      = "",
+                                     const std::string& source_id  = "",
+                                     int64_t created_ms            = 0,
+                                     const std::string& session_name = "",
+                                     const std::string& name_source  = "");
     /// X47: assemble settled message groups into turns and close idle
     /// ones (housekeeping tick). Returns turns written or rebuilt.
     /// See StorageBackend::assemble_settled_groups for the contract.

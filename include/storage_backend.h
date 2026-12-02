@@ -60,6 +60,15 @@ struct TurnRecord {
     std::string session_guid;
 };
 
+/// X54: result of StorageBackend::store_message. `message_id` is the new
+/// `messages` row id, or 0 when no message row was written (empty
+/// session_guid → archive-only, or the after-close splice path).
+/// `archived` is the MessageArchive::append() result for this arrival.
+struct MessageStoreResult {
+    int64_t message_id;
+    bool    archived;
+};
+
 /**
  * Abstract base class for storage backends.
  *
@@ -121,21 +130,32 @@ public:
     /// its archive line, on arrival. `role` is the DB vocabulary — exactly
     /// "user" or "assistant"; any other value (including the archive's
     /// "agent") is rejected: the archive's vocabulary does not leak into the
-    /// DB. `session_guid` must be non-empty; `text` may be empty.
-    /// `created_ms` == 0 means "not supplied" and is filled from the clock;
-    /// `received_at` is always Ragger's own clock, never the caller's
-    /// (epoch milliseconds for both). The session row is resolved/created
-    /// exactly as store_turn does; `model_name` resolves through the models
-    /// table (NULL = unknown, no placeholder). The archive write happens in
-    /// the same call; its failure never fails the insert. Returns the new
-    /// message_id; throws std::invalid_argument on a validation failure.
-    virtual int64_t store_message(const std::string& role,       // "user" | "assistant"
-                                  const std::string& text,
-                                  const std::string& session_guid,
-                                  const std::string& model_name = "",
-                                  const std::string& agent      = "",
-                                  const std::string& source_id  = "",
-                                  int64_t created_ms            = 0) = 0;
+    /// DB. `text` may be empty. `created_ms` == 0 means "not supplied" and
+    /// is filled from the clock; `received_at` is always Ragger's own clock,
+    /// never the caller's (epoch milliseconds for both). The session row is
+    /// resolved/created exactly as store_turn does (X54: `session_name`/
+    /// `name_source` follow the same get_or_create_session rule as
+    /// store_turn — a non-empty name sets sessions.name, an absent name
+    /// leaves it unchanged); `model_name` resolves through the models table
+    /// (NULL = unknown, no placeholder). The archive write happens in the
+    /// same call; its failure never fails the insert. X54: an EMPTY
+    /// `session_guid` is no longer a validation failure — the message is
+    /// archived only (archive line with an empty session, no `messages`
+    /// row, no session row, no group touched) and the result reports
+    /// message_id == 0. Returns {message_id, archived}: message_id is the
+    /// new row's id, or 0 when no message row was written (archive-only or
+    /// the after-close splice path); `archived` is the MessageArchive::
+    /// append() result for this arrival. Throws std::invalid_argument on a
+    /// validation failure.
+    virtual MessageStoreResult store_message(const std::string& role,      // "user" | "assistant"
+                                             const std::string& text,
+                                             const std::string& session_guid,
+                                             const std::string& model_name = "",
+                                             const std::string& agent      = "",
+                                             const std::string& source_id  = "",
+                                             int64_t created_ms            = 0,
+                                             const std::string& session_name = "",
+                                             const std::string& name_source  = "") = 0;
 
     /// X47: assemble settled message groups into turns, and close idle
     /// ones (design §4). A group is the staged `messages` rows of one

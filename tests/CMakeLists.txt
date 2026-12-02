@@ -117,9 +117,17 @@ endif()
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
     add_test(NAME test_plugin_robustness
-             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/test_plugin_robustness.py)
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/plugins/test_hermes_robustness.py)
     set_tests_properties(test_plugin_robustness PROPERTIES TIMEOUT 120)
 endif()
+
+# X54: /message session-title fields, archive-only messages (empty
+# session_guid) and rejection logging, against a live daemon
+# (harness/http_fixture.h).
+add_executable(test_message_capture test_message_capture.cpp)
+target_link_libraries(test_message_capture PRIVATE ragger_core)
+target_include_directories(test_message_capture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_message_capture COMMAND test_message_capture)
 
 # X45: the JSONL message archive writer (pure file I/O; base dir from
 # test_env.h — no test may write ~/.ragger).

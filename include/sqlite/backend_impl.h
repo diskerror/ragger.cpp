@@ -504,14 +504,18 @@ struct Backend::Impl {
 
     // X46: stage one arriving message in `messages` and append its archive
     // line. Contract in storage_backend.h (store_message). Validation throws
-    // std::invalid_argument BEFORE anything is written.
-    int64_t store_message(const std::string& role,
-                          const std::string& text,
-                          const std::string& session_guid,
-                          const std::string& model_name,
-                          const std::string& agent,
-                          const std::string& source_id,
-                          int64_t created_ms);
+    // std::invalid_argument BEFORE anything is written. X54: empty
+    // session_guid is archive-only (message_id 0); session_name/name_source
+    // follow the store_turn get_or_create_session rule.
+    MessageStoreResult store_message(const std::string& role,
+                                     const std::string& text,
+                                     const std::string& session_guid,
+                                     const std::string& model_name,
+                                     const std::string& agent,
+                                     const std::string& source_id,
+                                     int64_t created_ms,
+                                     const std::string& session_name,
+                                     const std::string& name_source);
 
     // X47: settle-timer assembly + idle close of staged message groups.
     // Contract in storage_backend.h (assemble_settled_groups).

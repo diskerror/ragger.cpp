@@ -773,19 +773,24 @@ static std::string tags_from_metadata(const json& metadata) {
     // The archive write happens inside this call, after the commit;
     // MessageArchive::append is noexcept and logs its own failures, so an
     // unwritable archive never fails the insert (rule 11).
-    int64_t Backend::Impl::store_message(const std::string& role,
-                                         const std::string& text,
-                                         const std::string& session_guid,
-                                         const std::string& model_name,
-                                         const std::string& agent,
-                                         const std::string& source_id,
-                                         int64_t created_ms) {
+    // X54: an empty `session_guid` is no longer a validation failure — the
+    // message is ARCHIVED ONLY: the archive line (empty `s`) is written, one
+    // debug line logged, and the call returns {0, archived} without touching
+    // `messages`, `sessions` or any group (no turn is assembled, no session
+    // row is created). `session_name`/`name_source` reach the session row
+    // through the same get_or_create_session call store_turn uses.
+    MessageStoreResult Backend::Impl::store_message(const std::string& role,
+                                                    const std::string& text,
+                                                    const std::string& session_guid,
+                                                    const std::string& model_name,
+                                                    const std::string& agent,
+                                                    const std::string& source_id,
+                                                    int64_t created_ms,
+                                                    const std::string& session_name,
+                                                    const std::string& name_source) {
         if (role != "user" && role != "assistant")
             throw std::invalid_argument(
                 "store_message: role must be 'user' or 'assistant'");
-        if (session_guid.empty())
-            throw std::invalid_argument(
-                "store_message: session_guid must not be empty");
 
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
@@ -794,8 +799,9 @@ static std::string tags_from_metadata(const json& metadata) {
         // The archive line for this arrival (X45 writer, X46 contract). The
         // base dir is ragger_base_dir() — in tests the TestEnv scratch base,
         // never ~/.ragger. append() failing only loses the archive line,
-        // never the staged row (rule 11).
-        auto write_archive_line = [&] {
+        // never the staged row (rule 11); its result is reported as
+        // `archived` (X54).
+        auto write_archive_line = [&] -> bool {
             ArchiveMessage rec;
             rec.party        = party_for_role(role);
             rec.text         = text;
@@ -805,8 +811,18 @@ static std::string tags_from_metadata(const json& metadata) {
             rec.agent        = agent;
             rec.r            = 0;
             rec.source_id    = source_id;
-            MessageArchive(message_archive_dir()).append(rec);
+            return MessageArchive(message_archive_dir()).append(rec);
         };
+
+        // X54: archive-only path (empty session_guid). Nothing in the DB is
+        // touched — no staging, no session row, no close trigger, no splice.
+        if (session_guid.empty()) {
+            const bool archived = write_archive_line();
+            Diskerror::Logger::debug(std::format(
+                "store_message: empty session_guid; message archived only "
+                "(role {}, {} bytes)", role, text.size()));
+            return {0, archived};
+        }
 
         // X48 close trigger (fixes X47's settle-based one, per Hal's review):
         // a new user message either JOINS the session's staged group or CLOSES
@@ -867,8 +883,7 @@ static std::string tags_from_metadata(const json& metadata) {
                         try {
                             splice_turn_text(turn_id, std::string(), text,
                                              std::string(), /*dry_run=*/false);
-                            write_archive_line();
-                            return 0;
+                            return {0, write_archive_line()};
                         } catch (const std::exception& e) {
                             Diskerror::Logger::warn(std::format(
                                 "store_message: after-close splice into turn {} failed ({}); "
@@ -881,7 +896,7 @@ static std::string tags_from_metadata(const json& metadata) {
 
         Transaction tx(db);
         int model_id = get_or_create_model(model_name);
-        int session_id = get_or_create_session(session_guid);
+        int session_id = get_or_create_session(session_guid, session_name, name_source);
         Stmt s(db,
             "INSERT INTO messages (session_id, role, text, created_at, model_id, "
             "agent, source_id, received_at) VALUES (?,?,?,?,?,?,?,?)");
@@ -899,9 +914,7 @@ static std::string tags_from_metadata(const json& metadata) {
         tx.commit();
 
         // Archive line on arrival (see write_archive_line above).
-        write_archive_line();
-
-        return new_id;
+        return {new_id, write_archive_line()};
     }
 
 

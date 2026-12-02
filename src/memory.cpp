@@ -210,15 +210,18 @@ int RaggerMemory::store_turn(const std::string& user_text,
                                 session_name, name_source, started_epoch);
 }
 
-int64_t RaggerMemory::store_message(const std::string& role,
-                                    const std::string& text,
-                                    const std::string& session_guid,
-                                    const std::string& model_name,
-                                    const std::string& agent,
-                                    const std::string& source_id,
-                                    int64_t created_ms) {
+MessageStoreResult RaggerMemory::store_message(const std::string& role,
+                                               const std::string& text,
+                                               const std::string& session_guid,
+                                               const std::string& model_name,
+                                               const std::string& agent,
+                                               const std::string& source_id,
+                                               int64_t created_ms,
+                                               const std::string& session_name,
+                                               const std::string& name_source) {
     return backend_->store_message(role, text, session_guid, model_name,
-                                   agent, source_id, created_ms);
+                                   agent, source_id, created_ms,
+                                   session_name, name_source);
 }
 
 int RaggerMemory::assemble_settled_groups(int64_t now_ms) {

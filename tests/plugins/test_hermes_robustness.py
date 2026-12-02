@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """PHASE9B step 9: Hermes plugin robustness.
 
-Standalone, stdlib only. Registered in CTest as test_plugin_robustness (S52);
-it stubs `agent.memory_provider` so no Hermes install is needed. Run
-directly:
+Standalone, stdlib only. Registered in CTest as test_plugin_robustness (S52)
+and run by scripts/test-plugins.sh (X54, as tests/plugins/
+test_hermes_robustness.py); it stubs `agent.memory_provider` so no Hermes
+install is needed. Run directly:
 
-    python3 tests/python/test_plugin_robustness.py
+    python3 tests/plugins/test_hermes_robustness.py
 
 Checks (see PHASE9B-STEPS.md step 9):
   * an HTTP 4xx from the daemon is the caller's mistake — it is returned as

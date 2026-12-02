@@ -9502,7 +9502,7 @@ void x46_test_store_user_message(ragger::Embedder& emb) {
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
     const int64_t before = x46_now_ms();
-    const int64_t id = db.store_message("user", "hello x46", "guid-x46-store");
+    const int64_t id = db.store_message("user", "hello x46", "guid-x46-store").message_id;
     const int64_t after = x46_now_ms();
     CHECK(id > 0);
     sqlite3* raw = p1_open_raw();
@@ -9526,7 +9526,7 @@ void x46_test_created_ms_exact(ragger::Embedder& emb) {
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
     const int64_t id = db.store_message(
-        "assistant", "reply", "guid-x46-created", "", "", "", 1764300123456);
+        "assistant", "reply", "guid-x46-created", "", "", "", 1764300123456).message_id;
     CHECK(id > 0);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT created_at FROM messages WHERE message_id = "
@@ -9537,8 +9537,10 @@ void x46_test_created_ms_exact(ragger::Embedder& emb) {
 
 // Validation: role="agent" throws std::invalid_argument and inserts no row
 // (the archive's vocabulary does not leak into the DB — nor does it create
-// the session); empty session_guid throws with no row; empty text is
-// accepted and inserts a row.
+// the session). X54: an empty session_guid is NOT an error — the message is
+// archived only (message_id 0, no `messages` row, no session row). Empty
+// text is accepted at this layer and inserts a row (the /message and
+// capture_message surfaces reject it above the backend).
 void x46_test_validation(ragger::Embedder& emb) {
     std::println("  x46_test_validation...");
     cleanup();
@@ -9547,15 +9549,14 @@ void x46_test_validation(ragger::Embedder& emb) {
     try { db.store_message("agent", "x", "guid-x46-val"); }
     catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
-    threw = false;
-    try { db.store_message("user", "x", ""); }
-    catch (const std::invalid_argument&) { threw = true; }
-    CHECK(threw);
+    const auto orphan = db.store_message("user", "x", "");   // X54: archive-only
+    CHECK(orphan.message_id == 0);
+    CHECK(orphan.archived == true);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sessions WHERE guid = 'guid-x46-val'") == 0);
     sqlite3_close(raw);
-    const int64_t id = db.store_message("user", "", "guid-x46-val");  // empty text accepted
+    const int64_t id = db.store_message("user", "", "guid-x46-val").message_id;  // empty text accepted
     CHECK(id > 0);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages WHERE message_id = "
@@ -9569,7 +9570,7 @@ void x46_test_unknown_session_guid(ragger::Embedder& emb) {
     std::println("  x46_test_unknown_session_guid...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    CHECK(db.store_message("user", "hi", "guid-x46-newsession") > 0);
+    CHECK(db.store_message("user", "hi", "guid-x46-newsession").message_id > 0);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM sessions WHERE guid = 'guid-x46-newsession'") == 1);
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages m JOIN sessions s "
@@ -9596,7 +9597,7 @@ void x46_test_archive_unwritable(ragger::Embedder& emb) {
     CHECK(chmod(dir.c_str(), 0500) == 0);
     int64_t id = 0;
     bool threw = false;
-    try { id = db.store_message("user", "archive down", "guid-x46-noarch"); }
+    try { id = db.store_message("user", "archive down", "guid-x46-noarch").message_id; }
     catch (...) { threw = true; }
     chmod(dir.c_str(), 0700);   // restore so teardown's remove_all works
     CHECK(!threw);
@@ -9615,8 +9616,8 @@ void x46_test_two_messages_same_session(ragger::Embedder& emb) {
     std::println("  x46_test_two_messages_same_session...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    const int64_t id1 = db.store_message("user", "one", "guid-x46-two");
-    const int64_t id2 = db.store_message("assistant", "two", "guid-x46-two");
+    const int64_t id1 = db.store_message("user", "one", "guid-x46-two").message_id;
+    const int64_t id2 = db.store_message("assistant", "two", "guid-x46-two").message_id;
     CHECK(id1 > 0 && id2 > 0);
     CHECK(id1 != id2);
     sqlite3* raw = p1_open_raw();
@@ -9647,7 +9648,7 @@ static constexpr int64_t x47_T = 1764300123000;
 static void x47_stage(ragger::sqlite::Backend& db, const std::string& role,
                       const std::string& text, const std::string& guid,
                       int64_t created_ms, int64_t received_ms) {
-    const int64_t id = db.store_message(role, text, guid, "", "", "", created_ms);
+    const int64_t id = db.store_message(role, text, guid, "", "", "", created_ms).message_id;
     sqlite3* raw = p1_open_raw();
     const std::string sql =
         "UPDATE messages SET received_at = " + std::to_string(received_ms) +
@@ -9792,7 +9793,7 @@ void x47_test_new_user_closes_old_group(ragger::Embedder& emb) {
                + "|" + std::to_string((x47_T - 70000) / 1000));
     // store_message uses Ragger's own clock; the staged group's
     // received_at is far in the past, so it is settled.
-    const int64_t id = db.store_message("user", "q2", "guid-x47-close");
+    const int64_t id = db.store_message("user", "q2", "guid-x47-close").message_id;
     CHECK(id > 0);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);  // only the new row

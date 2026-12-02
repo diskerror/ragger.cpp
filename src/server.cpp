@@ -685,23 +685,37 @@ struct Server::Impl {
 
     // POST /message: stage one arriving message (X46, design §4) — the
     // message-workspace intake path. Mirrors handle_turn's shape; a
-    // validation failure (std::invalid_argument from store_message) becomes
-    // HTTP 400 with the exception's text via the guarded wrapper. No MCP
-    // tool and no tools/*.json entry: this is a capture path, not an agent
-    // verb. Body fields: role, text, session_guid, model, agent, source_id,
-    // created_ms. Returns {"message_id": N}.
+    // validation failure (std::invalid_argument from agent_capture_message
+    // or store_message) becomes HTTP 400 with the exception's text via the
+    // guarded wrapper; a malformed body is a json::exception and 400s the
+    // same way (never 500). Shared body with the MCP capture_message tool
+    // (X54). Body fields: role, text, session_guid, model, agent,
+    // source_id, created_ms, session_name, name_source. Returns
+    // {"message_id": N|null, "archived": bool}.
     void handle_message(const UserInfo& /*user*/, const httplib::Request& req,
                         httplib::Response& res) {
-        auto body = json::parse(req.body);
-        const int64_t message_id = memory.store_message(
-            body.value("role", std::string()),
-            body.value("text", std::string()),
-            body.value("session_guid", std::string()),
-            body.value("model", std::string()),
-            body.value("agent", std::string()),
-            body.value("source_id", std::string()),
-            body.value("created_ms", int64_t{0}));
-        respond_json(res, json{{"message_id", message_id}});
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const json::exception&) {
+            // X54 item 3b: every /message rejection logs one warn line —
+            // route + reason, never the message text.
+            Diskerror::Logger::warn("POST /message rejected: malformed JSON body");
+            throw;
+        }
+        try {
+            respond_json(res, agent_capture_message(memory, body));
+        } catch (const std::invalid_argument& e) {
+            const auto field = [&](const char* key) -> std::string {
+                if (body.is_object() && body.contains(key) && body[key].is_string())
+                    return body[key].get<std::string>();
+                return "<unset>";
+            };
+            Diskerror::Logger::warn(std::format(
+                "POST /message rejected: {} (agent={}, session_guid={})",
+                e.what(), field("agent"), field("session_guid")));
+            throw;
+        }
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/message", "200"));
     }
 

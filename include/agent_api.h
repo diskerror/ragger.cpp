@@ -103,6 +103,15 @@ CaptureResult agent_capture_turn(RaggerMemory& mem, const nlohmann::json& args);
 /// The shared {status, turn_id} response payload of the turn verb.
 nlohmann::json capture_turn_payload(const CaptureResult& result);
 
+/// Message capture (HTTP POST /message, MCP tool capture_message — X54).
+/// ONE function behind both surfaces: validates `text` non-empty (throws
+/// std::invalid_argument("text must not be empty"); a bad role throws from
+/// store_message), calls RaggerMemory::store_message and returns the shared
+/// response {"message_id": <id|null>, "archived": <bool>}: message_id is
+/// null for an archive-only message (empty session_guid), the row id
+/// otherwise.
+nlohmann::json agent_capture_message(RaggerMemory& mem, const nlohmann::json& args);
+
 /// Session context (HTTP GET /session/<guid>[?recipe=], MCP tool
 /// build_context). The HTTP surface maps path+query onto the same args
 /// object (inventory D21: arg placement differs, payload never did).

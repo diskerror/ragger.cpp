@@ -61,13 +61,15 @@ public:
                    int64_t started_epoch = 0) override;
     /// Stage one arriving message (messages table) + archive line (X46).
     /// See StorageBackend::store_message for the contract.
-    int64_t store_message(const std::string& role,
-                          const std::string& text,
-                          const std::string& session_guid,
-                          const std::string& model_name = "",
-                          const std::string& agent      = "",
-                          const std::string& source_id  = "",
-                          int64_t created_ms            = 0) override;
+    MessageStoreResult store_message(const std::string& role,
+                                     const std::string& text,
+                                     const std::string& session_guid,
+                                     const std::string& model_name = "",
+                                     const std::string& agent      = "",
+                                     const std::string& source_id  = "",
+                                     int64_t created_ms            = 0,
+                                     const std::string& session_name = "",
+                                     const std::string& name_source  = "") override;
     /// X47: settle-timer assembly + idle close of staged message groups.
     /// See StorageBackend::assemble_settled_groups for the contract.
     int assemble_settled_groups(int64_t now_ms) override;

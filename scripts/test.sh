@@ -39,6 +39,7 @@ cd "$SCRIPT_DIR/.."
 # stats flag.
 "$SCRIPT_DIR/verify-schema-sql.sh"
 python3 "$SCRIPT_DIR/gen-openclaw-tools.py" --check
+"$SCRIPT_DIR/test-plugins.sh"
 
 echo ""
 if [ "$WITH_STATS" -eq 1 ]; then

@@ -347,6 +347,35 @@ nlohmann::json capture_turn_payload(const CaptureResult& result) {
                           {"turn_id", result.turn_id}};
 }
 
+nlohmann::json agent_capture_message(RaggerMemory& mem, const nlohmann::json& args) {
+    // X54: the single body behind HTTP POST /message and MCP
+    // capture_message. Role validation lives in store_message (its
+    // std::invalid_argument reaches both surfaces unchanged: HTTP 400 via
+    // the guarded wrapper, MCP isError via the dispatch catch).
+    const std::string text = args.value("text", std::string());
+    if (text.empty())
+        throw std::invalid_argument("text must not be empty");
+    const auto result = mem.store_message(
+        args.value("role", std::string()),
+        text,
+        args.value("session_guid", std::string()),
+        args.value("model", std::string()),
+        args.value("agent", std::string()),
+        args.value("source_id", std::string()),
+        args.value("created_ms", int64_t{0}),
+        args.value("session_name", std::string()),
+        args.value("name_source", std::string()));
+    // message_id 0 = no message row. Empty session_guid answers null
+    // (archive-only, X54); the after-close splice path keeps its historical
+    // 0 so /message's splice response is unchanged.
+    const bool archive_only = args.value("session_guid", std::string()).empty();
+    nlohmann::json message_id = result.message_id
+        ? nlohmann::json(result.message_id)
+        : (archive_only ? nlohmann::json(nullptr) : nlohmann::json(0));
+    return nlohmann::json{{"message_id", message_id},
+                          {"archived", result.archived}};
+}
+
 nlohmann::json agent_build_context(RaggerMemory& mem, const nlohmann::json& args) {
     const std::string session = args.value("session_id", std::string());
     const auto ctx = build_context(mem, session, args.value("recipe", std::string()));

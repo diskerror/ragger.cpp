@@ -1,0 +1,53 @@
+{
+  "description": "Push one conversation message (user or assistant) into memory as it arrives; Ragger assembles messages into turns. Called from an agent's per-message hook.",
+  "inputSchema": {
+    "properties": {
+      "agent": {
+        "description": "Host that captured the message: 'hermes', 'openclaw', 'claude-code', 'gemini-cli', 'opencode', 'agent-zero', 'codex'.",
+        "type": "string"
+      },
+      "created_ms": {
+        "description": "Host timestamp of the message in epoch milliseconds. Optional; Ragger's clock at receipt when absent.",
+        "type": "integer"
+      },
+      "model": {
+        "description": "Model that produced an assistant reply.",
+        "type": "string"
+      },
+      "name_source": {
+        "description": "Origin of session_name: 'hermes_title', 'openclaw', 'derived', etc. Omit if no session_name.",
+        "type": "string"
+      },
+      "role": {
+        "description": "Who wrote the message.",
+        "enum": [
+          "user",
+          "assistant"
+        ],
+        "type": "string"
+      },
+      "session_guid": {
+        "description": "Conversation/session GUID grouping the message. Empty or absent: the message is archived only (no turn is assembled, no session row is created).",
+        "type": "string"
+      },
+      "session_name": {
+        "description": "Human-readable session/conversation title. Framework-specific: Hermes passes its session title, others may derive from context.",
+        "type": "string"
+      },
+      "source_id": {
+        "description": "Host message id, if the host has one.",
+        "type": "string"
+      },
+      "text": {
+        "description": "The message text. Must not be empty.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "role",
+      "text"
+    ],
+    "type": "object"
+  },
+  "name": "capture_message"
+}

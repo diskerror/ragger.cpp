@@ -105,7 +105,8 @@ static nlohmann::json tools_list(bool capture_turns, bool build_context) {
     for (const char* name : {"store", "memory_decision", "search",
                              "memory_search", "document_search", "memory_get",
                              "memory_note", "memory_timeline",
-                             "memory_update", "get_config", "status"})
+                             "memory_update", "get_config", "status",
+                             "capture_message"})
         tools.push_back(tool_json(name));
     if (capture_turns) tools.push_back(tool_json("capture_turn"));
     if (build_context) tools.push_back(tool_json("build_context"));
@@ -230,6 +231,27 @@ static nlohmann::json tool_call(RaggerMemory& memory,
                 ragger::agent_capture_turn(memory, arguments)).dump());
         } catch (const std::invalid_argument& e) {
             return error_result(e.what());
+        }
+
+    } else if (tool_name == "capture_message") {
+        // X54: shared body with HTTP POST /message (agent_api.h) — one
+        // function, both surfaces. A bad role or empty text is an
+        // isError here and a 400 there; the rejection logs one warn line
+        // (route + reason, never the message text).
+        try {
+            return text_result(ragger::agent_capture_message(memory, arguments).dump());
+        } catch (const std::invalid_argument& e) {
+            Diskerror::Logger::warn(std::format(
+                "capture_message rejected: {} (agent={}, session_guid={})",
+                e.what(),
+                arguments.value("agent", std::string("<unset>")),
+                arguments.value("session_guid", std::string("<unset>"))));
+            return error_result(e.what());
+        } catch (const nlohmann::json::exception& e) {
+            // created_ms of the wrong type etc. — same 400-class treatment.
+            Diskerror::Logger::warn(std::format(
+                "capture_message rejected: invalid arguments ({})", e.what()));
+            return error_result(std::string("invalid arguments: ") + e.what());
         }
 
     } else if (tool_name == "build_context") {
