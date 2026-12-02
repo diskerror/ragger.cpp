@@ -197,7 +197,7 @@ fi
 # over a non-loopback address). Local browser and unix-socket access are
 # already bypassed by the server, so this token is optional for most uses
 # — but it's cheap to create and avoids a "wait, I need a token" moment
-# the first time someone wires up an OpenClaw / Claude Desktop / curl client.
+# the first time someone wires up an OpenClaw / curl client.
 if [ ! -f "$RAGGER_BASE/token" ]; then
     info "Bootstrapping bearer token at $RAGGER_BASE/token"
     "$DEST" add-self >/dev/null 2>&1 || \

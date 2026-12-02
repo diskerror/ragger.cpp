@@ -230,7 +230,7 @@ macOS (arm64 and x86_64) and Linux (x86_64 and aarch64) are supported. Windows n
 | [Importing conversations](docs/importing-conversations.md)     | Claude Code / claude.ai history                                |
 | [Deployment](docs/deployment.md)                               | Daemon lifecycle, sub-users, reverse proxy                     |
 | [TLS setup](docs/tls-setup.md)                                 | HTTPS via reverse proxy or native cert/key                     |
-| [Agent integration](docs/agent-integration.md)                 | MCP and Claude Desktop                                         |
+| [Agent integration](docs/agent-integration.md)                 | MCP and agent hooks                                            |
 | [Agent memory instructions](docs/agent-memory-instructions.md) | Guidance served to agents over MCP                             |
 | [OpenClaw](docs/openclaw.md)                                   | OpenClaw plugin setup (**untested**, see caveat in the doc)    |
 | [Testing your install](docs/testing-your-install.md)           | End-to-end smoke check                                         |
@@ -238,7 +238,11 @@ macOS (arm64 and x86_64) and Linux (x86_64 and aarch64) are supported. Windows n
 > **OpenClaw caveat:** the OpenClaw plugin (`openclaw-plugin/`) was ported to
 > the 0.17 agent API without a live OpenClaw to test against. It has only been
 > exercised against a stub HTTP server, not a real OpenClaw host or daemon.
-> The Hermes, Claude Code and Claude Desktop integrations are the tested ones.
+> The Hermes and Claude Code integrations are the tested ones.
+
+> Claude Desktop (the chat app) has no hooks, so Ragger cannot capture its
+> conversations and no integration is shipped. The Claude Code desktop app uses
+> the Claude Code integration.
 
 ## Tests
 
