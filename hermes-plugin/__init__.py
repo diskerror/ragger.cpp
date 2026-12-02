@@ -37,9 +37,12 @@ logger = logging.getLogger(__name__)
 
 _CIRCUIT_THRESHOLD = 5
 _CIRCUIT_COOLDOWN = 120.0   # seconds before auto-reset
-# Turns that could not be delivered (daemon down / breaker open) are appended
-# here as JSON lines and replayed, oldest first, after the next successful
-# POST. Each line carries ended_at, so a replayed turn keeps its real time.
+# Messages that could not be delivered (daemon down / breaker open) are
+# appended here as JSON lines and replayed, oldest first, after the next
+# successful POST. Each line is tagged with the path it was meant for
+# ("path": "/message", X57) and keeps its created_ms, so a replay keeps the
+# original time order. Lines without a path tag are legacy /turn payloads
+# and still replay to /turn.
 _SPOOL_PATH = Path.home() / ".ragger" / "spool" / "hermes-turns.jsonl"
 
 
@@ -860,8 +863,11 @@ class RaggerMemoryProvider(MemoryProvider):
 
         Hermes switches models mid-session, so we refresh this each turn
         rather than caching it at initialize(). The model name flows to
-        Ragger's /turn endpoint, which stores it on the turn + its turn summary
-        (the row that records *who the user was talking to*).
+        Ragger's /message capture, onto the messages of the turn it records
+        (the rows that say *who the user was talking to*). This hook must
+        NOT post the message itself: its `message` is a redacted recall
+        query derived from the user text, not the user's message, and it
+        receives no session id (X57 item 1).
         """
         self._turn_started = int(self._time.time())
         model = kwargs.get("model")
@@ -963,12 +969,20 @@ class RaggerMemoryProvider(MemoryProvider):
                   session_id: str = "",
                   messages: Optional[List[Dict[str, Any]]] = None,
                   turn_author: Optional[Dict[str, Any]] = None) -> None:
-        """Push the completed turn to Ragger's capture_turn (HTTP POST /turn).
+        """Push the completed turn to Ragger as two /message POSTs (X57).
 
-        The daemon stores the raw turn — and later summarizes it — only when
+        One POST per message — user first (cleaned with _clean_user_text,
+        skipped when empty), then the assistant reply — both carrying this
+        turn's session_id; Ragger assembles the turn (settle timer). The
+        user message keeps the on_turn_start arrival time in created_ms so
+        replay preserves time order. An empty session_id still posts: the
+        server archives such messages without assembling a turn, and we
+        never invent a fallback id.
+
+        The daemon stores and later summarizes messages only when
         [server] capture_turns is enabled; otherwise this is a server-side
-        no-op. session_id groups turns into episodes. Agent-driven
-        ragger_store remains the path for explicitly-curated memories.
+        no-op. Agent-driven ragger_store remains the path for
+        explicitly-curated memories.
 
         `messages` must stay in the signature: Hermes forwards the transcript
         only to providers whose sync_turn accepts it (memory_manager.py,
@@ -978,10 +992,8 @@ class RaggerMemoryProvider(MemoryProvider):
         `turn_author` is accepted to match the base signature and currently
         unused; Ragger has no per-author column.
         """
-        if not user_content:
-            return
         assistant_content = self._assistant_text_for_turn(messages, assistant_content)
-        self._post_turn(user_content, assistant_content, session_id=session_id)
+        self._post_messages(user_content, assistant_content, session_id=session_id)
 
     @staticmethod
     def _message_text(content) -> str:
@@ -1042,8 +1054,15 @@ class RaggerMemoryProvider(MemoryProvider):
         """Hook called after *every* turn finalization, including interrupted ones.
         
         This is the capture point that bypasses Hermes's skip-on-interrupt logic.
-        We POST to Ragger any turn with both user and assistant content,
-        even if interrupted. Empty turns are skipped (no substance to capture).
+        X57: it posts the turn's messages through the same /message path as
+        sync_turn, and ONLY for turns sync_turn did not already post — the
+        guard lives in the registered hook (register(), _capture_interrupted_turn):
+        Hermes fires sync_turn for completed turns and skips it when
+        interrupted=True (run_agent.py, _sync_external_memory_for_turn), so the
+        interrupted-only filter is exactly "sync_turn did not post this turn".
+        Empty sides are skipped (no substance to capture); an interrupted
+        turn's user text is posted as a plain user message so it stays
+        searchable and Ragger can assemble the partial turn.
         
         turn_data format (from Hermes):
             {
@@ -1064,24 +1083,7 @@ class RaggerMemoryProvider(MemoryProvider):
 
         # Post asynchronously so we don't block turn finalization
         def _post_async():
-            if assistant:
-                # Normal path: both sides present — store as a full turn
-                self._post_turn(user, assistant, session_id=session_id)
-            else:
-                # User message only (stopped before any response was generated).
-                # Store the user text alone via /store so it's searchable,
-                # tagged so it's identifiable as an incomplete prompt.
-                self._post(
-                    "/store",
-                    {
-                        "text": f"[incomplete prompt — no response generated]\n{user}",
-                        "metadata": {
-                            "category": "fact",
-                            "source": "hermes-interrupted",
-                            "session_id": session_id,
-                        },
-                    },
-                )
+            self._post_messages(user, assistant, session_id=session_id)
 
         thread = threading.Thread(target=_post_async, daemon=True, name="ragger-post-turn")
         thread.start()
@@ -1191,54 +1193,89 @@ class RaggerMemoryProvider(MemoryProvider):
         except Exception:          # capture must never break the turn
             return text
 
-    def _post_turn(self, user_content: str, assistant_content: str, *, session_id: str = "") -> None:
-        """Internal: POST a turn to Ragger's /turn endpoint.
-        
-        Called from both sync_turn (normal path) and post_turn_finalized (catch-all).
+    def _post_messages(self, user_content: str, assistant_content: str, *,
+                       session_id: str = "") -> None:
+        """Internal: POST a turn as separate /message messages (X57), user first.
+
+        Called from sync_turn (normal path) and post_turn_finalized (catch-all
+        for interrupted turns). Each POST follows the message contract:
+        role/text/session_guid/agent/created_ms (+ model, session_name and
+        name_source when known). Empty sides are skipped; an empty session_id
+        still posts (the server archives it without assembling a turn — we
+        never invent or share a fallback id).
         """
-        if not user_content:
-            return
-        user_content = self._clean_user_text(user_content)
-        if not user_content:
-            return
-        now = int(self._time.time())
-        payload = {
-            "user": user_content,
-            "assistant": assistant_content,
-            "model": self._model,
-            "session_id": session_id,
-            # The turn's own time, so a spooled copy replays with it.
-            "ended_at": now,
-        }
-        if self._turn_started and self._turn_started <= now:
-            payload["started_at"] = self._turn_started
+        now_ms = int(self._time.time() * 1000)
+        # The user message keeps its arrival time (on_turn_start, epoch
+        # seconds) so a spooled copy replays in the original order.
+        user_ms = (self._turn_started * 1000
+                   if 0 < self._turn_started <= now_ms // 1000 else now_ms)
         title = self._get_session_title(session_id)
-        if title:
-            payload["session_name"] = title
-            payload["name_source"] = "hermes_title"
+
+        def build(role: str, text: str, created_ms: int) -> dict:
+            msg = {"role": role, "text": text,
+                   "session_guid": session_id or "",
+                   "agent": "hermes", "created_ms": created_ms}
+            if self._model:
+                msg["model"] = self._model
+            if title:
+                msg["session_name"] = title
+                msg["name_source"] = "hermes_title"
+            return msg
+
+        user_clean = self._clean_user_text(user_content) if user_content else ""
+        if user_clean:
+            self._send_capture("/message", build("user", user_clean, user_ms))
+        if assistant_content:
+            self._send_capture("/message", build("assistant", assistant_content, now_ms))
+
+    def _send_capture(self, path: str, payload: dict) -> None:
+        """POST one capture payload; spool it when delivery fails. Never raises.
+
+        Transport failure and a 5xx both spool (the daemon could not take it —
+        resending may fix it); a 4xx is a rejection of *this* payload, logged
+        at debug and dropped, exactly as spool replay treats a rejected line.
+        """
         if self._breaker_open():
-            self._spool_turn(payload)
+            self._spool_turn(dict(payload, path=path))
             return
-        # PHASE9B step 9: transport failure counts; an HTTP 4xx (the daemon
-        # rejected this turn) does not, and is only worth a debug line — turn
-        # capture must never raise into the caller.
-        got = self._post_status("/turn", payload, timeout=4.0)
+        got = self._post_status(path, payload, timeout=4.0)
         ok, detail = self._classify(got)
-        if got is None:
-            self._spool_turn(payload)
+        if got is None or got[0] >= 500:
+            self._spool_turn(dict(payload, path=path))
             return
         if not ok:
-            logger.debug("Ragger turn capture: %s", detail)
+            logger.debug("Ragger message capture: %s", detail)
         if _SPOOL_PATH.exists():
             threading.Thread(target=self._replay_spool, daemon=True,
                              name="ragger-spool-replay").start()
+
+    def session_boundary(self, session_guid: str) -> None:
+        """Tell Ragger the user paused here (manual compaction, X55 verb):
+        close the session's open turn and queue its episode close.
+
+        Fire-and-forget: bounded at 4 s, all errors logged at debug, never
+        raised into the host, never vetoes the compaction. Sends nothing back.
+        """
+        if not session_guid:
+            logger.debug("Ragger boundary: no session id for this compaction; skipped")
+            return
+        try:
+            got = self._post_status(f"/session/{session_guid}/boundary", {}, timeout=4.0)
+            if got is None:
+                logger.debug("Ragger boundary: daemon unreachable for %s", session_guid)
+            elif got[0] >= 400:
+                logger.debug("Ragger boundary rejected for %s: %s %s",
+                             session_guid, got[0], got[1][:200])
+        except Exception as exc:      # the boundary must never break the host
+            logger.debug("Ragger boundary failed for %s: %s", session_guid, exc)
 
     # ------------------------------------------------------------------
     # Spool: turns the daemon could not take
     # ------------------------------------------------------------------
 
     def _spool_turn(self, payload: dict) -> None:
-        """Append an undelivered turn to the spool file. Never raises."""
+        """Append an undelivered message (or legacy turn) to the spool file.
+        The payload carries its target path ("path" tag, X57). Never raises."""
         try:
             with self._spool_lock:
                 _SPOOL_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -1249,9 +1286,11 @@ class RaggerMemoryProvider(MemoryProvider):
             logger.warning("Ragger: could not spool turn (%s); it is lost.", exc)
 
     def _replay_spool(self) -> None:
-        """Send spooled turns oldest first. Stops at the first transport
-        failure and keeps the rest; a turn the daemon rejects (4xx) is logged
-        and dropped, since resending cannot fix it. Never raises."""
+        """Send spooled payloads oldest first, each to the path it was tagged
+        with (X57; an untagged legacy line replays to /turn). Stops at the
+        first transport failure and keeps the rest; a payload the daemon
+        rejects (4xx) is logged and dropped, since resending cannot fix it.
+        Never raises."""
         try:
             with self._spool_lock:
                 if not _SPOOL_PATH.exists():
@@ -1268,7 +1307,8 @@ class RaggerMemoryProvider(MemoryProvider):
                         logger.warning("Ragger spool: dropping unreadable line")
                         sent += 1
                         continue
-                    got = self._post_status("/turn", item, timeout=4.0)
+                    path = item.pop("path", "/turn")
+                    got = self._post_status(path, item, timeout=4.0)
                     if got is None:
                         self._record_fail()
                         break
@@ -1590,3 +1630,23 @@ def register(ctx) -> None:
     # scripts/install-hermes.sh has patched Hermes core. Hermes warns about the
     # unknown name at registration but still stores and dispatches the callback.
     ctx.register_hook("post_turn_finalized", _capture_interrupted_turn)
+
+    def _boundary_on_compress(command="", **hook_kwargs) -> None:
+        """Manual-compaction boundary (X55 table, Hermes row).
+
+        pre_command is an observer-only hook that fires BEFORE the command
+        runs (cli.py, gateway/session_commands.py), so the open turn closes
+        before the summary is cut. The canonical name of /compress is
+        "compress" (hermes_cli/commands.py CommandDef). Automatic compaction
+        never fires a command, so nothing is sent for it. Never vetoes:
+        pre_command ignores return values; we return nothing anyway.
+        """
+        if str(command).lstrip("/") != "compress":
+            return
+        # Same session id capture uses: on local surfaces (CLI/Ink/Desktop)
+        # session_key is the session's own id; fall back to this provider's
+        # initialized session id.
+        provider.session_boundary(str(hook_kwargs.get("session_key") or "")
+                                  or provider._session_id)
+
+    ctx.register_hook("pre_command", _boundary_on_compress)
