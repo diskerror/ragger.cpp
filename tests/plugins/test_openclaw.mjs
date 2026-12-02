@@ -1,0 +1,290 @@
+#!/usr/bin/env node
+/**
+ * X58: OpenClaw plugin per-message capture.
+ *
+ * Runs under `node --experimental-transform-types` (the plugin uses TS
+ * parameter properties, unsupported in strip-only mode): without the flag
+ * this script re-execs itself with it. Never touches the live HOME or a
+ * real Ragger — HOME points at a temp dir holding a fake ~/.ragger/token
+ * and capture goes to tests/plugins/fake_ragger.py.
+ *
+ * Checks (X58):
+ *  * agent_end with a user message, an assistant message (content parts,
+ *    tool call included) and a toolResult message -> exactly 2 POSTs to
+ *    /message, right roles, same session_guid, agent "openclaw",
+ *    created_ms from the host timestamps, no /turn;
+ *  * firing again with the same messages -> no new POSTs (dedup);
+ *  * a second run's new messages -> 2 more POSTs under its own session;
+ *  * incognito shape (messages: []) -> no POSTs;
+ *  * fake --fail -> no exception escapes the handler, no unhandled
+ *    rejection.
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SELF = fileURLToPath(import.meta.url);
+
+// --- flag gate: re-exec under --experimental-transform-types ------------
+if (!process.execArgv.some((a) => a.includes("transform-types"))) {
+  const r = spawnSync(
+    process.execPath,
+    ["--experimental-transform-types", "--no-warnings", SELF, ...process.argv.slice(2)],
+    { stdio: "inherit" },
+  );
+  process.exit(r.status ?? 1);
+}
+
+process.on("unhandledRejection", (err) => {
+  console.error("FAIL: unhandled rejection:", err);
+  process.exit(1);
+});
+
+const REPO = path.resolve(path.dirname(SELF), "..", "..");
+const FAKE = path.join(REPO, "tests", "plugins", "fake_ragger.py");
+
+// --- fake HOME before any plugin import (module scope reads $HOME) ------
+const FAKE_HOME = mkdtempSync(path.join(os.tmpdir(), "x58-openclaw-home-"));
+mkdirSync(path.join(FAKE_HOME, ".ragger"));
+writeFileSync(path.join(FAKE_HOME, ".ragger", "token"), "test-token\n");
+process.env.HOME = FAKE_HOME;
+
+// --- helpers -------------------------------------------------------------
+let failures = 0;
+function check(name, ok, detail) {
+  if (ok) {
+    console.log(`ok: ${name}`);
+  } else {
+    failures += 1;
+    console.log(`FAIL: ${name}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+    srv.on("error", reject);
+  });
+}
+
+async function waitForHealth(port, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/health`);
+      if (r.ok) return;
+    } catch {
+      /* not up yet */
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`fake_ragger did not start on port ${port}`);
+}
+
+function readPosts(logPath) {
+  if (!existsSync(logPath)) return [];
+  return readFileSync(logPath, "utf-8")
+    .split("\n")
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l))
+    .filter((e) => e.method === "POST")
+    .map((e) => ({ path: e.path, body: JSON.parse(e.body || "{}") }));
+}
+
+async function waitForCount(logPath, n, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (readPosts(logPath).length >= n) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
+function waitForPort(port, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const tryOnce = () => {
+      const sock = net.connect(port, "127.0.0.1");
+      sock.once("connect", () => { sock.end(); resolve(); });
+      sock.once("error", () => {
+        if (Date.now() > deadline) reject(new Error(`port ${port} never opened`));
+        else setTimeout(tryOnce, 100);
+      });
+    };
+    tryOnce();
+  });
+}
+
+const fakes = [];
+function startFake(port, logPath, fail) {
+  const args = [FAKE, String(port), logPath];
+  if (fail) args.push("--fail");
+  const proc = spawn("python3", args, { stdio: "ignore" });
+  fakes.push(proc);
+  return proc;
+}
+function stopFakes() {
+  for (const p of fakes) {
+    try { p.kill("SIGTERM"); } catch { /* already gone */ }
+  }
+}
+
+// --- fake plugin api ------------------------------------------------------
+const handlers = new Map();
+let registeredService = null;
+const api = {
+  pluginConfig: {},
+  logger: { info() {}, warn() {}, error() {} },
+  registerTool() {},
+  registerService(svc) { registeredService = svc; },
+  on(name, handler) { handlers.set(name, handler); },
+};
+
+// --- run ------------------------------------------------------------------
+try {
+  const { default: plugin } = await import(
+    path.join(REPO, "openclaw-plugin", "index.ts")
+  );
+
+  const port = await freePort();
+  const logPath = path.join(FAKE_HOME, "requests.log");
+  startFake(port, logPath, false);
+  await waitForHealth(port);
+
+  api.pluginConfig = { serverUrl: `http://127.0.0.1:${port}`, transport: "http" };
+  plugin.register(api);
+  check("hooks registered (before_prompt_build + agent_end)",
+    handlers.has("before_prompt_build") && handlers.has("agent_end"),
+    `got [${[...handlers.keys()]}]`);
+  await registeredService.start();
+
+  const agentEnd = handlers.get("agent_end");
+  const T0 = 1700000000000;
+  const event1 = {
+    success: true,
+    runId: "run-1",
+    messages: [
+      { role: "user", content: "hello openclaw", timestamp: T0 },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "hmm" },
+          { type: "text", text: "hi there" },
+          { type: "toolCall", id: "tc1", name: "bash", arguments: { cmd: "ls" } },
+        ],
+        model: "some-model",
+        timestamp: T0 + 1000,
+      },
+      {
+        role: "toolResult",
+        toolCallId: "tc1",
+        toolName: "bash",
+        content: [{ type: "text", text: "tool output" }],
+        isError: false,
+        timestamp: T0 + 1500,
+      },
+    ],
+  };
+
+  await agentEnd(event1);
+  check("first agent_end: 2 POSTs arrive", await waitForCount(logPath, 2),
+    `got ${readPosts(logPath).length}`);
+
+  let posts = readPosts(logPath).filter((p) => p.path === "/message");
+  check("exactly 2 POSTs to /message, none to /turn",
+    posts.length === 2 && readPosts(logPath).every((p) => p.path !== "/turn"),
+    JSON.stringify(readPosts(logPath).map((p) => p.path)));
+  const [pUser, pAsst] = posts;
+  check("roles user then assistant",
+    pUser?.body.role === "user" && pAsst?.body.role === "assistant",
+    JSON.stringify(posts.map((p) => p.body.role)));
+  check("texts: user raw, assistant text parts only",
+    pUser?.body.text === "hello openclaw" && pAsst?.body.text === "hi there",
+    JSON.stringify(posts.map((p) => p.body.text)));
+  check("same session_guid on both",
+    pUser?.body.session_guid === "run-1" && pAsst?.body.session_guid === "run-1");
+  check("agent is openclaw",
+    pUser?.body.agent === "openclaw" && pAsst?.body.agent === "openclaw");
+  check("created_ms from host timestamps",
+    pUser?.body.created_ms === T0 && pAsst?.body.created_ms === T0 + 1000,
+    JSON.stringify(posts.map((p) => p.body.created_ms)));
+  check("assistant model carried through", pAsst?.body.model === "some-model",
+    String(pAsst?.body.model));
+  check("toolResult message not posted",
+    !posts.some((p) => JSON.stringify(p.body).includes("tool output")));
+
+  // Re-fire the same event: dedup posts nothing twice.
+  await agentEnd(event1);
+  await new Promise((r) => setTimeout(r, 400));
+  check("re-fired agent_end with same messages: no new POSTs",
+    readPosts(logPath).length === 2, `got ${readPosts(logPath).length}`);
+
+  // A second run posts its own new messages under its own session id.
+  const event2 = {
+    success: true,
+    runId: "run-2",
+    messages: [
+      { role: "user", content: "again", timestamp: T0 + 5000 },
+      { role: "assistant", content: [{ type: "text", text: "done" }], timestamp: T0 + 6000 },
+    ],
+  };
+  await agentEnd(event2);
+  check("second run: 2 more POSTs", await waitForCount(logPath, 4),
+    `got ${readPosts(logPath).length}`);
+  posts = readPosts(logPath);
+  check("second run uses its own session_guid",
+    posts.slice(2, 4).every((p) => p.body.session_guid === "run-2"));
+
+  // Incognito (host strips messages): post nothing.
+  const before = readPosts(logPath).length;
+  await agentEnd({ success: true, runId: "run-3", messages: [] });
+  await new Promise((r) => setTimeout(r, 300));
+  check("incognito (messages: []): no POSTs",
+    readPosts(logPath).length === before);
+
+  // Failed daemon: restart the fake with --fail on the SAME port (the
+  // transport is already connected); no exception escapes the handler.
+  const fake1 = fakes.shift();
+  fake1.kill("SIGTERM");
+  await new Promise((r) => fake1.once("exit", r));
+  await new Promise((r) => setTimeout(r, 300));
+  const failLog = path.join(FAKE_HOME, "requests-fail.log");
+  startFake(port, failLog, true);
+  await waitForPort(port);
+  let threw = false;
+  try {
+    await agentEnd({
+      success: true,
+      runId: "run-fail",
+      messages: [
+        { role: "user", content: "will fail", timestamp: T0 + 9000 },
+        { role: "assistant", content: "also fails", timestamp: T0 + 9500 },
+      ],
+    });
+  } catch (err) {
+    threw = true;
+  }
+  await new Promise((r) => setTimeout(r, 600));
+  check("--fail fake: handler does not throw", !threw);
+  check("--fail fake: POSTs were attempted (daemon answered 500)",
+    readPosts(failLog).filter((p) => p.path === "/message").length === 2,
+    `got ${readPosts(failLog).length}`);
+} catch (err) {
+  failures += 1;
+  console.error("FAIL: test error:", err);
+} finally {
+  stopFakes();
+}
+
+if (failures > 0) {
+  console.log(`test_openclaw.mjs: ${failures} failure(s)`);
+  process.exit(1);
+}
+console.log("test_openclaw.mjs: all checks passed");

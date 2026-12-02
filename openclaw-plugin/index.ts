@@ -106,6 +106,7 @@ async function raggerFetch(
   serverUrl: string,
   path: string,
   body?: Record<string, unknown>,
+  timeoutMs?: number,
 ): Promise<unknown> {
   const url = `${serverUrl}${path}`;
   const token = _cachedToken ?? loadToken();
@@ -114,9 +115,10 @@ async function raggerFetch(
   if (body) headers["Content-Type"] = "application/json";
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
+  const signal = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
   const options: RequestInit = body
-    ? { method: "POST", headers, body: JSON.stringify(body) }
-    : { method: "GET", headers };
+    ? { method: "POST", headers, body: JSON.stringify(body), ...(signal ? { signal } : {}) }
+    : { method: "GET", headers, ...(signal ? { signal } : {}) };
 
   let response = await fetch(url, options);
 
@@ -126,8 +128,8 @@ async function raggerFetch(
     if (newToken && newToken !== token) {
       headers["Authorization"] = `Bearer ${newToken}`;
       const retryOptions: RequestInit = body
-        ? { method: "POST", headers, body: JSON.stringify(body) }
-        : { method: "GET", headers };
+        ? { method: "POST", headers, body: JSON.stringify(body), ...(signal ? { signal } : {}) }
+        : { method: "GET", headers, ...(signal ? { signal } : {}) };
       response = await fetch(url, retryOptions);
     }
   }
@@ -374,9 +376,24 @@ interface RaggerTransport {
   store(text: string, metadata?: Record<string, unknown>): Promise<{ id: string; status: string }>;
   /** Any agent-API tool by name (HTTP: POST its route; MCP: tools/call). */
   call(tool: string, args: Record<string, unknown>): Promise<unknown>;
-  captureTurn(user: string, assistant: string, model: string, session_id: string): Promise<{ status: string; turn_id: number }>;
+  /** One conversation message (X58 per-message capture). HTTP: POST /message; MCP: capture_message. */
+  captureMessage(message: Record<string, unknown>): Promise<unknown>;
   health(): Promise<{ status: string; memories?: number }>;
   status(): Promise<unknown>;
+}
+
+// Capture POSTs are bounded so a stalled daemon can never hold up a host hook
+// (rule 4: timeout <= 4 s, errors caught, never raised into the host).
+const CAPTURE_TIMEOUT_MS = 4000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`capture timed out after ${ms}ms`)), ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); },
+    );
+  });
 }
 
 function makeHttpTransport(serverUrl: string): RaggerTransport {
@@ -392,8 +409,8 @@ function makeHttpTransport(serverUrl: string): RaggerTransport {
       if (!path) throw new Error(`unknown Ragger tool: ${tool}`);
       return raggerFetch(serverUrl, path, args);
     },
-    async captureTurn(user, assistant, model, session_id) {
-      return raggerFetch(serverUrl, "/turn", { user, assistant, model, session_id }) as Promise<{ status: string; turn_id: number }>;
+    async captureMessage(message) {
+      return raggerFetch(serverUrl, "/message", message, CAPTURE_TIMEOUT_MS);
     },
     async health() {
       return raggerFetch(serverUrl, "/health") as Promise<{ status: string; memories: number }>;
@@ -420,8 +437,8 @@ function makeMcpTransport(client: McpClient): RaggerTransport {
     async call(tool, args) {
       return client.callTool(tool, args);
     },
-    async captureTurn(user, assistant, model, session_id) {
-      return client.callTool("capture_turn", { user, assistant, model, session_id }) as Promise<{ status: string; turn_id: number }>;
+    async captureMessage(message) {
+      return withTimeout(client.callTool("capture_message", message), CAPTURE_TIMEOUT_MS);
     },
     async health() {
       // If MCP client is running, it's healthy
@@ -512,6 +529,25 @@ function escapeForPrompt(text: string): string {
   return text.replace(/[<>"'&]/g, (c) =>
     ({ "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "&": "&amp;" })[c] ?? c,
   );
+}
+
+/** Text parts of a host message only (X58): string content, or the `text`
+ *  parts of a content array — tool calls, thinking and images are dropped. */
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (Array.isArray(content)) {
+    return content
+      .filter(
+        (p): p is { type: string; text: string } =>
+          !!p && typeof p === "object" &&
+          (p as { type?: unknown }).type === "text" &&
+          typeof (p as { text?: unknown }).text === "string",
+      )
+      .map((p) => p.text)
+      .join("\n")
+      .trim();
+  }
+  return "";
 }
 
 // ============================================================================
@@ -699,40 +735,85 @@ const raggerPlugin = {
     // ========================================================================
 
     if (autoCapture) {
-      // agent_end fires once per completed turn with the final messages. We
-      // push the raw user→assistant exchange to Ragger's capture_turn; the
-      // daemon stores it (and summarizes) only when [server] capture_turns is
-      // on. No client-side heuristics — the turn boundary is the trigger.
+      // agent_end fires once per completed turn with the run's messages. X58:
+      // each new user and assistant message is POSTed separately to /message
+      // (MCP: capture_message); Ragger assembles the turn. Chosen over
+      // before_message_write because that hook's ctx carries only
+      // `sessionKey` (host hook-types.ts), not the session id string this
+      // capture builds, and it also fires for tool-result writes.
+      // Dedup per session by message id (or index+role+timestamp) so a
+      // re-fired agent_end posts nothing twice. Incognito runs arrive with
+      // `messages: []` (host projectAgentEndEvent strips them) -> no POSTs.
+      // Fire-and-forget: the host awaits hooks, so the handler marks the
+      // dedup keys synchronously and lets the bounded POSTs settle on their
+      // own; every error is caught and logged, never raised into the host.
+      const postedKeys = new Map<string, Set<string>>();
+      const MAX_POSTED_KEYS_PER_SESSION = 1000;
+
       api.on("agent_end", async (event) => {
         if (!transport || !event.success || !event.messages || event.messages.length === 0) return;
 
         try {
-          // Last user message and last assistant message of the turn.
-          let user = "";
-          let assistant = "";
-          for (const msg of event.messages) {
-            if (!msg || typeof msg !== "object") continue;
-            const m = msg as Record<string, unknown>;
-            if (typeof m.content !== "string") continue;
-            if (m.role === "user") user = m.content;
-            else if (m.role === "assistant") assistant = m.content;
-          }
-          if (!user) return;
-
           const ev = event as Record<string, unknown>;
           const session_id =
             (typeof ev.sessionId === "string" && ev.sessionId) ||
             (typeof ev.runId === "string" && ev.runId) ||
             "openclaw";
-          const model =
+          const evModel =
             (typeof ev.resolvedModel === "string" && ev.resolvedModel) ||
             (typeof ev.model === "string" && ev.model) ||
             "";
 
-          const result = await transport.captureTurn(user, assistant, model, String(session_id));
-          if (result.status === "captured") {
-            api.logger.info?.(`ragger: captured turn ${result.turn_id} (session ${session_id})`);
+          let seen = postedKeys.get(String(session_id));
+          if (!seen) {
+            seen = new Set<string>();
+            postedKeys.set(String(session_id), seen);
           }
+
+          const posts: Array<Record<string, unknown>> = [];
+          event.messages.forEach((msg: unknown, index: number) => {
+            if (!msg || typeof msg !== "object") return;
+            const m = msg as Record<string, unknown>;
+            if (m.role !== "user" && m.role !== "assistant") return; // tool results etc.
+            const key =
+              (typeof m.id === "string" && m.id) ||
+              `${index}:${String(m.role)}:${typeof m.timestamp === "number" ? m.timestamp : ""}`;
+            if (seen.has(key)) return;
+            const text = messageText(m.content);
+            if (!text) return;
+            seen.add(key);
+            if (seen.size > MAX_POSTED_KEYS_PER_SESSION) {
+              const oldest = seen.values().next().value;
+              if (oldest !== undefined) seen.delete(oldest);
+            }
+            const payload: Record<string, unknown> = {
+              role: m.role,
+              text,
+              session_guid: String(session_id),
+              agent: "openclaw",
+              created_ms: typeof m.timestamp === "number" ? m.timestamp : Date.now(),
+            };
+            if (evModel) payload.model = evModel;
+            else if (m.role === "assistant" && typeof m.model === "string" && m.model) {
+              payload.model = m.model;
+            }
+            posts.push(payload);
+          });
+          if (posts.length === 0) return;
+
+          const t = transport;
+          void (async () => {
+            for (const payload of posts) {
+              try {
+                await t.captureMessage(payload);
+                api.logger.info?.(
+                  `ragger: captured ${payload.role} message (session ${payload.session_guid})`,
+                );
+              } catch (err) {
+                api.logger.warn(`ragger: capture failed: ${String(err)}`);
+              }
+            }
+          })();
         } catch (err) {
           api.logger.warn(`ragger: capture failed: ${String(err)}`);
         }
