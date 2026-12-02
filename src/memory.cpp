@@ -12,6 +12,7 @@
 #include "lang.h"
 #include "recipe.h"
 #include "summarizer.h"
+#include "summarizer_service.h"
 #include "vector_codec.h"
 #ifdef RAGGER_STATS
 #include "stats_logger.h"
@@ -226,6 +227,28 @@ MessageStoreResult RaggerMemory::store_message(const std::string& role,
 
 int RaggerMemory::assemble_settled_groups(int64_t now_ms) {
     return backend_->assemble_settled_groups(now_ms);
+}
+
+// X55: the ONE session-boundary body behind POST /session/<guid>/boundary
+// and the MCP session_boundary tool. (a) close the open message group
+// synchronously — same unit the settle tick and the X49 compaction close
+// use; (b) queue the episode close, never awaited. A failure in (a) is
+// logged and (b) still runs (rule: the boundary must not half-apply).
+json RaggerMemory::session_boundary(const std::string& session_guid,
+                                    SummarizerService* summarizer) {
+    if (session_guid.empty())
+        throw std::invalid_argument("session_id must not be empty");
+    int turn_closed = 0;
+    try {
+        turn_closed = backend_->close_session_group(session_guid);
+    } catch (const std::exception& e) {
+        Diskerror::Logger::warn(std::format(
+            "session_boundary: close_session_group failed for session {}: {}; "
+            "episode close still queued", session_guid, e.what()));
+    }
+    const bool queued = summarizer && summarizer->enqueue_episode_close(session_guid);
+    return json{{"turn_closed", turn_closed},
+                {"episode_close_queued", queued}};
 }
 
 bool RaggerMemory::finalize_turn(int turn_id, const std::string& assistant_text,

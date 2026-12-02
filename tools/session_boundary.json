@@ -1,0 +1,16 @@
+{
+  "description": "Mark a manual session boundary: the user paused (e.g. compacted by hand). Ragger closes the session's open turn immediately and queues its open episode for close. Sends nothing back to the host.",
+  "inputSchema": {
+    "properties": {
+      "session_id": {
+        "description": "Conversation/session GUID whose open turn and episode end here. Same id the capture hooks send.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "session_id"
+    ],
+    "type": "object"
+  },
+  "name": "session_boundary"
+}

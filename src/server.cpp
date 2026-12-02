@@ -719,6 +719,25 @@ struct Server::Impl {
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/message", "200"));
     }
 
+    // POST /session/<guid>/boundary (X55, empty body): the manual
+    // compaction boundary — close this session's open turn and queue its
+    // episode close. Shared body with the MCP session_boundary tool
+    // (RaggerMemory::session_boundary). Empty guid -> 400 (warn-logged per
+    // X54 rule 3b); unknown guid -> 200 turn_closed: 0 (nothing open is not
+    // an error). Returns {"turn_closed": n, "episode_close_queued": bool}.
+    void handle_session_boundary(const UserInfo& /*user*/, const httplib::Request& req,
+                                 httplib::Response& res) {
+        const std::string guid = req.matches[1];
+        try {
+            respond_json(res, memory.session_boundary(guid, summarizer_.get()));
+        } catch (const std::invalid_argument& e) {
+            Diskerror::Logger::warn(std::format(
+                "POST /session/{}/boundary rejected: {}", guid, e.what()));
+            throw;
+        }
+        Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/session/boundary", "200"));
+    }
+
     // GET /session/<guid>[?recipe=name]: assemble a recipe-shaped context payload.
     // LR S72 (R4): verb body moved to agent_build_context (agent_api.h);
     // the handler only maps path + query onto the shared args object (D21).
@@ -828,6 +847,9 @@ struct Server::Impl {
         svr.Post("/turn",               guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_turn(u, req, res); }));
         svr.Post("/message",            guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_message(u, req, res); }));
         svr.Get(R"(/session/([^/]+))",  guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_session(u, req, res); }));
+        // X55: the boundary verb. `[^/]*` (not `+`) so /session//boundary
+        // reaches the handler and 400s there instead of 404-ing.
+        svr.Post(R"(/session/([^/]*)/boundary)", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_session_boundary(u, req, res); }));
         svr.Post("/search_by_metadata", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_search_by_metadata(u, req, res); }));
 
         // ---- Dashboard (embedded HTML/JS) --------------------------------

@@ -74,6 +74,14 @@ public:
     /// pause timer, and by the housekeeping pass (SIGUSR1).
     void enqueue_catch_up();
 
+    /// X55: queue one EpisodeClose job for `guid`, built exactly as the
+    /// idle-scan pass in enqueue_catch_up() does. Deduped: if an
+    /// EpisodeClose job for the same guid is already queued, push nothing.
+    /// Returns true when this call pushed the job, false when suppressed
+    /// (already queued) or on an empty guid. Not gated on running_ — a job
+    /// queued before start() runs on the first worker pass.
+    bool enqueue_episode_close(const std::string& guid);
+
     /// Current queue depth (for tests).
     size_t queue_size() const;
 

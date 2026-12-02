@@ -106,7 +106,7 @@ static nlohmann::json tools_list(bool capture_turns, bool build_context) {
                              "memory_search", "document_search", "memory_get",
                              "memory_note", "memory_timeline",
                              "memory_update", "get_config", "status",
-                             "capture_message"})
+                             "capture_message", "session_boundary"})
         tools.push_back(tool_json(name));
     if (capture_turns) tools.push_back(tool_json("capture_turn"));
     if (build_context) tools.push_back(tool_json("build_context"));
@@ -252,6 +252,24 @@ static nlohmann::json tool_call(RaggerMemory& memory,
             Diskerror::Logger::warn(std::format(
                 "capture_message rejected: invalid arguments ({})", e.what()));
             return error_result(std::string("invalid arguments: ") + e.what());
+        }
+
+    } else if (tool_name == "session_boundary") {
+        // X55: shared body with HTTP POST /session/<guid>/boundary — one
+        // function (RaggerMemory::session_boundary), both surfaces. MCP
+        // runs no in-process summarizer (the daemon's catch-up finds the
+        // episode), so no pointer is passed and episode_close_queued is
+        // false. An empty/missing session_id is an isError here and a 400
+        // there; the rejection logs one warn line (route + reason).
+        try {
+            return text_result(memory.session_boundary(
+                arguments.value("session_id", std::string())).dump());
+        } catch (const std::invalid_argument& e) {
+            Diskerror::Logger::warn(std::format(
+                "session_boundary rejected: {} (session_guid={})",
+                e.what(),
+                arguments.value("session_id", std::string("<unset>"))));
+            return error_result(e.what());
         }
 
     } else if (tool_name == "build_context") {

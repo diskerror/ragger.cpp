@@ -129,6 +129,13 @@ target_link_libraries(test_message_capture PRIVATE ragger_core)
 target_include_directories(test_message_capture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_message_capture COMMAND test_message_capture)
 
+# X55: the session boundary verb — POST /session/<guid>/boundary closes one
+# session's open message group and queues an EpisodeClose job (deduped).
+add_executable(test_session_boundary test_session_boundary.cpp)
+target_link_libraries(test_session_boundary PRIVATE ragger_core)
+target_include_directories(test_session_boundary PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_session_boundary COMMAND test_session_boundary)
+
 # X45: the JSONL message archive writer (pure file I/O; base dir from
 # test_env.h — no test may write ~/.ragger).
 add_executable(test_message_archive test_message_archive.cpp)

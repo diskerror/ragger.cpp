@@ -19,6 +19,8 @@
 
 namespace ragger {
 
+class SummarizerService;
+
 using json = nlohmann::json;
 
 class RaggerMemory {
@@ -76,6 +78,21 @@ public:
     /// ones (housekeeping tick). Returns turns written or rebuilt.
     /// See StorageBackend::assemble_settled_groups for the contract.
     int assemble_settled_groups(int64_t now_ms);
+    /// X55: manual session boundary (the host says "the user paused here",
+    /// e.g. hand compaction). ONE function behind POST
+    /// /session/<guid>/boundary and the MCP session_boundary tool. In order:
+    /// (a) synchronously close the session's open message group into its
+    /// turn (close_session_group — ignores the settle timer, deletes the
+    /// staged rows); a failure is logged and (b) still runs; (b) queue an
+    /// EpisodeClose job for the session (fire-and-forget, deduped — see
+    /// SummarizerService::enqueue_episode_close). `summarizer` may be null
+    /// (MCP mode runs no in-process summarizer; the daemon's catch-up finds
+    /// the episode) — then episode_close_queued is false. Throws
+    /// std::invalid_argument on an empty guid (unknown guid is NOT an
+    /// error: turn_closed 0). Returns
+    /// {"turn_closed": <n>, "episode_close_queued": bool}.
+    json session_boundary(const std::string& session_guid,
+                          SummarizerService* summarizer = nullptr);
     /// Finalize a partial turn (set assistant_text + embed + model).
     bool finalize_turn(int turn_id,
                        const std::string& assistant_text,

@@ -270,6 +270,28 @@ void SummarizerService::enqueue_catch_up() {
     cv_.notify_all();
 }
 
+// X55: one EpisodeClose job for a manual session boundary (the plugin says
+// "the user paused here"). Same Job shape as the idle-scan pass in
+// enqueue_catch_up(). Deduped by guid: a second boundary while a job for the
+// same session is still queued pushes nothing (the queued close already
+// covers everything the second one would). handle_episode_close does NOT
+// re-check idleness — the idle filter lives only in episodes_needing_close()
+// — so a boundary-queued job closes the open episode immediately.
+bool SummarizerService::enqueue_episode_close(const std::string& guid) {
+    if (guid.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        for (const auto& j : queue_)
+            if (j.kind == JobKind::EpisodeClose && j.session_guid == guid)
+                return false;   // already queued — no duplicate
+        Job j{JobKind::EpisodeClose, -1,
+              {}, {}, {}, guid, {}};
+        queue_.push_back(std::move(j));
+    }
+    cv_.notify_all();
+    return true;
+}
+
 void SummarizerService::worker_loop() {
     while (running_.load()) {
         Job job;
