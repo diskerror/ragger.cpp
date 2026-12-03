@@ -97,6 +97,11 @@ enum class LayerScope { Session, All };
 /// How much of each row to emit. Unset → resolved by role (X41).
 enum class LayerRender { Handle, Snippet, Full };
 
+/// Which end of a session's positions a coverage rung (X65/X67) counts
+/// from. Newest = the turns approaching now; Oldest = the opening turns.
+/// Read only by the coverage path; the walk path ignores it.
+enum class LayerEnd { Newest, Oldest };
+
 struct RecipeLayer {
     LayerKind kind;
     int       limit = 0;  // 0 = unlimited for that layer
@@ -109,7 +114,9 @@ struct RecipeLayer {
     int         max_tokens  = 0;     // per-ingredient ceiling; 0 = none (X36)
     int         priority    = 5;     // shed order, lowest first (X36)
     LayerMatch  match       = LayerMatch::Recency;
-    int         skip        = 0;     // drop the N newest qualifying rows (X40)
+    int         skip        = 0;     // drop the N newest qualifying rows (X40);
+                                     // ignored on the score-ranked kinds
+                                     // search/general_search/documents (X65)
     int         skip_oldest = 0;     // drop the N oldest qualifying rows (X43)
     bool        since_episode_boundary = false;  // start at last_episode_end (X40)
     LayerScope  scope       = LayerScope::Session;
@@ -118,6 +125,11 @@ struct RecipeLayer {
     std::optional<LayerRender> render;    // unset → resolved by role (X41)
     std::optional<LayerKind>   fallback;  // kind to use for a MISSING row (X42)
     std::optional<LayerKind>   degrade;   // coarser kind when it does not FIT (X42)
+
+    // X65 coverage-rung fields. Read only by the coverage path (X67);
+    // the walk path ignores them.
+    int      min  = 0;               // shrink floor in rows; >= 0
+    LayerEnd end  = LayerEnd::Newest;  // JSON "end": "newest" | "oldest"
 };
 
 /// What a recipe does to the host's context: Replace overwrites it, Add
@@ -152,6 +164,13 @@ std::vector<Recipe> load_recipes_from_dir(const std::string& dir);
 /// Built-in recipes returned when the user has no custom files. Always
 /// contains at least `natural_fading` (the default) and `raw_only`.
 std::vector<Recipe> builtin_recipes();
+
+/// X65: the built-in `compaction` recipe (the coverage ladder of
+/// recipes/compaction.json). NOT part of builtin_recipes() — that list is
+/// the fallback for an empty recipes dir and its contents must not change.
+/// Used by the compaction path (X67) when no recipe is named and no cached
+/// recipe is named `compaction`.
+Recipe builtin_compaction_recipe();
 
 /// Convenience: find a recipe by name. Returns nullptr if absent.
 const Recipe* find_recipe(const std::vector<Recipe>& recipes,

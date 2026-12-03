@@ -1,0 +1,14 @@
+{
+  "name": "compaction",
+  "role": "replace",
+  "description": "Compaction ladder (band by coverage): this session's knowledge, then the conversation from oldest to newest — the opening turns raw, closed episodes in the middle, turn summaries approaching now, the newest turns raw. Counts are targets; under budget they shrink toward their minimums. The host's own kept turns count toward the raw rungs.",
+  "max_tokens": 8000,
+  "chars_per_token": 4.0,
+  "layers": [
+    { "kind": "knowledge",      "scope": "session" },
+    { "kind": "turns",          "limit": 4, "min": 2 },
+    { "kind": "turn_summaries", "limit": 6, "min": 2 },
+    { "kind": "episodes" },
+    { "kind": "turns",          "limit": 2, "min": 1, "end": "oldest" }
+  ]
+}

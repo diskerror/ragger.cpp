@@ -19,6 +19,7 @@
 #endif
 #include <algorithm>
 #include <cerrno>
+#include <filesystem>
 #include <format>
 #include <mutex>
 #include <stdexcept>
@@ -826,11 +827,16 @@ CaptureResult capture_turn(RaggerMemory& memory,
 namespace {
 
 // Process-local cache of loaded recipes. Loaded lazily on first call;
-// re-loaded when the config's recipes_dir changes (covers SIGHUP).
+// re-loaded when the config's recipes_dir changes (covers SIGHUP) or when
+// the directory's contents change (X65: a user edits a recipe mid-session
+// and the next compaction must use the edit — design "Re-compaction with
+// an edited recipe").
 struct RecipeCache {
     std::mutex          mu;
     std::vector<Recipe> recipes;
-    std::string         loaded_dir;   // path the cache was built from
+    std::string         loaded_dir;       // path the cache was built from
+    std::string         loaded_signature; // X65 dir signature it was built from
+    bool                dir_warned = false;  // X65: warn once per process
     bool                loaded = false;
 };
 
@@ -839,14 +845,61 @@ RecipeCache& recipe_cache() {
     return c;
 }
 
+// X65: cheap change-detector for the recipes dir — the sorted list of
+// (filename, file_size, last_write_time) for every *.json in `dir`
+// (missing dir = empty list). A directory listing only; no file reads.
+// `ok` is false when the directory itself cannot be listed.
+std::string recipes_dir_signature(const std::string& dir, bool& ok) {
+    ok = true;
+    std::vector<std::string> parts;
+    std::error_code ec;
+    namespace fs = std::filesystem;
+    if (!dir.empty() && fs::exists(dir, ec)) {
+        fs::directory_iterator it(dir, ec);
+        if (ec) { ok = false; return {}; }
+        const fs::directory_iterator end;
+        for (; it != end; it.increment(ec)) {
+            if (ec) { ok = false; return {}; }
+            const auto path = it->path();
+            if (path.extension() != ".json") continue;
+            if (!it->is_regular_file(ec) || ec) continue;
+            const auto mtime = fs::last_write_time(path, ec);
+            if (ec) continue;
+            const auto size = fs::file_size(path, ec);
+            if (ec) continue;
+            parts.push_back(path.filename().string() + "|" +
+                            std::to_string(size) + "|" +
+                            std::to_string(static_cast<long long>(
+                                mtime.time_since_epoch().count())));
+        }
+    }
+    std::sort(parts.begin(), parts.end());
+    std::string sig;
+    for (const auto& p : parts) { sig += p; sig += '\n'; }
+    return sig;
+}
+
 const std::vector<Recipe>& cached_recipes() {
     auto& c = recipe_cache();
     std::lock_guard<std::mutex> lk(c.mu);
     const std::string dir = config().resolved_recipes_dir();
-    if (!c.loaded || c.loaded_dir != dir) {
+    bool dir_ok = true;
+    const std::string signature = recipes_dir_signature(dir, dir_ok);
+    if (!dir_ok) {
+        // Failure path: keep the previous cache; log once at warn.
+        if (!c.dir_warned) {
+            c.dir_warned = true;
+            Diskerror::Logger::warn(
+                "recipes: cannot list recipes dir '" + dir +
+                "'; keeping the previously loaded recipes");
+        }
+        if (c.loaded && c.loaded_dir == dir) return c.recipes;
+    }
+    if (!c.loaded || c.loaded_dir != dir || c.loaded_signature != signature) {
         c.recipes = load_recipes_from_dir(dir);
         if (c.recipes.empty()) c.recipes = builtin_recipes();
         c.loaded_dir = dir;
+        c.loaded_signature = signature;
         c.loaded = true;
     }
     return c.recipes;
@@ -863,21 +916,6 @@ std::string format_raw_turn(const TurnRecord& t) {
 int approx_tokens(const std::string& s, float chars_per_token) {
     if (chars_per_token <= 0) chars_per_token = 4.0f;
     return static_cast<int>(static_cast<float>(s.size()) / chars_per_token);
-}
-
-// X40: `skip` for the relevance layers (search, documents), whose rows
-// are ordered by score rather than recency: drop the N newest qualifying
-// rows by timestamp before `limit` is applied. Ties drop the
-// earlier-listed (higher-ranked) row. The walk-based kinds (turns,
-// turn_summaries) handle `skip` with their walk pointers instead, so
-// skipped rows can be marked consumed.
-template <typename T, typename TS>
-void drop_n_newest(std::vector<T>& rows, int n, TS ts_of) {
-    for (int i = 0; i < n && !rows.empty(); ++i) {
-        auto newest = std::max_element(rows.begin(), rows.end(),
-            [&](const T& a, const T& b) { return ts_of(a) < ts_of(b); });
-        rows.erase(newest);
-    }
 }
 
 } // namespace
@@ -1154,19 +1192,16 @@ SessionContext build_context(RaggerMemory& memory,
                 if (query.empty()) break;  // nothing to search with → skip
 
                 // Over-fetch so that after dedup we still have enough to emit
-                // `wanted` survivors. K is a small buffer. X40: `skip` adds
-                // to the over-fetch, then the N newest qualifying rows (by
-                // row timestamp) are dropped before survivors are taken —
-                // these rows are score-ordered, not recency-ordered.
+                // `wanted` survivors. K is a small buffer. X65: `skip` is
+                // ignored on this kind — score-ranked rows have no "newest
+                // N" (X40's timestamp-drop invented a meaning).
                 const int K = 8;
-                auto resp = memory.search(query, wanted + K + layer.skip,
+                auto resp = memory.search(query, wanted + K,
                                           0.0f, {}, session_id);
 
                 // Collect survivors best-first. Dedup against text already
                 // pushed by earlier layers into `rev`.
-                auto candidates = resp.results;
-                drop_n_newest(candidates, layer.skip,
-                              [](const SearchResult& r) { return r.timestamp; });
+                const auto& candidates = resp.results;
                 std::vector<SearchResult> survivors;
                 for (const auto& r : candidates) {
                     if (static_cast<int>(survivors.size()) >= wanted) break;
@@ -1204,19 +1239,16 @@ SessionContext build_context(RaggerMemory& memory,
                 DocumentSearchQuery q;
                 q.query = query;
                 // Over-fetch so that after dedup we still have `wanted`
-                // survivors (same K convention as GeneralSearch). X40:
-                // `skip` adds to the over-fetch, then the N newest
-                // qualifying hits (by row timestamp) are dropped before
-                // survivors are taken.
+                // survivors (same K convention as GeneralSearch). X65:
+                // `skip` is ignored on this kind — score-ranked hits have
+                // no "newest N" (X40's timestamp-drop invented a meaning).
                 const int K = 8;
-                q.limit = wanted + K + layer.skip;
+                q.limit = wanted + K;
                 q.mode = "hybrid";  // falls back to text-only without an embedder
                 auto hits = backend->agent_document_search(q);
 
                 // Collect survivors best-first. Dedup against text already
                 // pushed by earlier layers into `rev`, same as GeneralSearch.
-                drop_n_newest(hits, layer.skip,
-                              [](const AgentHit& h) { return h.created; });
                 std::vector<AgentHit> survivors;
                 for (const auto& h : hits) {
                     if (static_cast<int>(survivors.size()) >= wanted) break;

@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <unordered_map>
 
 namespace ragger {
@@ -122,10 +123,36 @@ void parse_layers_into(Recipe& recipe, const nlohmann::json& layers,
         pl.max_tokens  = nonneg_or_default(layer, "max_tokens", 0, source);
         pl.priority    = nonneg_or_default(layer, "priority", 5, source);
         pl.skip        = nonneg_or_default(layer, "skip", 0, source);
+        // X65: score-ranked rows have no "newest N" — `skip` is ignored on
+        // the relevance kinds (X40's timestamp-drop invented a meaning).
+        if (pl.skip != 0 &&
+            (pl.kind == LayerKind::GeneralSearch || pl.kind == LayerKind::Document)) {
+            Diskerror::Logger::warn(
+                "recipe '" + source + "': layer field \"skip\" is ignored on kind '" +
+                kind_str + "'");
+        }
         pl.skip_oldest = layer.value("skip_oldest", 0);
         pl.since_episode_boundary = layer.value("since_episode_boundary", false);
         pl.of_kind = layer.value("of_kind", "");
         pl.status  = layer.value("status", "");
+
+        // X65: coverage-rung fields. Read only by the coverage path (X67);
+        // the walk path ignores them.
+        pl.min = nonneg_or_default(layer, "min", 0, source);
+        const std::string end_str = layer.value("end", "newest");
+        if (end_str == "newest") {
+            pl.end = LayerEnd::Newest;
+        } else if (end_str == "oldest") {
+            pl.end = LayerEnd::Oldest;
+        } else {
+            // Unknown string: warn once per recipe, keep the default.
+            static std::set<std::string> warned_end;
+            if (warned_end.insert(source).second) {
+                Diskerror::Logger::warn(
+                    "recipe '" + source + "': unknown layer end '" + end_str +
+                    "'; using newest");
+            }
+        }
 
         if (layer.contains("match")) {
             const std::string m = layer.value("match", "");
@@ -264,6 +291,50 @@ std::vector<Recipe> builtin_recipes() {
     out.push_back(std::move(ro));
 
     return out;
+}
+
+Recipe builtin_compaction_recipe() {
+    // X65: the coverage ladder shipped as recipes/compaction.json. Built
+    // programmatically so it needs no file; the test pins it field by
+    // field against the JSON. Counts are unmeasured defaults (Reid tunes).
+    Recipe c;
+    c.name        = "compaction";
+    c.role        = RecipeRole::Replace;
+    c.description =
+        "Compaction ladder (band by coverage): this session's knowledge, "
+        "then the conversation from oldest to newest — the opening turns "
+        "raw, closed episodes in the middle, turn summaries approaching "
+        "now, the newest turns raw. Counts are targets; under budget they "
+        "shrink toward their minimums. The host's own kept turns count "
+        "toward the raw rungs.";
+    c.max_tokens      = 8000;
+    c.chars_per_token = 4.0f;
+
+    RecipeLayer knowledge;                    // this session's knowledge
+    knowledge.kind  = LayerKind::Knowledge;
+    knowledge.scope = LayerScope::Session;
+
+    RecipeLayer newest_raw;                   // newest turns approaching now
+    newest_raw.kind  = LayerKind::RawTurn;
+    newest_raw.limit = 4;
+    newest_raw.min   = 2;
+
+    RecipeLayer summaries;                    // turn summaries approaching now
+    summaries.kind  = LayerKind::TurnSummary;
+    summaries.limit = 6;
+    summaries.min   = 2;
+
+    RecipeLayer episodes;                     // closed episodes in the middle
+    episodes.kind = LayerKind::Episode;
+
+    RecipeLayer opening_raw;                  // the opening turns
+    opening_raw.kind  = LayerKind::RawTurn;
+    opening_raw.limit = 2;
+    opening_raw.min   = 1;
+    opening_raw.end   = LayerEnd::Oldest;
+
+    c.layers = {knowledge, newest_raw, summaries, episodes, opening_raw};
+    return c;
 }
 
 const Recipe* find_recipe(const std::vector<Recipe>& recipes,

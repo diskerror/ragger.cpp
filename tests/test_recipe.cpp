@@ -13,6 +13,7 @@
 #include <sqlite3.h>
 
 #include <ctime>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <print>
@@ -704,12 +705,224 @@ void x40_boundary_ladder_queued_close(const std::string& db_path) {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X65 — recipe re-read on file change, and `skip` ignored on the
+// score-ranked kinds (search/documents). Written FIRST: RED against the
+// pre-X65 code, GREEN after it.
+// -----------------------------------------------------------------------
+
+// Write the x65 recipe files alongside the x40 ones, so the RED run fails
+// on behaviour and not on recipe lookup.
+static void x65_write_recipes() {
+    std::error_code ec;
+    const std::string rdir = ragger::config().resolved_recipes_dir();
+    std::filesystem::create_directories(rdir, ec);
+    auto w = [&](const char* file, const char* body) {
+        std::ofstream f(std::string(rdir) + "/" + file);
+        f << body;
+    };
+    w("x65_search.json",
+      R"({"name":"x65_search","layers":[{"kind":"search","limit":3}]})");
+    w("x65_search_skip.json",
+      R"({"name":"x65_search_skip","layers":[{"kind":"search","limit":3,"skip":2}]})");
+    w("x65_reread.json",
+      R"({"name":"x65_reread","layers":[{"kind":"turns","limit":1}]})");
+}
+
+// X65 test: `skip` on a `search` layer is ignored (X40's drop_n_newest
+// invented a meaning for score-ranked rows). skip:2 returns the same
+// chunks as skip:0. The asking session is excluded from the relevance
+// pass (X52), so the corpus rows live in a second session.
+void x65_search_skip_ignored(const std::string& db_path) {
+    std::print("  x65_search_skip_ignored...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string A = "x65-ask";
+    const std::string B = "x65-corpus";
+    CHECK(mem.store_turn("How do sea otters build dams", "answer",
+                         "test-model", false, A, "2026-10-01 08:00:00") > 0);
+    static const char* kSummaries[] = {
+        "Sea otters build dams from branches and mud one.",
+        "Sea otters build dams from branches and mud two.",
+        "Sea otters build dams from branches and mud three.",
+        "Sea otters build dams from branches and mud four.",
+    };
+    for (int i = 0; i < 4; ++i) {
+        const int h = 1 + i;
+        const std::string ts = "2026-10-01 0" + std::to_string(h) + ":00:00";
+        const int t = mem.store_turn("x65 filler q" + std::to_string(h),
+                                     "x65 filler a", "test-model", true, B, ts);
+        CHECK(t > 0);
+        CHECK(mem.backend()->finalize_turn_summary(t, kSummaries[i], "summarizer-model"));
+    }
+    const auto plain = ragger::build_context(mem, A, "x65_search");
+    const auto skipped = ragger::build_context(mem, A, "x65_search_skip");
+    CHECK(plain.enabled && skipped.enabled);
+    std::vector<std::string> a, b;
+    for (const auto& c : plain.chunks)   if (c.kind == "general_search") a.push_back(c.text);
+    for (const auto& c : skipped.chunks) if (c.kind == "general_search") b.push_back(c.text);
+    CHECK(a.size() == 3);
+    CHECK(a == b);  // X65: `skip` is ignored on search — same chunks
+    std::println(" OK");
+}
+
+// X65 test: a recipe file rewritten mid-process is picked up by the next
+// build_context() call without a restart (design: "Re-compaction with an
+// edited recipe").
+void x65_recipe_reread(const std::string& db_path) {
+    std::print("  x65_recipe_reread...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x65-reread";
+    x40_seed(mem, g, 1, 5, false);
+    const std::string file =
+        ragger::config().resolved_recipes_dir() + "/x65_reread.json";
+    const auto ctx = ragger::build_context(mem, g, "x65_reread");
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 1);
+    // Rewrite with a different limit AND a different file size, then bump
+    // last_write_time one second forward explicitly (so the test does not
+    // depend on mtime granularity).
+    {
+        std::ofstream f(file);
+        f << R"({"name":"x65_reread","description":"rewritten","layers":[{"kind":"turns","limit":3}]})";
+    }
+    std::error_code ec;
+    const auto ft = std::filesystem::last_write_time(file, ec);
+    CHECK(!ec);
+    std::filesystem::last_write_time(file, ft + std::chrono::seconds(1), ec);
+    CHECK(!ec);
+    const auto ctx2 = ragger::build_context(mem, g, "x65_reread");
+    CHECK(ctx2.enabled);
+    CHECK(ctx2.chunks.size() == 3);  // X65: the edit is used, no restart
+    std::println(" OK");
+}
+
+// -----------------------------------------------------------------------
+// X65 — `min` and `end` layer fields parse; built-ins parse unchanged
+// (all fields); builtin_compaction_recipe() equals the shipped JSON.
+// -----------------------------------------------------------------------
+
+void x65_min_end_parse() {
+    std::print("  x65_min_end_parse...");
+    const Recipe r = ragger::parse_recipe(nlohmann::json::parse(R"({
+        "name": "x",
+        "layers": [
+            {"kind": "turns", "limit": 4, "min": 2, "end": "oldest"},
+            {"kind": "turn_summaries", "min": 1, "end": "newest"},
+            {"kind": "episodes", "min": -3, "end": "sideways"},
+            {"kind": "decisions"}
+        ]
+    })"), "x");
+    CHECK(r.layers.size() == 4);
+    CHECK(r.layers[0].min == 2);
+    CHECK(r.layers[0].end == ragger::LayerEnd::Oldest);
+    CHECK(r.layers[1].min == 1);
+    CHECK(r.layers[1].end == ragger::LayerEnd::Newest);
+    // Negative min: warning + default. Unknown end string: warning + Newest.
+    CHECK(r.layers[2].min == 0);
+    CHECK(r.layers[2].end == ragger::LayerEnd::Newest);
+    // Absent fields keep the defaults.
+    CHECK(r.layers[3].min == 0);
+    CHECK(r.layers[3].end == ragger::LayerEnd::Newest);
+    std::println(" OK");
+}
+
+// Full-field layer comparison (the X35 pin only checked kind/limit).
+// Exception: for GeneralSearch the parser applies kind-specific defaults
+// (match=Relevance, scope=All) that builtin_recipes() does not spell out
+// in its aggregate initializers — a pre-existing representation difference
+// (assembly treats the relevance pass as relevance by construction). Those
+// two fields are asserted against the parser's documented defaults there.
+static void x65_check_layer_full(const RecipeLayer& parsed, const RecipeLayer& built,
+                                 size_t i) {
+    CHECK(parsed.kind == built.kind);
+    CHECK(parsed.limit == built.limit);
+    CHECK(parsed.weight == built.weight);
+    CHECK(parsed.min_tokens == built.min_tokens);
+    CHECK(parsed.max_tokens == built.max_tokens);
+    CHECK(parsed.priority == built.priority);
+    if (parsed.kind == LayerKind::GeneralSearch) {
+        CHECK(parsed.match == ragger::LayerMatch::Relevance);
+        CHECK(parsed.scope == ragger::LayerScope::All);
+    } else {
+        CHECK(parsed.match == built.match);
+        CHECK(parsed.scope == built.scope);
+    }
+    CHECK(parsed.skip == built.skip);
+    CHECK(parsed.skip_oldest == built.skip_oldest);
+    CHECK(parsed.since_episode_boundary == built.since_episode_boundary);
+    CHECK(parsed.of_kind == built.of_kind);
+    CHECK(parsed.status == built.status);
+    CHECK(parsed.render == built.render);
+    CHECK(parsed.fallback == built.fallback);
+    CHECK(parsed.degrade == built.degrade);
+    CHECK(parsed.min == built.min);
+    CHECK(parsed.end == built.end);
+    (void)i;
+}
+
+static void x65_check_recipe_full(const Recipe& parsed, const Recipe& built) {
+    CHECK(parsed.name == built.name);
+    CHECK(parsed.description == built.description);
+    CHECK(parsed.max_tokens == built.max_tokens);
+    CHECK(parsed.chars_per_token == built.chars_per_token);
+    CHECK(parsed.role == built.role);
+    CHECK(parsed.layers.size() == built.layers.size());
+    for (size_t i = 0; i < built.layers.size() && i < parsed.layers.size(); ++i)
+        x65_check_layer_full(parsed.layers[i], built.layers[i], i);
+}
+
+// Pin (GREEN before and after X65): every built-in parses from its JSON
+// form to the same values in EVERY field, including the new min/end
+// defaults — existing recipes parse byte-identically.
+void x65_builtins_parse_all_fields() {
+    std::print("  x65_builtins_parse_all_fields...");
+    const auto built = ragger::builtin_recipes();
+    CHECK(built.size() == 2);
+    const Recipe nf = ragger::parse_recipe(
+        nlohmann::json::parse(kNaturalFadingJson), "natural_fading");
+    x65_check_recipe_full(nf, built[0]);
+    const Recipe ro = ragger::parse_recipe(
+        nlohmann::json::parse(kRawOnlyJson), "raw_only");
+    x65_check_recipe_full(ro, built[1]);
+    std::println(" OK");
+}
+
+// builtin_compaction_recipe() equals parse_recipe of the shipped
+// recipes/compaction.json, field by field. The repo file is read through
+// the source-dir path test_rebuild_check.cpp uses for fixtures.
+void x65_compaction_builtin_matches_file() {
+    std::print("  x65_compaction_builtin_matches_file...");
+    const std::filesystem::path repo =
+        std::filesystem::path(__FILE__).parent_path().parent_path();
+    std::ifstream f(repo / "recipes" / "compaction.json");
+    CHECK(f.is_open());
+    const Recipe from_file = ragger::parse_recipe(nlohmann::json::parse(f), "compaction");
+    const Recipe builtin = ragger::builtin_compaction_recipe();
+    x65_check_recipe_full(from_file, builtin);
+    // The ladder shape itself (order and per-layer values).
+    CHECK(builtin.layers.size() == 5);
+    CHECK(builtin.layers[0].kind == LayerKind::Knowledge);
+    CHECK(builtin.layers[0].scope == ragger::LayerScope::Session);
+    CHECK(builtin.layers[1].kind == LayerKind::RawTurn);
+    CHECK(builtin.layers[1].limit == 4 && builtin.layers[1].min == 2);
+    CHECK(builtin.layers[1].end == ragger::LayerEnd::Newest);
+    CHECK(builtin.layers[2].kind == LayerKind::TurnSummary);
+    CHECK(builtin.layers[2].limit == 6 && builtin.layers[2].min == 2);
+    CHECK(builtin.layers[3].kind == LayerKind::Episode);
+    CHECK(builtin.layers[4].kind == LayerKind::RawTurn);
+    CHECK(builtin.layers[4].limit == 2 && builtin.layers[4].min == 1);
+    CHECK(builtin.layers[4].end == ragger::LayerEnd::Oldest);
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("x35_recipe");
     std::println("test_recipe:");
-    // Recipe files must exist before the first build_context() call (the
-    // cache loads once per recipes dir per process).
+    // Recipe files are written before the first build_context() call so
+    // the tests do not depend on the cache load timing (since X65 the
+    // cache also re-reads when the directory contents change).
     x40_write_recipes();
+    x65_write_recipes();
     x35_builtins_parse_unchanged();
     x35_legacy_count_alias();
     x35_layer_defaults();
@@ -723,6 +936,9 @@ int main() {
     x35_kind_alias_table();
     x35_match_parsing();
     x37_knowledge_layer_parses();
+    x65_min_end_parse();
+    x65_builtins_parse_all_fields();
+    x65_compaction_builtin_matches_file();
     // The e2e tests need the embedding model (store_turn/store_document
     // embed); skip them the same way test_sqlite_backend does without it.
     if (std::filesystem::exists(env.model_dir() + "/model.onnx") ||
@@ -736,6 +952,8 @@ int main() {
         x40_skip_beyond_rows(env.base() + "/x40_beyond.db");
         x40_skip_counts_from_started_on(env.base() + "/x40_started.db");
         x40_boundary_ladder_queued_close(env.base() + "/x40_ladder.db");
+        x65_search_skip_ignored(env.base() + "/x65_search.db");
+        x65_recipe_reread(env.base() + "/x65_reread.db");
     } else {
         std::println("  x38_documents_layer_e2e: SKIPPED (no model)");
     }
