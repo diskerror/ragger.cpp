@@ -1,0 +1,6 @@
+{
+  "name": "ragger-opencode",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Ragger per-message capture plugin for OpenCode (X61). Captures every user message and assistant reply to Ragger's /message endpoint; manual compaction closes the open turn."
+}
