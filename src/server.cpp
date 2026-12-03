@@ -1748,6 +1748,45 @@ bool Server::run() {
         *pImpl->memory.backend(), [impl = pImpl.get()] { return impl->inference(); });
     pImpl->summarizer_->start();
 
+    // X69: manual compaction runs the summary chain first. build_context
+    // (trigger compaction_manual) calls run_session_chain, which runs
+    // SummarizerService::run_session_now on the existing worker thread and
+    // waits up to manual_compaction_wait_seconds. between_phases runs the
+    // embedding backfill (episode candidates need BOTH embeddings); it is
+    // bounded by the worker's CancelFlag — embed_tables checks it between
+    // rows and throws cancelled_error, which is logged and swallowed: the
+    // chain continues and the daemon's housekeeping finishes the rest.
+    // (`ragger mcp` never sets this — run_session_chain returns false and
+    // build_context proceeds with what exists.)
+    pImpl->memory.set_session_chain_runner(
+        [impl = pImpl.get()](const std::string& guid) {
+            const int wait_s =
+                std::max(1, config().manual_compaction_wait_seconds);
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(wait_s);
+            auto between_phases = [impl, deadline] {
+                CancelFlag cancel{false};
+                std::atomic<bool> backfill_done{false};
+                std::thread watchdog([&cancel, &backfill_done, deadline] {
+                    while (!backfill_done.load() &&
+                           std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    cancel.store(true);   // no-op if the backfill already ended
+                });
+                try {
+                    impl->memory.backfill_embeddings(&cancel);
+                } catch (const std::exception& e) {
+                    Diskerror::Logger::info(std::format(
+                        "manual compaction: embedding backfill stopped early: {}",
+                        e.what()));
+                }
+                backfill_done.store(true);
+                watchdog.join();
+            };
+            return impl->summarizer_->run_session_now(
+                guid, std::chrono::seconds(wait_s), std::move(between_phases));
+        });
+
     // Start background threads: the always-on signal poller plus the
     // periodic housekeeping timer (runs every interval + on SIGUSR1).
     pImpl->start_background_threads();

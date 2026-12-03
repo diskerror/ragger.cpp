@@ -590,6 +590,7 @@ int reload_config() {
     RELOAD(summary_pause_minutes);
     RELOAD(episode_idle_minutes);
     RELOAD(turn_soft_close_minutes);
+    RELOAD(manual_compaction_wait_seconds);
     RELOAD(catch_up_batch_size);
     RELOAD(max_turn_failures);
     RELOAD(capture_turns);

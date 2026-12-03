@@ -2,9 +2,11 @@
 #include "backoff.h"
 #include "summarizer.h"
 #include "summarizer_service.h"
+#include "config_access.h"
 #include "inference.h"
 #include "api_formats.h"
 #include "embedder.h"
+#include "memory.h"
 #include "sqlite/backend.h"
 #include "test_env.h"
 
@@ -16,6 +18,7 @@
 #include <cctype>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <print>
@@ -202,6 +205,9 @@ struct StubChat {
     std::atomic<int> calls{0};
     std::string reply;
     std::string finish;       // non-empty: sent as choices[0].finish_reason (set before use)
+    // X69: sleep this long before answering each request (set before use) —
+    // lets a test make the model path outlast run_session_now's timeout.
+    std::chrono::milliseconds delay{0};
     mutable std::mutex bmu;   // read from system_of() on a const stub
     std::vector<std::string> bodies;
     std::thread srv;
@@ -252,6 +258,8 @@ struct StubChat {
                         bodies.push_back(std::move(body));
                     }
                 }
+                if (delay.count() > 0)
+                    std::this_thread::sleep_for(delay);   // X69
                 const std::string body =
                     R"({"choices":[{"message":{"content":")" + reply + R"("})" +
                     (finish.empty() ? std::string() : R"(,"finish_reason":")" + finish + R"(")") +
@@ -2628,6 +2636,278 @@ void test_summarizer_reachable() {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X69 — manual compaction runs the summary chain first.
+// -----------------------------------------------------------------------
+
+// X69: the full chain on a live service — 3 assembled, unsummarized turns
+// -> run_session_now returns true; 3 summaries exist; one episode row
+// covers them. Embeddings come from the real model exactly as the existing
+// episode tests provide them (episode_candidate_turns requires both the
+// turn and the summary embedding non-NULL); without the model the episode
+// assertion is skipped loudly, like lr63/x23 do.
+void x69_run_session_now_full_chain(const std::string& base,
+                                    const std::string& model_dir) {
+    std::println("  x69_run_session_now_full_chain...");
+    namespace fs = std::filesystem;
+    const std::string dir = base + "/x69chain";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string db_path = dir + "/memories.db";
+
+    const bool have_model = fs::exists(model_dir + "/model.onnx") ||
+                            fs::exists(model_dir + "/onnx/model.onnx");
+    std::unique_ptr<ragger::Embedder> emb = have_model
+        ? std::make_unique<ragger::Embedder>(model_dir)
+        : std::make_unique<ragger::Embedder>();
+    ragger::sqlite::Backend backend(*emb, db_path);
+
+    StubChat stub("X69SUMMARY");
+    ragger::SummarizerService svc(backend, [&stub] { return stub.client(); });
+    svc.start();   // catch-up sees an empty DB; the turns land after start
+
+    const std::string guid = "x69-chain";
+    std::vector<int> ids;
+    for (int i = 1; i <= 3; ++i) {
+        const int t = backend.store_turn(
+            "x69 chain question " + std::to_string(i),
+            "x69 chain answer " + std::to_string(i),
+            "turn-model", false, guid);
+        CHECK(t > 0);
+        ids.push_back(t);
+    }
+
+    CHECK(svc.run_session_now(guid, std::chrono::seconds(30)));
+
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    auto scalar = [&](const std::string& sql) -> long long {
+        sqlite3_stmt* st = nullptr;
+        CHECK(sqlite3_prepare_v2(raw, sql.c_str(), -1, &st, nullptr) == SQLITE_OK);
+        long long v = -999;
+        if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+        return v;
+    };
+    for (const int t : ids)
+        CHECK(scalar("SELECT COUNT(*) FROM turn_summaries WHERE turn_id = " +
+                     std::to_string(t) + " AND text <> ''") == 1);
+    if (have_model) {
+        CHECK(scalar("SELECT COUNT(*) FROM episodes") == 1);
+        CHECK(scalar("SELECT COUNT(*) FROM turn_summaries "
+                     "WHERE episode_id IS NOT NULL") == 3);
+    } else {
+        std::println("    (episode-close check skipped: no embedding model)");
+    }
+    sqlite3_close(raw);
+    svc.stop();
+    std::println(" OK");
+}
+
+// X69: service not started -> run_session_now returns false immediately
+// (measured < 100 ms — it must not wait out the timeout).
+void x69_run_session_now_not_started(const std::string& base) {
+    std::println("  x69_run_session_now_not_started...");
+    namespace fs = std::filesystem;
+    const std::string dir = base + "/x69notstarted";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    ragger::Embedder emb;   // disabled — never used
+    ragger::sqlite::Backend backend(emb, dir + "/memories.db");
+    ragger::SummarizerService svc(backend, [] {
+        return std::shared_ptr<ragger::InferenceClient>(nullptr);
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ran = svc.run_session_now("x69-nope", std::chrono::seconds(5));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0).count();
+    CHECK(!ran);
+    CHECK(elapsed < 100);
+    backend.close();
+    std::println(" OK ({} ms)", elapsed);
+}
+
+// X69: a stub that delays longer than the timeout -> run_session_now
+// returns false within timeout + 500 ms; the jobs stay queued and the
+// summary still lands afterwards. The turn is long enough (20+20 words,
+// >120 chars) to reach the model path — a floor copy would finish without
+// the endpoint and defeat the timeout.
+void x69_run_session_now_timeout(const std::string& base) {
+    std::println("  x69_run_session_now_timeout...");
+    namespace fs = std::filesystem;
+    const std::string dir = base + "/x69timeout";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    ragger::Embedder emb;   // disabled: no embedding needed here
+    ragger::sqlite::Backend backend(emb, dir + "/memories.db");
+
+    StubChat stub("X69LATE");
+    stub.delay = std::chrono::milliseconds(1000);
+    ragger::SummarizerService svc(backend, [&stub] { return stub.client(); });
+    svc.start();
+
+    std::string u, a;
+    for (int i = 0; i < 20; ++i) u += "ques" + std::to_string(i) + " ";
+    for (int i = 0; i < 20; ++i) a += "resp" + std::to_string(i) + " ";
+    const std::string guid = "x69-timeout";
+    const int t = backend.store_turn(u, a, "", false, guid);
+    CHECK(t > 0);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ran = svc.run_session_now(guid, std::chrono::milliseconds(200));
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0).count();
+    CHECK(!ran);
+    CHECK(elapsed < 700);   // timeout 200 ms + 500 ms slack
+
+    // The queued job ran later: the summary lands once the stub answers.
+    bool summarized = false;
+    for (int i = 0; i < 100 && !(summarized = backend.turn_summary_exists(t)); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(summarized);
+    svc.stop();
+    std::println(" OK (returned after {} ms)", elapsed);
+}
+
+// X69 wiring: build_context calls run_session_chain exactly once for
+// compaction_manual and never for inject or compaction_auto; a runner
+// returning false still builds the payload.
+void x69_build_context_chain_runner(const std::string& base) {
+    std::println("  x69_build_context_chain_runner...");
+    namespace fs = std::filesystem;
+    const std::string dir = base + "/x69runner";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string db_path = dir + "/memories.db";
+
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+
+    ragger::RaggerMemory mem(db_path);
+    const std::string guid = "x69-runner";
+    for (int i = 1; i <= 2; ++i)
+        CHECK(mem.store_turn("x69 run q" + std::to_string(i),
+                             "x69 run a" + std::to_string(i),
+                             "", false, guid) > 0);
+
+    std::mutex mu;
+    std::vector<std::string> calls;
+    mem.set_session_chain_runner([&](const std::string& g) {
+        std::lock_guard<std::mutex> lk(mu);
+        calls.push_back(g);
+        return true;
+    });
+
+    ragger::ContextOptions manual;
+    manual.trigger = ragger::ContextTrigger::CompactionManual;
+    ragger::ContextOptions inject;   // default trigger
+    ragger::ContextOptions autopt;
+    autopt.trigger = ragger::ContextTrigger::CompactionAuto;
+
+    const auto ctx_manual = ragger::build_context(mem, guid, "", manual);
+    CHECK(ctx_manual.enabled);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        CHECK(calls.size() == 1);
+        CHECK(calls[0] == guid);
+    }
+    (void)ragger::build_context(mem, guid, "", inject);
+    (void)ragger::build_context(mem, guid, "", autopt);
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        CHECK(calls.size() == 1);   // never for inject / compaction_auto
+    }
+
+    // Runner returning false -> the payload is still built.
+    mem.set_session_chain_runner([](const std::string&) { return false; });
+    const auto ctx_false = ragger::build_context(mem, guid, "", manual);
+    CHECK(ctx_false.enabled);
+    CHECK(!ctx_false.chunks.empty());
+    std::println(" OK");
+}
+
+// X69 item 6: coverage path — an episodes row with empty text is skipped
+// by coverage_episodes(), but its member turn summaries still carry that
+// episode_id, so the planner emitted a whole Episode unit that mapped to
+// no row and the chunk loop dropped those turns entirely. After the fix
+// CovInput gets episode_id = 0 for any id absent from the episode rows,
+// and the positions fall back to summary/raw.
+//
+// Derivation (X66 rules; N=4, keep 0/0, rungs = [Episode] only, recipe
+// max_tokens 0 = no ceiling): no Raw/Summary rungs -> middle = 1..4.
+// The ''-text episode is NOT in coverage_episodes(), so after the fix
+// its members carry episode_id 0 -> no whole episode exists -> every
+// middle position is labelled Summary; all four turns have summaries ->
+// 4 turn_summary chunks "x69 s1".."x69 s4". (Before the fix the planner
+// emits one Episode unit e1-4 that maps to no row -> 0 chunks.)
+void x69_coverage_empty_episode_text_fallback(const std::string& base) {
+    std::println("  x69_coverage_empty_episode_text_fallback...");
+    namespace fs = std::filesystem;
+    const std::string dir = base + "/x69ep0";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string db_path = dir + "/memories.db";
+
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+
+    // A single episodes rung: the whole session is the middle. Written
+    // before the first build_context() call in this process.
+    std::error_code ec;
+    const std::string rdir = ragger::config().resolved_recipes_dir();
+    fs::create_directories(rdir, ec);
+    { std::ofstream f(rdir + "/x69_ep0.json");
+      f << R"({"name":"x69_ep0","layers":[{"kind":"episodes"}]})"; }
+
+    ragger::RaggerMemory mem(db_path);
+    const std::string guid = "x69-ep0";
+    std::vector<int> ids;
+    for (int i = 1; i <= 4; ++i) {
+        const int t = mem.store_turn("x69 q" + std::to_string(i),
+                                     "x69 a" + std::to_string(i), "", false, guid,
+                                     "2026-10-01 0" + std::to_string(i) + ":00:00");
+        CHECK(t > 0);
+        CHECK(mem.backend()->finalize_turn_summary(
+            t, "x69 s" + std::to_string(i), "summarizer-model"));
+        ids.push_back(t);
+    }
+
+    // An episodes row with text = '' over turns 1..4, and the episode_id
+    // recorded on those summaries (store_episode_close rejects empty text
+    // — raw SQL, mirroring a legacy/poisoned row).
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    auto exec = [&](const char* sql) {
+        CHECK(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    exec("INSERT INTO episodes (text, tags, session_id, span_start, span_end) "
+         "SELECT '', '', s.session_id, "
+         "  (SELECT MIN(COALESCE(t.started_on, t.created_at)) FROM turns t "
+         "    WHERE t.session_id = s.session_id), "
+         "  (SELECT MAX(t.created_at) FROM turns t WHERE t.session_id = s.session_id) "
+         "FROM sessions s WHERE s.guid = 'x69-ep0'");
+    exec("UPDATE turn_summaries SET episode_id = "
+         "  (SELECT e.episode_id FROM episodes e "
+         "   JOIN sessions s ON e.session_id = s.session_id WHERE s.guid = 'x69-ep0') "
+         "WHERE turn_id IN (SELECT turn_id FROM turns t "
+         "  JOIN sessions s ON t.session_id = s.session_id WHERE s.guid = 'x69-ep0')");
+    sqlite3_close(raw);
+
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionAuto;
+    const auto ctx = ragger::build_context(mem, guid, "x69_ep0", opt);
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 4);
+    for (size_t i = 0; i < ctx.chunks.size() && i < 4; ++i) {
+        CHECK(ctx.chunks[i].kind == "turn_summary");
+        CHECK(ctx.chunks[i].text == "x69 s" + std::to_string(i + 1));
+    }
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("summarizer");
     std::println("test_summarizer:");
@@ -2670,6 +2950,11 @@ int main() {
     p9b_test_bad_prompt_no_escape(env.base());
     x10_test_bad_prompt_sends_no_request();
     p9a_test_chat_times_out();
+    x69_run_session_now_full_chain(env.base(), env.model_dir());
+    x69_run_session_now_not_started(env.base());
+    x69_run_session_now_timeout(env.base());
+    x69_build_context_chain_runner(env.base());
+    x69_coverage_empty_episode_text_fallback(env.base());
     std::println("All summarizer tests passed.");
     return 0;
 }

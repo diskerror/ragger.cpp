@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -282,6 +283,15 @@ public:
     /// Embed only rows whose embedding column is NULL. Returns count.
     int backfill_embeddings(const CancelFlag* cancel = nullptr);
 
+    /// X69: the manual-compaction summary chain. The daemon wires this
+    /// where it creates the SummarizerService (the lambda runs
+    /// SummarizerService::run_session_now for the guid); processes with no
+    /// in-process summarizer (e.g. `ragger mcp`) never set it.
+    /// run_session_chain returns false when unset — the caller then builds
+    /// with what exists (the coverage fallback covers the rest).
+    void set_session_chain_runner(std::function<bool(const std::string&)> runner);
+    bool run_session_chain(const std::string& guid);
+
     /// Get distinct collection names.
     std::vector<std::string> collections() const;
 
@@ -328,6 +338,10 @@ private:
     std::unique_ptr<StorageBackend> backend_;
     std::unique_ptr<UserStore>      user_store_;   // settings and user management
     std::atomic<bool>               embeddings_degraded_{false};   // S19 (C M6)
+    // X69: set once by the daemon at startup (before any request thread
+    // runs), never read elsewhere — no lock needed. See the public pair
+    // set_session_chain_runner()/run_session_chain().
+    std::function<bool(const std::string&)> session_chain_runner_;
 #ifdef RAGGER_STATS
     std::unique_ptr<class StatsLogger> stats_;      // opt-in retrieval instrumentation
 #endif

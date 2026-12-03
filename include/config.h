@@ -241,6 +241,13 @@ struct Config {
     // manual compaction, session end). Keep below episode_idle_minutes — at
     // config load a value >= it logs one warn line (nothing is changed).
     int   turn_soft_close_minutes = 10;
+    // X69: how long a manual compaction (build_context trigger
+    // `compaction_manual`) waits for the summarizer to summarize the
+    // newest turns and close the open episode before it builds the
+    // context with whatever exists. On timeout the build proceeds — the
+    // coverage fallback (summary -> raw) covers the rest. Any positive
+    // integer; default 300 (seconds).
+    int   manual_compaction_wait_seconds = 300;
 
     // ---- Episode boundary: sliding average-similarity threshold ----
     // Mid-session episode boundaries are detected by comparing the average

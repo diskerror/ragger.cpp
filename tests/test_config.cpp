@@ -717,6 +717,35 @@ void x68_warn_when_window_not_below_episode_idle() {
     std::println(" OK");
 }
 
+// X69: manual_compaction_wait_seconds — how long a manual compaction waits
+// for the summary chain. Default 300, a housekeeping/Live schema row,
+// overridable from the settings table and hot-reloaded like its neighbours.
+void x69_manual_compaction_wait_default_and_override() {
+    std::print("  x69_manual_compaction_wait_default_and_override...\n");
+    CHECK(ragger::default_config().manual_compaction_wait_seconds == 300);
+
+    const auto* meta = ragger::lang::config_meta("manual_compaction_wait_seconds");
+    CHECK(meta != nullptr);
+    if (meta) {
+        CHECK(meta->section == std::string_view("housekeeping"));
+        CHECK(meta->type == ragger::lang::CfgType::Integer);
+        CHECK(meta->edit == ragger::lang::CfgEdit::Live);
+        CHECK(meta->default_value == std::string_view("300"));
+    }
+
+    const std::string db = ragger::config().resolved_db_path();
+    ragger::UserStore store(db);
+    store.set_setting("manual_compaction_wait_seconds", "45");
+    CHECK(ragger::reload_config() == 1);
+    CHECK(ragger::config().manual_compaction_wait_seconds == 45);
+    CHECK(ragger::reload_config() == 0);          // same rows: no further change
+
+    store.set_setting("manual_compaction_wait_seconds", "");
+    CHECK(ragger::reload_config() == 1);          // back to the shipped default
+    CHECK(ragger::config().manual_compaction_wait_seconds == 300);
+    std::println(" OK");
+}
+
 // X2 (C2): kConfigSchema must have no value-initialized slots. GET /config,
 // MCP get_config and `config get -a` all iterate the schema, so an entry with
 // an empty key or an empty section is served to the dashboard as a blank row.
@@ -762,6 +791,7 @@ int main() {
     p9b_test_reload_config_episode_keys();
     x68_soft_close_minutes_default_and_override();
     x68_warn_when_window_not_below_episode_idle();
+    x69_manual_compaction_wait_default_and_override();
     p9a_test_config_snapshots();
     test_catch_up_batch_size_default();
     test_catch_up_batch_size_ignores_nonpositive();

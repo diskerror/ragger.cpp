@@ -24,9 +24,11 @@
 #include "backoff.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -82,6 +84,34 @@ public:
     /// queued before start() runs on the first worker pass.
     bool enqueue_episode_close(const std::string& guid);
 
+    /// X69: run the summary chain for ONE session now and wait — used by
+    /// manual compaction (build_context trigger `compaction_manual`) so
+    /// the context is built over fresh summaries/episodes instead of
+    /// whatever the idle passes happened to leave behind. Runs on the
+    /// existing worker thread (keeps the single-worker invariant):
+    ///  - Not started / stopping / empty guid -> false immediately.
+    ///  - Phase 1: push to the FRONT of the queue, oldest first, a
+    ///    TurnSummary job for every unsummarized turn of this session
+    ///    (non-empty assistant text — the same skip the catch-up uses;
+    ///    selection = the existing unsummarized_turns() read filtered to
+    ///    the session) and a TurnSummaryRefresh job for every stale
+    ///    summary of this session (the same selection rule the catch-up
+    ///    uses — stale_turn_summary_candidates(), rows already in an
+    ///    episode excluded, those are EpisodeRegen's job — filtered to
+    ///    the session), then a Barrier job the worker signals. Wait on it
+    ///    up to the remaining time.
+    ///  - between_phases (if set) runs next — the caller's embedding
+    ///    backfill, so episode candidates carry both embeddings.
+    ///  - Phase 2: push EpisodeClose(guid) then a Barrier to the front;
+    ///    wait up to the remaining time.
+    /// Timeout -> false; queued jobs stay queued and run later (duplicates
+    /// are harmless: handle_turn_summary's turn_summary_exists() guard and
+    /// handle_episode_close's empty-candidates return). Returns true only
+    /// when both barriers were reached.
+    bool run_session_now(const std::string& guid,
+                         std::chrono::milliseconds timeout,
+                         std::function<void()> between_phases = {});
+
     /// Current queue depth (for tests).
     size_t queue_size() const;
 
@@ -91,7 +121,11 @@ private:
     // re-summarizes a turn whose turn-summary row was flagged stale by a merge. X23
     // X23: EpisodeRegen rebuilds an episode — for its stale members, for
     // late turn-summary rows that must be attached to it, or both.
-    enum class JobKind { TurnSummary, TurnSummaryRefresh, EpisodeClose, EpisodeRegen };
+    // X69: Barrier carries a promise the worker fulfils when it reaches
+    // the job — run_session_now() waits on it (jobs pushed to the front
+    // run ahead of the trickle, so the barrier marks "everything I pushed
+    // is done").
+    enum class JobKind { TurnSummary, TurnSummaryRefresh, EpisodeClose, EpisodeRegen, Barrier };
 
     struct Job {
         JobKind     kind;
@@ -112,6 +146,8 @@ private:
         // same episode are ONE job, not two.
         int                    episode_id = -1;
         std::vector<int>       attach_ids;
+        // X69: Barrier only — set_value() when the worker reaches the job.
+        std::shared_ptr<std::promise<void>> barrier;
     };
 
     void worker_loop();

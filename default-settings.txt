@@ -135,6 +135,17 @@ housekeeping_interval = 60    # seconds between passes (0 disables)
 episode_idle_minutes  = 15    # idle gap (min) that closes an episode of work
                               # within a session (also drives session/project
                               # rollups). Any positive int; default 15.
+turn_soft_close_minutes = 10  # minutes of silence after which an open turn is
+                              # built (soft close) from its staged messages so
+                              # summaries and episodes can proceed; the messages
+                              # survive until a hard close. Keep below
+                              # episode_idle_minutes. Any positive int; default 10.
+manual_compaction_wait_seconds = 300
+                              # how long a manual compaction waits for the
+                              # summarizer to summarize the newest turns and
+                              # close the open episode before it builds the
+                              # context with whatever exists. Any positive int;
+                              # default 300.
 
 # ---- Episode boundary: sliding average-similarity threshold ----
 # Mid-session episode boundaries are detected by comparing the average

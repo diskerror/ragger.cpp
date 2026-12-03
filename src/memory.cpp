@@ -780,6 +780,19 @@ int RaggerMemory::backfill_embeddings(const CancelFlag* cancel) {
     return backend_->backfill_embeddings(*emb, "all", cancel);
 }
 
+// X69: the daemon wires the chain runner where it creates the
+// SummarizerService; run_session_chain is build_context's door to it.
+// Unset (no in-process summarizer — `ragger mcp`) -> false.
+void RaggerMemory::set_session_chain_runner(
+        std::function<bool(const std::string&)> runner) {
+    session_chain_runner_ = std::move(runner);
+}
+
+bool RaggerMemory::run_session_chain(const std::string& guid) {
+    if (!session_chain_runner_ || guid.empty()) return false;
+    return session_chain_runner_(guid);
+}
+
 std::vector<std::string> RaggerMemory::collections() const {
     return backend_->collections();
 }
@@ -1030,19 +1043,28 @@ void build_coverage_context(RaggerMemory& /*memory*/, StorageBackend* backend,
     }
 
     // Planner input: one CovTurn per position (1-based, oldest first).
+    // X69 (small fix from the X67 review): coverage_episodes() skips
+    // empty-text episodes, but the member turn summaries still carry that
+    // episode_id — an id absent from the episode rows would let the
+    // planner emit a whole Episode unit that maps to no chunk row, and
+    // those turns would vanish from the payload. Zero such ids so the
+    // positions fall back to summary/raw.
+    auto eps = backend->coverage_episodes(session_id);
+    std::set<int> ep_ids;
+    for (const auto& e : eps) ep_ids.insert(e.episode_id);
     auto rows = backend->coverage_turns(session_id);
     CovInput in;
     for (const auto& r : rows) {
         CovTurn ct;
         ct.has_summary = !r.summary_text.empty();
-        ct.episode_id = ct.has_summary ? r.episode_id : 0;
+        ct.episode_id = (ct.has_summary && ep_ids.count(r.episode_id))
+                            ? r.episode_id : 0;
         const TurnRecord tr{r.turn_id, r.user_text, r.assistant_text,
                             "", r.timestamp, session_id};
         ct.raw_tokens = approx_tokens(format_raw_turn(tr), cpt);
         ct.summary_tokens = approx_tokens(r.summary_text, cpt);
         in.turns.push_back(ct);
     }
-    auto eps = backend->coverage_episodes(session_id);
     for (const auto& e : eps)
         in.episode_tokens[e.episode_id] = approx_tokens(e.text, cpt);
     in.rungs = rungs;
@@ -1157,9 +1179,17 @@ SessionContext build_context(RaggerMemory& memory,
     // close"): `inject` and `compaction_auto` close NOTHING — the
     // unconditional X49 close on every call is gone. `compaction_manual`
     // runs the X55 boundary verb (RaggerMemory::session_boundary) BEFORE
-    // any rows are read: it hard-closes the session's open message group
-    // and queues the episode close (X69 replaces "queue" with "run and
-    // wait"). A throw is logged and the payload is still built (rule 11).
+    // any rows are read: it hard-closes the session's open message group.
+    // A throw is logged and the payload is still built (rule 11).
+    //
+    // X69: the boundary's queued episode close is replaced by the summary
+    // chain — run_session_chain summarizes the session's unsummarized
+    // turns, backfills embeddings, closes the open episode, and waits
+    // (manual_compaction_wait_seconds). Called BEFORE any backend read of
+    // the coverage path, and it holds no DB transaction or mutex the
+    // worker needs. False (no summarizer wired — `ragger mcp` — or the
+    // wait timed out) logs one info line and the build proceeds with what
+    // exists; the coverage fallback (summary -> raw) covers the rest.
     if (opt.trigger == ContextTrigger::CompactionManual) {
         try {
             memory.session_boundary(session_id);
@@ -1168,6 +1198,11 @@ SessionContext build_context(RaggerMemory& memory,
                 "build_context: session_boundary failed for session {}: {}; "
                 "building the payload anyway", session_id, e.what()));
         }
+        if (!memory.run_session_chain(session_id))
+            Diskerror::Logger::info(std::format(
+                "manual compaction: summary chain incomplete after {}s; "
+                "building with what exists",
+                config().manual_compaction_wait_seconds));
     }
 
     if (compaction) {

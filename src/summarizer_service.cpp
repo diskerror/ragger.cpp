@@ -292,6 +292,79 @@ bool SummarizerService::enqueue_episode_close(const std::string& guid) {
     return true;
 }
 
+// X69: the manual-compaction chain (design "Manual compaction runs the
+// summary chain first"). Two front-pushed phases separated by the caller's
+// between_phases callback, each closed by a Barrier the worker fulfils.
+// The selections reuse the catch-up reads filtered to the session (no new
+// backend read): unsummarized_turns() (unlimited; the empty-assistant skip
+// is the catch-up's) and stale_turn_summary_candidates() (unlimited; rows
+// already in an episode stay EpisodeRegen's job, exactly as in
+// enqueue_catch_up). Duplicates are harmless — handle_turn_summary's
+// `if (backend_.turn_summary_exists(j.turn_id)) return;` guard and
+// handle_episode_close's `if (candidates.empty()) return;  // nothing new
+// to close` return.
+bool SummarizerService::run_session_now(const std::string& guid,
+                                        std::chrono::milliseconds timeout,
+                                        std::function<void()> between_phases) {
+    if (guid.empty() || !running_.load()) return false;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+
+    // ---- Phase 1: summarize this session's turns ----------------------
+    std::vector<Job> phase1;
+    auto un = backend_.unsummarized_turns(0);
+    // unsummarized_turns() is newest-first; push oldest-first.
+    for (auto it = un.rbegin(); it != un.rend(); ++it) {
+        const auto& t = *it;
+        if (t.session_guid != guid) continue;
+        if (t.assistant_text.empty()) continue;   // partial turn, skip (catch-up rule)
+        phase1.push_back(Job{JobKind::TurnSummary, t.turn_id,
+                             t.user_text, t.assistant_text, t.model_name,
+                             t.session_guid, t.timestamp});
+    }
+    for (const auto& c : backend_.stale_turn_summary_candidates(0)) {
+        if (c.session_guid != guid) continue;
+        if (c.episode_id != 0) continue;   // in-episode rows: EpisodeRegen's job
+        phase1.push_back(Job{JobKind::TurnSummaryRefresh, c.turn_id,
+                             c.user_text, c.assistant_text, c.turn_model_name,
+                             c.session_guid, {}, c.turn_summary_id, c.stale});
+    }
+    auto barrier1 = std::make_shared<std::promise<void>>();
+    auto done1 = barrier1->get_future();
+    {
+        Job b{JobKind::Barrier};
+        b.barrier = barrier1;
+        phase1.push_back(std::move(b));
+        std::lock_guard<std::mutex> lk(mutex_);
+        queue_.insert(queue_.begin(),
+                      std::make_move_iterator(phase1.begin()),
+                      std::make_move_iterator(phase1.end()));
+    }
+    cv_.notify_all();
+    if (done1.wait_until(deadline) != std::future_status::ready)
+        return false;   // timeout — the queued jobs stay and run later
+
+    // Between the phases: the caller's embedding backfill. Episode
+    // candidates need BOTH embeddings (episode_candidate_turns), and a
+    // floor-copy summary written just now has its embedding only after
+    // the backfill (finalize_turn_summary embeds inline when the model is
+    // loaded; rows stored while the embedder was down need this pass).
+    if (between_phases) between_phases();
+
+    // ---- Phase 2: close the session's open episode --------------------
+    auto barrier2 = std::make_shared<std::promise<void>>();
+    auto done2 = barrier2->get_future();
+    {
+        Job ep{JobKind::EpisodeClose, -1, {}, {}, {}, guid, {}};
+        Job b{JobKind::Barrier};
+        b.barrier = barrier2;
+        std::lock_guard<std::mutex> lk(mutex_);
+        queue_.push_front(std::move(b));
+        queue_.push_front(std::move(ep));
+    }
+    cv_.notify_all();
+    return done2.wait_until(deadline) == std::future_status::ready;
+}
+
 void SummarizerService::worker_loop() {
     while (running_.load()) {
         Job job;
@@ -309,6 +382,9 @@ void SummarizerService::worker_loop() {
                 case JobKind::TurnSummaryRefresh:    handle_turn_summary_refresh(job);    break;
                 case JobKind::EpisodeClose: handle_episode_close(job); break;
                 case JobKind::EpisodeRegen: handle_episode_regen(job); break;
+                case JobKind::Barrier:   // X69: run_session_now's phase marker
+                    if (job.barrier) job.barrier->set_value();
+                    break;
             }
         } catch (const std::exception& e) {
             Diskerror::Logger::warn(std::format(
