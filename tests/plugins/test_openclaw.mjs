@@ -2,11 +2,13 @@
 /**
  * X58: OpenClaw plugin per-message capture.
  *
- * Runs under `node --experimental-transform-types` (the plugin uses TS
- * parameter properties, unsupported in strip-only mode): without the flag
- * this script re-execs itself with it. Never touches the live HOME or a
- * real Ragger — HOME points at a temp dir holding a fake ~/.ragger/token
- * and capture goes to tests/plugins/fake_ragger.py.
+ * Runs under any node >= 22.6 that can import .ts: Node >= 23.6 strips
+ * types natively (process.features.typescript); older builds get a re-exec
+ * under --experimental-transform-types where supported (Node 22.7–25),
+ * else --experimental-strip-types. Node 26 removed the transform flag, so
+ * it is probed, never assumed. Never touches the live HOME or a real
+ * Ragger — HOME points at a temp dir holding a fake ~/.ragger/token and
+ * capture goes to tests/plugins/fake_ragger.py.
  *
  * Checks (X58):
  *  * agent_end with a user message, an assistant message (content parts,
@@ -28,11 +30,18 @@ import { fileURLToPath } from "node:url";
 
 const SELF = fileURLToPath(import.meta.url);
 
-// --- flag gate: re-exec under --experimental-transform-types ------------
-if (!process.execArgv.some((a) => a.includes("transform-types"))) {
+// --- TS gate: ensure this process can import .ts --------------------------
+if (!process.features?.typescript) {
+  const accepts = (flag) =>
+    spawnSync(process.execPath, [flag, "-e", ""], { stdio: "ignore" }).status === 0;
+  const flag = ["--experimental-transform-types", "--experimental-strip-types"].find(accepts);
+  if (!flag) {
+    console.error("FAIL: this node build cannot run TypeScript (need node >= 22.6)");
+    process.exit(1);
+  }
   const r = spawnSync(
     process.execPath,
-    ["--experimental-transform-types", "--no-warnings", SELF, ...process.argv.slice(2)],
+    [flag, "--no-warnings", SELF, ...process.argv.slice(2)],
     { stdio: "inherit" },
   );
   process.exit(r.status ?? 1);

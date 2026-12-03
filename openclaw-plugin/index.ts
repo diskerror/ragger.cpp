@@ -151,12 +151,15 @@ class McpClient {
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private buffer = "";
   private initialized = false;
+  private command: string;
+
   private logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void };
 
   constructor(
-    private command: string,
+    command: string,
     logger: { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void; error: (...args: unknown[]) => void },
   ) {
+    this.command = command;
     this.logger = logger;
   }
 
