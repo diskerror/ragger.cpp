@@ -152,3 +152,8 @@ add_test(NAME test_recipe COMMAND test_recipe)
 add_executable(test_budget test_budget.cpp)
 target_link_libraries(test_budget PRIVATE ragger_core)
 add_test(NAME test_budget COMMAND test_budget)
+
+# X66: the coverage planner (pure arithmetic; no DB, no backend).
+add_executable(test_coverage test_coverage.cpp)
+target_link_libraries(test_coverage PRIVATE ragger_core)
+add_test(NAME test_coverage COMMAND test_coverage)

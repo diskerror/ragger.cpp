@@ -270,6 +270,7 @@ add_library(ragger_core STATIC
     src/recipe.cpp
     src/recipe_cli.cpp
     src/budget.cpp
+    src/coverage.cpp
     src/embedder.cpp
     src/tokenizer_wrapper.cpp
     src/fts_tokenize.cpp
