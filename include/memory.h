@@ -74,10 +74,10 @@ public:
                                      int64_t created_ms            = 0,
                                      const std::string& session_name = "",
                                      const std::string& name_source  = "");
-    /// X47: assemble settled message groups into turns and close idle
-    /// ones (housekeeping tick). Returns turns written or rebuilt.
-    /// See StorageBackend::assemble_settled_groups for the contract.
-    int assemble_settled_groups(int64_t now_ms);
+    /// X47/X68: soft-close idle message groups on the housekeeping tick —
+    /// build their turns, keep the staged rows. Returns turns written or
+    /// rebuilt. See StorageBackend::soft_close_idle_groups for the contract.
+    int soft_close_idle_groups(int64_t now_ms);
     /// X55: manual session boundary (the host says "the user paused here",
     /// e.g. hand compaction). ONE function behind POST
     /// /session/<guid>/boundary and the MCP session_boundary tool. In order:

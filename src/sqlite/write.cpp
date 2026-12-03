@@ -825,9 +825,9 @@ static std::string tags_from_metadata(const json& metadata) {
         }
 
         // X48 close trigger (fixes X47's settle-based one, per Hal's review):
-        // a new user message either JOINS the session's staged group or CLOSES
-        // it, decided by the staged group's newest ASSISTANT message — see
-        // close_settled_group for the rule and kTurnGapMs. The comparison is
+        // a new user message either JOINS the session's staged group or HARD
+        // CLOSES it, decided by the staged group's newest ASSISTANT message —
+        // see hard_close_group for the rule and kTurnGapMs. The comparison is
         // event time: the staged rows' created_at vs this message's `created`
         // (already clock-filled above where created_ms was not supplied).
         // Runs before the staging transaction opens, so a close failure can
@@ -836,63 +836,21 @@ static std::string tags_from_metadata(const json& metadata) {
         if (role == "user") {
             if (const auto sid = find_session(session_guid)) {
                 try {
-                    close_settled_group(*sid, created);
+                    hard_close_group(*sid, created);
                 } catch (const std::exception& e) {
                     Diskerror::Logger::warn(std::format(
-                        "store_message: closing settled group of session {} failed "
+                        "store_message: hard-closing the open group of session {} failed "
                         "({}); staging the new message anyway", *sid, e.what()));
                 }
             }
         }
 
-        // X48: an assistant message arriving AFTER close — the staged rows
-        // are gone, so there is no group left to rebuild. This is not the
-        // rebuild path: fall through to the existing splice (splice_turn_text)
-        // against the session's stored turn and log at info that it happened
-        // (design §4: rare enough to notice). splice_turn_text grows a side
-        // only where one text contains the other, never rewrites, and never
-        // moves created_at/started_on — exactly the after-close semantics.
-        // No new splice logic. No staged rows AND no stored turn -> nothing
-        // to splice: the message stages normally and starts a new group. On
-        // the splice path the message is NOT staged (a lone staged assistant
-        // row would assemble into a duplicate turn), but its archive line is
-        // still written — the archive records arrivals. Returns 0: no
-        // message row. A splice that throws must not lose the message
-        // (rule 11): log and fall through to normal staging.
-        if (role == "assistant") {
-            if (const auto sid = find_session(session_guid)) {
-                bool staged = false;
-                {
-                    Stmt q(db, "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1");
-                    q.bind(1, *sid);
-                    staged = q.step();
-                }
-                if (!staged) {
-                    int turn_id = 0;
-                    {
-                        Stmt q(db, "SELECT turn_id FROM turns WHERE session_id = ? "
-                                   "ORDER BY turn_id DESC LIMIT 1");
-                        q.bind(1, *sid);
-                        if (q.step()) turn_id = q.column_int(0);
-                    }
-                    if (turn_id) {
-                        Diskerror::Logger::info(std::format(
-                            "store_message: assistant message for session {} arrived after "
-                            "its group closed; falling through to the existing splice on "
-                            "turn {}", *sid, turn_id));
-                        try {
-                            splice_turn_text(turn_id, std::string(), text,
-                                             std::string(), /*dry_run=*/false);
-                            return {0, write_archive_line()};
-                        } catch (const std::exception& e) {
-                            Diskerror::Logger::warn(std::format(
-                                "store_message: after-close splice into turn {} failed ({}); "
-                                "staging the message instead", turn_id, e.what()));
-                        }
-                    }
-                }
-            }
-        }
+        // X68: an assistant message arriving AFTER a hard close is staged
+        // normally — it starts a new group, which a later close builds into a
+        // turn with empty user_text. (The old after-close splice into the
+        // previous turn is gone: it rewrote a turn the archive had already
+        // recorded as finished, and the design's Revision 2026-12-01 dropped
+        // it. splice_turn_text itself stays for the import path.)
 
         Transaction tx(db);
         int model_id = get_or_create_model(model_name);
@@ -918,12 +876,11 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
-    // ---- X47: assembly on the settle timer, and closing (design §4) ----
-    // A group is the staged `messages` rows of one session_id, ordered by
-    // received_at. Both constants are hard-coded — no settings keys.
-    static constexpr int64_t kSettleMs    = 60000;   // 60 s: settled
-    static constexpr int64_t kIdleCloseMs = 600000;  // 10 min: idle close
-    // X48: turn boundary for the store_message close trigger — a new user
+    // ---- X47/X68: assembly on the housekeeping tick, and closing ----
+    // A group is the staged `messages` rows of one session_id. The soft-close
+    // window is a setting (Config::turn_soft_close_minutes, default 10 min) —
+    // see soft_close_idle_groups below.
+    // X48: turn boundary for the store_message hard close — a new user
     // message whose created_at is this far (or more) after the staged group's
     // newest assistant message starts a new group. Hard-coded, no settings key.
     static constexpr int64_t kTurnGapMs   = 2000;
@@ -953,7 +910,7 @@ static std::string tags_from_metadata(const json& metadata) {
             q.bind(1, session_id);
             if (!q.step()) {
                 Diskerror::Logger::warn(std::format(
-                    "assemble_settled_groups: session {} has staged messages but no "
+                    "assemble_one_group: session {} has staged messages but no "
                     "sessions row; leaving the staged rows in place", session_id));
                 return 0;
             }
@@ -1114,46 +1071,73 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
-    // Sweep every staged group (design §4). Selection is one GROUP BY:
-    // session, newest received_at, whether an assistant message is
-    // present. settled = newest older than 60 s (each new message resets
-    // the timer, so a multi-block reply assembles once); idle = newest
-    // older than 10 min -> close (assemble first even with no assistant
-    // message, then delete the staged rows). A settled group with no
-    // assistant message and under 10 min old waits for its reply.
-    // Rule 11: a group that throws is logged and skipped — its
-    // transaction rolled back, the staged rows are intact, and the next
-    // tick retries. Returns the number of turns written or rebuilt.
-    int Backend::Impl::assemble_settled_groups(int64_t now_ms) {
-        struct Group { int session_id; int64_t newest_ms; bool has_assistant; };
-        std::vector<Group> groups;
+    // X68: the SOFT-close sweep (design: messages-and-turn-archive.md,
+    // Revision 2026-12-01 + Addendum 2026-12-01). A group is the staged
+    // `messages` rows of one session_id. This builds a group's turn once the
+    // group has been silent for turn_soft_close_minutes and its stored turn no
+    // longer matches the group — it NEVER deletes the staged rows. Only a hard
+    // close deletes them: the next user message (hard_close_group), a manual
+    // compaction / the boundary verb (close_session_group). Building early is
+    // what lets summaries and episodes proceed while the messages survive.
+    //
+    // Selection is ONE query: per session, the newest received_at plus the
+    // group's MIN/MAX created_at, kept when the session has been silent past
+    // the window AND no turn exists at (session_id, started_on = MIN(created_at)
+    // in seconds) whose created_at equals MAX(created_at) in seconds — i.e.
+    // either the group was never built, or a message arrived after its turn was
+    // written. The ms -> s conversion is SQLite integer division, which
+    // truncates toward zero exactly like epoch_seconds_from_ms(), so a group
+    // whose message timestamps are not whole seconds still recognises its own
+    // turn (pinned by x68_test_subsecond_ms_conversion).
+    //
+    // KNOWN BLIND SPOT: an out-of-order message that changes neither MIN nor
+    // MAX created_at (and is not newer than the window) is invisible here — the
+    // sweep compares only the group's bounds. The hard close re-derives the
+    // whole turn from every staged row and fixes it.
+    //
+    // A user-only group is built too (empty assistant_text): once the window
+    // has passed there is no point waiting for a reply that never comes.
+    // Rule 11: a group that throws is logged and skipped — its transaction
+    // rolled back, the staged rows intact, the next tick retries. Returns the
+    // number of turns written or rebuilt.
+    int Backend::Impl::soft_close_idle_groups(int64_t now_ms) {
+        const int64_t soft_ms =
+            static_cast<int64_t>(config().turn_soft_close_minutes) * 60000;
+        std::vector<int> sessions;
         {
-            Stmt s(db, "SELECT session_id, MAX(received_at), "
-                       "SUM(CASE WHEN role = 'assistant' THEN 1 ELSE 0 END) "
-                       "FROM messages GROUP BY session_id ORDER BY session_id ASC");
-            while (s.step())
-                groups.push_back({s.column_int(0), s.column_int64(1), s.column_int(2) > 0});
+            Stmt s(db,
+                "WITH g AS (SELECT session_id, MAX(received_at) AS newest_ms,"
+                " MIN(created_at) AS min_ms, MAX(created_at) AS max_ms"
+                " FROM messages GROUP BY session_id)"
+                " SELECT g.session_id FROM g"
+                " WHERE g.newest_ms < ?"
+                " AND NOT EXISTS (SELECT 1 FROM turns t"
+                "   WHERE t.session_id = g.session_id"
+                "     AND t.started_on = g.min_ms / 1000"
+                "     AND t.created_at = g.max_ms / 1000)"
+                " ORDER BY g.session_id ASC");
+            s.bind(1, now_ms - soft_ms);
+            while (s.step()) sessions.push_back(s.column_int(0));
         }
         int written = 0;
-        for (const auto& g : groups) {
-            const bool settled = g.newest_ms < now_ms - kSettleMs;
-            const bool idle    = g.newest_ms < now_ms - kIdleCloseMs;
-            if (!settled) continue;
-            if (!g.has_assistant && !idle) continue;
+        for (const int session_id : sessions) {
             try {
-                written += assemble_one_group(g.session_id, idle);
+                written += assemble_one_group(session_id, /*close_group=*/false);
             } catch (const std::exception& e) {
                 Diskerror::Logger::warn(std::format(
-                    "assemble_settled_groups: session {} assembly failed ({}); "
-                    "staged rows kept, retrying next tick", g.session_id, e.what()));
+                    "soft_close_idle_groups: session {} assembly failed ({}); "
+                    "staged rows kept, retrying next tick", session_id, e.what()));
             }
         }
         return written;
     }
 
 
-    // X48 close trigger used by store_message (replaces X47's settle check,
-    // Hal's review confirmed by Reid): the turn boundary is the staged
+    // X48 close trigger used by store_message — one of the three HARD closes
+    // (X68; the others are a manual compaction / the boundary verb, and a
+    // session end or switch through the same primitive). A hard close is the
+    // only thing that deletes staged rows; after it the turn never changes.
+    // The rule is unchanged (Hal's review): the turn boundary is the staged
     // group's NEWEST ASSISTANT message's created_at vs the arriving user
     // message's created_at (event time; store_message already filled
     // `new_user_created_ms` from the clock where created_ms was not
@@ -1163,14 +1147,14 @@ static std::string tags_from_metadata(const json& metadata) {
     //     "savable" = an assistant row, which by the capture contract never
     //     holds thinking or tool calls/results);
     //   * gap < kTurnGapMs (2000 ms)               -> JOINS (same exchange);
-    //   * gap >= kTurnGapMs                        -> CLOSE: assemble if
+    //   * gap >= kTurnGapMs                        -> HARD CLOSE: assemble if
     //     needed + delete the staged rows, one transaction; the caller then
     //     stages the new message as a fresh group.
-    // received_at no longer gates this trigger (the 60 s settle stays for the
-    // housekeeping tick only). Nothing staged, or staged with no assistant
-    // message -> nothing to do. Throws propagate to store_message's guard
-    // (which logs and stages the message anyway).
-    void Backend::Impl::close_settled_group(int session_id, int64_t new_user_created_ms) {
+    // received_at plays no part here (the idle window gates only the
+    // housekeeping sweep). Nothing staged, or staged with no assistant message
+    // -> nothing to do. Throws propagate to store_message's guard (which logs
+    // and stages the message anyway).
+    void Backend::Impl::hard_close_group(int session_id, int64_t new_user_created_ms) {
         int64_t newest_assistant_ms = 0;
         {
             Stmt s(db, "SELECT MAX(created_at) FROM messages "
@@ -1184,17 +1168,17 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
-    // X49: the compaction close (design §4). A host asking for compaction has
-    // certainly finished the turn — the only definite end-of-turn signal — so
-    // this closes ONE session's staged group immediately, ignoring the 60 s
-    // settle and the 10-minute idle rule that gate the housekeeping tick. The
-    // GUID is resolved WITHOUT creating a session row (an unknown session has
-    // nothing staged); if it resolves, the group is assembled and its staged
-    // rows deleted in one transaction via assemble_one_group(close_group=true)
-    // — the same unit the settle tick and the X48 boundary trigger use, so a
-    // group with no assistant message assembles with empty assistant_text and
-    // nothing staged is a clean no-op (rows.empty() -> 0). Only this session's
-    // rows are touched. Throws on a write failure; build_context guards it.
+    // X49: the compaction close — a HARD close (X68), and the definite one. A
+    // host asking for compaction has certainly finished the turn, so this
+    // closes ONE session's staged group immediately, ignoring the idle
+    // soft-close window that gates the housekeeping sweep. The GUID is resolved
+    // WITHOUT creating a session row (an unknown session has nothing staged);
+    // if it resolves, the group is assembled and its staged rows deleted in one
+    // transaction via assemble_one_group(close_group=true) — the same unit the
+    // idle sweep and the X48 boundary trigger use, so a group with no assistant
+    // message assembles with empty assistant_text and nothing staged is a clean
+    // no-op (rows.empty() -> 0). Only this session's rows are touched. Throws
+    // on a write failure; build_context guards it.
     int Backend::Impl::close_session_group(const std::string& session_guid) {
         if (session_guid.empty()) return 0;
         const auto sid = find_session(session_guid);   // resolve, do NOT create

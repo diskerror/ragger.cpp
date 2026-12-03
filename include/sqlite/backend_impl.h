@@ -517,9 +517,11 @@ struct Backend::Impl {
                                      const std::string& session_name,
                                      const std::string& name_source);
 
-    // X47: settle-timer assembly + idle close of staged message groups.
-    // Contract in storage_backend.h (assemble_settled_groups).
-    int assemble_settled_groups(int64_t now_ms);
+    // X47/X68: soft-close sweep of idle staged message groups — builds each
+    // idle group's turn, never deletes its rows. Window: config's
+    // turn_soft_close_minutes. Contract in storage_backend.h
+    // (soft_close_idle_groups).
+    int soft_close_idle_groups(int64_t now_ms);
 
     // X47: assemble one session's staged group into a turn (write or
     // rewrite, resolved by (session_id, started_on) — see the comment at
@@ -539,16 +541,18 @@ struct Backend::Impl {
     // guards it (rule 11).
     int close_session_group(const std::string& session_guid);
 
-    // X48 close trigger (store_message), replacing X47's settle check: the
-    // turn boundary is the staged group's newest ASSISTANT message's
-    // created_at vs the arriving user message's created_at
-    // (new_user_created_ms, event time) — no assistant message or a gap
-    // under kTurnGapMs (2000 ms): the new message JOINS the group; a gap
-    // of kTurnGapMs or more: the group CLOSES (assemble if needed + delete
-    // its staged rows, one transaction) and the new message starts a fresh
-    // group. received_at no longer gates this trigger; the 60 s settle
-    // stays for the housekeeping tick only.
-    void close_settled_group(int session_id, int64_t new_user_created_ms);
+    // X48/X68 hard close (store_message) — one of the three hard closes: the
+    // next user message in the session. (The others: a manual compaction /
+    // boundary verb via close_session_group, and a session end or switch.) A
+    // hard close is the only thing that deletes staged rows. The turn boundary
+    // is the staged group's newest ASSISTANT message's created_at vs the
+    // arriving user message's created_at (new_user_created_ms, event time) — no
+    // assistant message or a gap under kTurnGapMs (2000 ms): the new message
+    // JOINS the group; a gap of kTurnGapMs or more: the group HARD-CLOSES
+    // (assemble if needed + delete its staged rows, one transaction) and the
+    // new message starts a fresh group. received_at plays no part here; the
+    // idle window gates only the housekeeping sweep.
+    void hard_close_group(int session_id, int64_t new_user_created_ms);
 
     // Shared implementation for turn queries over a session GUID.
     // asc=true → oldest-first (ORDER BY turn_id ASC, no limit).

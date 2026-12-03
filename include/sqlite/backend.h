@@ -70,10 +70,10 @@ public:
                                      int64_t created_ms            = 0,
                                      const std::string& session_name = "",
                                      const std::string& name_source  = "") override;
-    /// X47: settle-timer assembly + idle close of staged message groups.
-    /// See StorageBackend::assemble_settled_groups for the contract.
-    int assemble_settled_groups(int64_t now_ms) override;
-    /// X49: close one session's open group immediately (compaction trigger).
+    /// X47/X68: soft-close idle staged message groups (build, keep rows).
+    /// See StorageBackend::soft_close_idle_groups for the contract.
+    int soft_close_idle_groups(int64_t now_ms) override;
+    /// X49: hard-close one session's open group immediately (compaction trigger).
     /// See StorageBackend::close_session_group for the contract.
     int close_session_group(const std::string& session_guid) override;
     std::vector<TurnRecord> turns_by_session(

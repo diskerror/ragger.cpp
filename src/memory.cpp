@@ -228,13 +228,13 @@ MessageStoreResult RaggerMemory::store_message(const std::string& role,
                                    session_name, name_source);
 }
 
-int RaggerMemory::assemble_settled_groups(int64_t now_ms) {
-    return backend_->assemble_settled_groups(now_ms);
+int RaggerMemory::soft_close_idle_groups(int64_t now_ms) {
+    return backend_->soft_close_idle_groups(now_ms);
 }
 
 // X55: the ONE session-boundary body behind POST /session/<guid>/boundary
 // and the MCP session_boundary tool. (a) close the open message group
-// synchronously — same unit the settle tick and the X49 compaction close
+// synchronously — same unit the idle sweep and the X49 compaction close
 // use; (b) queue the episode close, never awaited. A failure in (a) is
 // logged and (b) still runs (rule: the boundary must not half-apply).
 json RaggerMemory::session_boundary(const std::string& session_guid,

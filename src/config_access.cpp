@@ -65,6 +65,7 @@ const std::unordered_map<std::string_view, int Config::*>& int_fields() {
         {"log_max_age_days",      &Config::log_max_age_days},
         {"housekeeping_interval", &Config::housekeeping_interval},
         {"episode_idle_minutes",  &Config::episode_idle_minutes},
+        {"turn_soft_close_minutes", &Config::turn_soft_close_minutes},
         {"catch_up_batch_size",   &Config::catch_up_batch_size},
         {"max_turn_failures",     &Config::max_turn_failures},
         {"minimum_chunk_size",    &Config::minimum_chunk_size},

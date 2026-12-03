@@ -9632,12 +9632,13 @@ void x46_test_two_messages_same_session(ragger::Embedder& emb) {
 }
 
 // -----------------------------------------------------------------------
-// X47: assembly on the settle timer, and closing. A group is the staged
-// `messages` rows of one session_id; it is settled when its newest
-// received_at is older than 60 s (hard-coded). Tests never sleep: they
-// stage with explicit created_ms and rewrite received_at directly (the
-// X46 clock contract is about the API, not about fixtures), and drive
-// the clock by passing now_ms to assemble_settled_groups.
+// X47 (RETARGETED at X68): assembly on the housekeeping sweep. A group is
+// the staged `messages` rows of one session_id; the sweep builds it once its
+// newest received_at is older than turn_soft_close_minutes (default 10 min)
+// and KEEPS the rows — a soft close. Tests never sleep: they stage with
+// explicit created_ms and rewrite received_at directly (the X46 clock
+// contract is about the API, not about fixtures), and drive the clock by
+// passing now_ms to soft_close_idle_groups.
 // -----------------------------------------------------------------------
 
 // Fixed "now" for the X47 tests (epoch ms, a whole second).
@@ -9657,16 +9658,17 @@ static void x47_stage(ragger::sqlite::Backend& db, const std::string& role,
     sqlite3_close(raw);
 }
 
-// One user + one assistant, newest 61 s old: one turn written with the
-// exact texts; staged rows are still present (assembly never deletes —
-// a rebuild needs the whole set; rows go away only at close).
+// One user + one assistant, newest older than the soft-close window: one
+// turn written with the exact texts; staged rows are still present (a soft
+// close never deletes — a rebuild needs the whole set; rows go away only at
+// a hard close).
 void x47_test_assemble_settled_group(ragger::Embedder& emb) {
     std::println("  x47_test_assemble_settled_group...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "hello", "guid-x47-asm", x47_T - 65000, x47_T - 65000);
-    x47_stage(db, "assistant", "reply", "guid-x47-asm", x47_T - 61000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "hello", "guid-x47-asm", x47_T - 665000, x47_T - 665000);
+    x47_stage(db, "assistant", "reply", "guid-x47-asm", x47_T - 661000, x47_T - 661000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "hello");
@@ -9676,14 +9678,15 @@ void x47_test_assemble_settled_group(ragger::Embedder& emb) {
     cleanup();
 }
 
-// Same group, newest 59 s old: not settled — no turn written, rows kept.
+// Same group, newest 59 s old: younger than the soft-close window — no turn
+// written, rows kept.
 void x47_test_not_settled(ragger::Embedder& emb) {
     std::println("  x47_test_not_settled...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
     x47_stage(db, "user", "hello", "guid-x47-59", x47_T - 65000, x47_T - 65000);
     x47_stage(db, "assistant", "reply", "guid-x47-59", x47_T - 59000, x47_T - 59000);
-    CHECK(db.assemble_settled_groups(x47_T) == 0);
+    CHECK(db.soft_close_idle_groups(x47_T) == 0);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);
@@ -9697,10 +9700,10 @@ void x47_test_two_user_messages(ragger::Embedder& emb) {
     std::println("  x47_test_two_user_messages...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "one", "guid-x47-2u", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "user", "two", "guid-x47-2u", x47_T - 68000, x47_T - 68000);
-    x47_stage(db, "assistant", "reply", "guid-x47-2u", x47_T - 61000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "one", "guid-x47-2u", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "user", "two", "guid-x47-2u", x47_T - 668000, x47_T - 668000);
+    x47_stage(db, "assistant", "reply", "guid-x47-2u", x47_T - 661000, x47_T - 661000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "one\n\ntwo");
     CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "reply");
@@ -9715,26 +9718,26 @@ void x47_test_out_of_order_assistant(ragger::Embedder& emb) {
     std::println("  x47_test_out_of_order_assistant...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "q", "guid-x47-ooo", x47_T - 70000, x47_T - 70000);
+    x47_stage(db, "user", "q", "guid-x47-ooo", x47_T - 670000, x47_T - 670000);
     // arrives first but was created later (created_at 200):
-    x47_stage(db, "assistant", "second", "guid-x47-ooo", x47_T - 62000, x47_T - 62000);
+    x47_stage(db, "assistant", "second", "guid-x47-ooo", x47_T - 662000, x47_T - 662000);
     // arrives second but was created earlier (created_at 100):
-    x47_stage(db, "assistant", "first", "guid-x47-ooo", x47_T - 64000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "first", "guid-x47-ooo", x47_T - 664000, x47_T - 661000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "first\n\nsecond");
     sqlite3_close(raw);
     cleanup();
 }
 
-// Group with no assistant, 61 s old: settled but waiting for a reply —
-// no turn, rows remain (the 10-minute rule in Closing deals with it).
+// Group with no assistant, 61 s old: younger than the soft-close window —
+// no turn, rows remain (still waiting for its reply).
 void x47_test_no_assistant_settled(ragger::Embedder& emb) {
     std::println("  x47_test_no_assistant_settled...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
     x47_stage(db, "user", "hello", "guid-x47-noa", x47_T - 61000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 0);
+    CHECK(db.soft_close_idle_groups(x47_T) == 0);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);
@@ -9742,18 +9745,19 @@ void x47_test_no_assistant_settled(ragger::Embedder& emb) {
     cleanup();
 }
 
-// Group with no assistant, 601 s old: the idle close fires — turn
-// written with empty assistant_text, staged rows deleted.
-void x47_test_idle_close_no_assistant(ragger::Embedder& emb) {
-    std::println("  x47_test_idle_close_no_assistant...");
+// Group with no assistant, older than the soft-close window: the sweep
+// builds the turn with empty assistant_text and KEEPS the staged rows
+// (X68 — only a hard close deletes them).
+void x47_test_soft_build_no_assistant(ragger::Embedder& emb) {
+    std::println("  x47_test_soft_build_no_assistant...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "hello", "guid-x47-idle", x47_T - 601000, x47_T - 601000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "hello", "guid-x47-idle", x47_T - 1201000, x47_T - 1201000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "");
-    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);  // closed
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);  // kept (soft close)
     sqlite3_close(raw);
     cleanup();
 }
@@ -9764,12 +9768,12 @@ void x47_test_derived_timestamps(ragger::Embedder& emb) {
     std::println("  x47_test_derived_timestamps...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "q", "guid-x47-ts", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "assistant", "a", "guid-x47-ts", x47_T - 61000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "q", "guid-x47-ts", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "assistant", "a", "guid-x47-ts", x47_T - 661000, x47_T - 661000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
-    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == (x47_T - 70000) / 1000);
-    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == (x47_T - 61000) / 1000);
+    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == (x47_T - 670000) / 1000);
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == (x47_T - 661000) / 1000);
     sqlite3_close(raw);
     cleanup();
 }
@@ -9781,16 +9785,16 @@ void x47_test_new_user_closes_old_group(ragger::Embedder& emb) {
     std::println("  x47_test_new_user_closes_old_group...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "q1", "guid-x47-close", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "assistant", "a1", "guid-x47-close", x47_T - 61000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "q1", "guid-x47-close", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "assistant", "a1", "guid-x47-close", x47_T - 661000, x47_T - 661000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     const std::string snap = p1_scalar_text(raw,
         "SELECT user_text || '|' || IFNULL(assistant_text,'') || '|' || created_at "
         "|| '|' || IFNULL(started_on,-1) FROM turns");
     sqlite3_close(raw);
-    CHECK(snap == "q1|a1|" + std::to_string((x47_T - 61000) / 1000)
-               + "|" + std::to_string((x47_T - 70000) / 1000));
+    CHECK(snap == "q1|a1|" + std::to_string((x47_T - 661000) / 1000)
+               + "|" + std::to_string((x47_T - 670000) / 1000));
     // store_message uses Ragger's own clock; the staged group's
     // received_at is far in the past, so it is settled.
     const int64_t id = db.store_message("user", "q2", "guid-x47-close").message_id;
@@ -9812,11 +9816,11 @@ void x47_test_two_sessions_interleaved(ragger::Embedder& emb) {
     std::println("  x47_test_two_sessions_interleaved...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "A-q", "guid-x47-sA", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "user", "B-q", "guid-x47-sB", x47_T - 69000, x47_T - 69000);
-    x47_stage(db, "assistant", "A-a", "guid-x47-sA", x47_T - 61000, x47_T - 61000);
-    x47_stage(db, "assistant", "B-a", "guid-x47-sB", x47_T - 60500, x47_T - 60500);
-    CHECK(db.assemble_settled_groups(x47_T) == 2);
+    x47_stage(db, "user", "A-q", "guid-x47-sA", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "user", "B-q", "guid-x47-sB", x47_T - 669000, x47_T - 669000);
+    x47_stage(db, "assistant", "A-a", "guid-x47-sA", x47_T - 661000, x47_T - 661000);
+    x47_stage(db, "assistant", "B-a", "guid-x47-sB", x47_T - 660500, x47_T - 660500);
+    CHECK(db.soft_close_idle_groups(x47_T) == 2);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 2);
     CHECK(p1_scalar_text(raw, "SELECT t.user_text || '|' || IFNULL(t.assistant_text,'') "
@@ -9835,8 +9839,8 @@ void x47_test_vanished_session(ragger::Embedder& emb) {
     std::println("  x47_test_vanished_session...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "q", "guid-x47-gone", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "assistant", "a", "guid-x47-gone", x47_T - 61000, x47_T - 61000);
+    x47_stage(db, "user", "q", "guid-x47-gone", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "assistant", "a", "guid-x47-gone", x47_T - 661000, x47_T - 661000);
     {
         sqlite3* raw = p1_open_raw();
         CHECK(sqlite3_exec(raw, "PRAGMA foreign_keys = OFF", nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -9845,7 +9849,7 @@ void x47_test_vanished_session(ragger::Embedder& emb) {
     }
     bool threw = false;
     int written = -1;
-    try { written = db.assemble_settled_groups(x47_T); }
+    try { written = db.soft_close_idle_groups(x47_T); }
     catch (...) { threw = true; }
     CHECK(!threw);
     CHECK(written == 0);
@@ -9862,15 +9866,15 @@ void x47_test_tick_twice(ragger::Embedder& emb) {
     std::println("  x47_test_tick_twice...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "q", "guid-x47-twice", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "assistant", "a", "guid-x47-twice", x47_T - 61000, x47_T - 61000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "q", "guid-x47-twice", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "assistant", "a", "guid-x47-twice", x47_T - 661000, x47_T - 661000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     const std::string snap = p1_scalar_text(raw,
         "SELECT turn_id || '|' || user_text || '|' || IFNULL(assistant_text,'') || '|' "
         "|| created_at || '|' || IFNULL(started_on,-1) FROM turns");
     sqlite3_close(raw);
-    CHECK(db.assemble_settled_groups(x47_T + 1000) == 0);
+    CHECK(db.soft_close_idle_groups(x47_T + 1000) == 0);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     CHECK(p1_scalar_text(raw,
@@ -9889,8 +9893,8 @@ void x47_test_assembly_failure_rolls_back(ragger::Embedder& emb) {
     std::println("  x47_test_assembly_failure_rolls_back...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
-    x47_stage(db, "user", "q", "guid-x47-fail", x47_T - 70000, x47_T - 70000);
-    x47_stage(db, "assistant", "a", "guid-x47-fail", x47_T - 61000, x47_T - 61000);
+    x47_stage(db, "user", "q", "guid-x47-fail", x47_T - 670000, x47_T - 670000);
+    x47_stage(db, "assistant", "a", "guid-x47-fail", x47_T - 661000, x47_T - 661000);
     {
         sqlite3* raw = p1_open_raw();
         CHECK(sqlite3_exec(raw,
@@ -9901,7 +9905,7 @@ void x47_test_assembly_failure_rolls_back(ragger::Embedder& emb) {
     }
     bool threw = false;
     int written = -1;
-    try { written = db.assemble_settled_groups(x47_T); }
+    try { written = db.soft_close_idle_groups(x47_T); }
     catch (...) { threw = true; }
     CHECK(!threw);          // capture never raises (rule 11): logged and skipped
     CHECK(written == 0);
@@ -9912,7 +9916,7 @@ void x47_test_assembly_failure_rolls_back(ragger::Embedder& emb) {
         CHECK(sqlite3_exec(raw, "DROP TRIGGER x47_boom", nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_close(raw);
     }
-    CHECK(db.assemble_settled_groups(x47_T) == 1);   // next tick retries
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);   // next tick retries
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     sqlite3_close(raw);
@@ -9920,8 +9924,8 @@ void x47_test_assembly_failure_rolls_back(ragger::Embedder& emb) {
 }
 
 // -----------------------------------------------------------------------
-// X48a: the turn-boundary rule, replacing "settled" in
-// close_settled_group. When a user message arrives for a session with a
+// X48a (RETARGETED at X68): the turn-boundary rule of the HARD close
+// (hard_close_group). When a user message arrives for a session with a
 // staged group, the decision is the staged group's NEWEST ASSISTANT
 // message's created_at vs the new message's created_at (event time;
 // store_message fills created from the clock when created_ms is not
@@ -9929,21 +9933,22 @@ void x47_test_assembly_failure_rolls_back(ragger::Embedder& emb) {
 // -> the message JOINS the group; a gap of 2000 ms or more -> the group
 // CLOSES (assemble if needed + delete its staged rows, one transaction)
 // and the new message starts a fresh group. received_at no longer gates
-// this trigger (the 60 s settle stays for the housekeeping tick only).
-// Fixtures age received_at to 100 s before x47_T: settled for a tick at
-// x47_T, but NOT idle (600 s), so only the trigger itself can close.
+// this trigger (the idle window gates only the housekeeping sweep).
+// Fixtures age received_at past the soft-close window (10 min + 10 s), so a
+// sweep at x47_T would also build the group — what these tests pin is that
+// the trigger itself closes it, before any sweep runs.
 // -----------------------------------------------------------------------
 
 static void x48a_stage(ragger::sqlite::Backend& db, const std::string& role,
                        const std::string& text, const std::string& guid,
                        int64_t created_ms) {
-    x47_stage(db, role, text, guid, created_ms, x47_T - 100000);
+    x47_stage(db, role, text, guid, created_ms, x47_T - 610000);
 }
 
 // No assistant staged + a second user message: the message JOINS the
 // group, and one turn carries both user texts. Rows are aged past the
-// idle window so the tick assembles (a no-assistant group waits for its
-// reply until the idle close, per X47).
+// soft-close window so the sweep builds them (X68: a user-only group is
+// built too, with empty assistant_text).
 void x48a_test_no_assistant_second_user_joins(ragger::Embedder& emb) {
     std::println("  x48a_test_no_assistant_second_user_joins...");
     cleanup();
@@ -9953,7 +9958,7 @@ void x48a_test_no_assistant_second_user_joins(ragger::Embedder& emb) {
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);  // joined, not closed
     sqlite3_close(raw);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "q1\n\nq2");
@@ -9975,7 +9980,7 @@ void x48a_test_assistant_1s_before_joins(ragger::Embedder& emb) {
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 3);  // joined, not closed
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
     sqlite3_close(raw);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "q1\n\nq2");
@@ -10046,23 +10051,23 @@ void x48a_test_other_session_untouched(ragger::Embedder& emb) {
 }
 
 // -----------------------------------------------------------------------
-// X48: rebuilding a turn when a later reply arrives. A group that has
-// already been assembled and receives another assistant message rebuilds
-// the turn on the next settle: assistant_text re-joined from ALL staged
+// X48 (RETARGETED at X68): rebuilding a turn when a later reply arrives.
+// A group that has already been built and receives another assistant
+// message rebuilds the turn on the next sweep: assistant_text re-joined from ALL staged
 // assistant messages, the embedding pair goes NULL (queued for the
 // backfill — the same observable p10_defer_binds_null uses), the turn's
 // summary `stale` is INCREMENTED, the containing episode's modified_on is
 // bumped while span_start/span_end stay, started_on never moves (lookup
 // key) and created_at moves to the newest message. An identical rebuild
 // (a tick with nothing new) bumps nothing.
-// Fixture: q at T-130 s, a1 at T-121 s, assembled by a tick at T; both
-// settled (60 s) and not idle (600 s).
+// Fixture: q at T-130 s, a1 at T-121 s, built by a sweep at T; received_at
+// aged past the 10-minute soft-close window, created_at left as written.
 // -----------------------------------------------------------------------
 
 static void x48_assemble_once(ragger::sqlite::Backend& db, const std::string& guid) {
-    x47_stage(db, "user", "q", guid, x47_T - 130000, x47_T - 130000);
-    x47_stage(db, "assistant", "a1", guid, x47_T - 121000, x47_T - 121000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "user", "q", guid, x47_T - 130000, x47_T - 610000);
+    x47_stage(db, "assistant", "a1", guid, x47_T - 121000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
 }
 
 // Assemble, add a second assistant message, settle again: assistant_text
@@ -10072,8 +10077,8 @@ void x48_test_rebuild_second_assistant(ragger::Embedder& emb) {
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
     x48_assemble_once(db, "guid-x48-rb");
-    x47_stage(db, "assistant", "a2", "guid-x48-rb", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a2", "guid-x48-rb", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
     CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "a1\n\na2");
@@ -10094,8 +10099,8 @@ void x48_test_rebuild_timestamps(ragger::Embedder& emb) {
     sqlite3_close(raw);
     CHECK(started0 == (x47_T - 130000) / 1000);
     CHECK(created0 == (x47_T - 121000) / 1000);
-    x47_stage(db, "assistant", "a2", "guid-x48-ts", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a2", "guid-x48-ts", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == started0);
     CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == (x47_T - 100000) / 1000);
@@ -10122,8 +10127,8 @@ void x48_test_rebuild_bumps_stale(ragger::Embedder& emb) {
     const long long stale0 = p1_scalar_int(raw, "SELECT stale FROM turn_summaries");
     sqlite3_close(raw);
     CHECK(stale0 == 0);
-    x47_stage(db, "assistant", "a2", "guid-x48-stale", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a2", "guid-x48-stale", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == stale0 + 1);
     sqlite3_close(raw);
@@ -10146,10 +10151,10 @@ void x48_test_two_rebuilds_stale_2(ragger::Embedder& emb) {
         CHECK(s.exec());
     }
     sqlite3_close(raw);
-    x47_stage(db, "assistant", "a2", "guid-x48-2rb", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
-    x47_stage(db, "assistant", "a3", "guid-x48-2rb", x47_T - 90000, x47_T - 90000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a2", "guid-x48-2rb", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a3", "guid-x48-2rb", x47_T - 90000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == 2);
     CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "a1\n\na2\n\na3");
@@ -10177,8 +10182,8 @@ void x48_test_rebuild_episode_touch(ragger::Embedder& emb) {
         CHECK(s.exec());
     }
     sqlite3_close(raw);
-    x47_stage(db, "assistant", "a2", "guid-x48-ep", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a2", "guid-x48-ep", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT modified_on > 1000000000 FROM episodes") == 1);
     CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes") == 1000);
@@ -10200,51 +10205,14 @@ void x48_test_rebuild_embedding_queued(ragger::Embedder& emb) {
     CHECK(sqlite3_exec(raw, "UPDATE turns SET embedding = x'01', embedding_version = 7",
                        nullptr, nullptr, nullptr) == SQLITE_OK);
     sqlite3_close(raw);
-    x47_stage(db, "assistant", "a2", "guid-x48-emb", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
+    x47_stage(db, "assistant", "a2", "guid-x48-emb", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT embedding IS NULL AND embedding_version IS NULL FROM turns") == 1);
     sqlite3_close(raw);
     cleanup();
 }
 
-// An assistant message arriving AFTER close (the staged rows are gone) is
-// not a rebuild: it falls through to the existing splice against the
-// stored turn and logs at info. The stored turn is untouched by the
-// rebuild path (created_at/started_on do not move — splice never moves
-// them), the message is NOT staged, and no second turn appears.
-void x48_test_after_close_splices(ragger::Embedder& emb) {
-    std::println("  x48_test_after_close_splices...");
-    cleanup();
-    ragger::sqlite::Backend db(emb, TEMP_DB);
-    // Idle close: the group is 610 s old, so the tick assembles AND closes.
-    x47_stage(db, "user", "q", "guid-x48-late", x47_T - 620000, x47_T - 620000);
-    x47_stage(db, "assistant", "reply", "guid-x48-late", x47_T - 610000, x47_T - 610000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);
-    sqlite3* raw = p1_open_raw();
-    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);   // closed
-    const long long created0 = p1_scalar_int(raw, "SELECT created_at FROM turns");
-    const long long started0 = p1_scalar_int(raw, "SELECT started_on FROM turns");
-    sqlite3_close(raw);
-    std::vector<std::string> infos;
-    auto saved = Diskerror::Logger::info;
-    Diskerror::Logger::info = [&](const std::string& m) { infos.push_back(m); };
-    db.store_message("assistant", "reply continued", "guid-x48-late",
-                     "", "", "", x47_T - 500000);
-    Diskerror::Logger::info = saved;
-    bool logged = false;
-    for (const auto& m : infos)
-        if (m.find("splice") != std::string::npos) logged = true;
-    CHECK(logged);
-    raw = p1_open_raw();
-    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);   // not staged
-    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);      // no new turn
-    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "reply continued");  // spliced
-    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == created0);   // rebuild path not taken
-    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == started0);
-    sqlite3_close(raw);
-    cleanup();
-}
 
 // A rebuild that produces identical text (a tick with nothing new after
 // a rebuild) bumps nothing: no stale bump, no episode touch — a tick
@@ -10267,8 +10235,8 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
         CHECK(s.exec());
     }
     sqlite3_close(raw);
-    x47_stage(db, "assistant", "a2", "guid-x48-same", x47_T - 100000, x47_T - 100000);
-    CHECK(db.assemble_settled_groups(x47_T) == 1);   // rebuild: stale 1, episode touched
+    x47_stage(db, "assistant", "a2", "guid-x48-same", x47_T - 100000, x47_T - 610000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);   // rebuild: stale 1, episode touched
     raw = p1_open_raw();
     const long long stale1 = p1_scalar_int(raw, "SELECT stale FROM turn_summaries");
     const long long mod1 = p1_scalar_int(raw, "SELECT modified_on FROM episodes");
@@ -10278,7 +10246,7 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
     sqlite3_close(raw);
     CHECK(stale1 == 1);
     CHECK(mod1 > 1000000000);
-    CHECK(db.assemble_settled_groups(x47_T) == 0);   // identical rebuild: writes nothing
+    CHECK(db.soft_close_idle_groups(x47_T) == 0);   // identical rebuild: writes nothing
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == stale1);
     CHECK(p1_scalar_int(raw, "SELECT modified_on FROM episodes") == mod1);
@@ -10296,7 +10264,7 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
 // "build_context() closes on every call" is superseded — `inject` and
 // `compaction_auto` close nothing; only trigger `compaction_manual` runs
 // the close (the X55 boundary verb), which assembles the staged group
-// (ignoring the 60 s settle) and deletes the staged rows BEFORE the
+// (ignoring the idle soft-close window) and deletes the staged rows BEFORE
 // coverage path reads rows. Only the requested session's group is closed;
 // a failure must not fail the payload (rule 11). These tests drive the
 // real entry point (ragger::build_context) so the wiring is pinned, not
@@ -10397,6 +10365,218 @@ void x49_test_no_staged_messages(ragger::Embedder& emb) {
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);
     sqlite3_close(raw);
+    cleanup();
+}
+
+// -----------------------------------------------------------------------
+// X68: soft close and hard close (design: messages-and-turn-archive.md,
+// Revision 2026-12-01 + Addendum 2026-12-01). The idle sweep is a SOFT
+// close: it BUILDS the turn from the staged messages so summaries and
+// episodes can proceed, and KEEPS the rows. Only a hard close (the next
+// user message, a manual compaction / the boundary verb) deletes them. The
+// 60 s settle and the 10-minute hard close are gone; the window is the new
+// setting turn_soft_close_minutes (default 10). Tests never sleep:
+// received_at is aged directly and now_ms is passed to the sweep.
+// -----------------------------------------------------------------------
+
+// The shipped soft-close window (Config::turn_soft_close_minutes = 10).
+static constexpr int64_t x68_soft_ms = 10 * 60 * 1000;
+
+// Stage a message with an explicit created_ms and age received_at past the
+// soft-close window, so a sweep at x47_T selects its group.
+static void x68_stage_aged(ragger::sqlite::Backend& db, const std::string& role,
+                           const std::string& text, const std::string& guid,
+                           int64_t created_ms) {
+    x47_stage(db, role, text, guid, created_ms, x47_T - x68_soft_ms - 20000);
+}
+
+// One snapshot of every stored turn (text pair + both timestamps).
+static std::string x68_turn_snapshot(sqlite3* raw) {
+    return p1_scalar_text(raw,
+        "SELECT group_concat(turn_id || '|' || user_text || '|' "
+        "|| IFNULL(assistant_text,'') || '|' || created_at || '|' "
+        "|| IFNULL(started_on,-1), ';' ORDER BY turn_id) FROM turns");
+}
+
+// user + assistant staged, newest older than the window: the sweep builds the
+// turn and the staged rows are STILL PRESENT (a soft close never deletes);
+// a second sweep returns 0 and writes nothing.
+void x68_test_soft_close_keeps_rows(ragger::Embedder& emb) {
+    std::println("  x68_test_soft_close_keeps_rows...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x68_stage_aged(db, "user", "hello", "guid-x68-soft", x47_T - 660000);
+    x68_stage_aged(db, "assistant", "reply", "guid-x68-soft", x47_T - 611000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT user_text FROM turns") == "hello");
+    CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "reply");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);  // kept, not closed
+    const std::string snap = x68_turn_snapshot(raw);
+    sqlite3_close(raw);
+    CHECK(db.soft_close_idle_groups(x47_T + 1000) == 0);   // second sweep: nothing to do
+    raw = p1_open_raw();
+    CHECK(x68_turn_snapshot(raw) == snap);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// A group younger than the window is untouched: no turn, rows kept. (The old
+// 60 s settle assembled here — RED pin for the removed settle.)
+void x68_test_younger_than_window_untouched(ragger::Embedder& emb) {
+    std::println("  x68_test_younger_than_window_untouched...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x47_stage(db, "user", "hello", "guid-x68-young", x47_T - 560000, x47_T - 560000);
+    x47_stage(db, "assistant", "reply", "guid-x68-young", x47_T - 540000, x47_T - 540000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 2);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// A user-only group older than the window is built too, with empty
+// assistant_text, and the rows are kept (the old sweep closed it here).
+void x68_test_soft_build_user_only(ragger::Embedder& emb) {
+    std::println("  x68_test_soft_build_user_only...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x68_stage_aged(db, "user", "only-user", "guid-x68-noa", x47_T - 660000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT IFNULL(assistant_text,'') FROM turns") == "");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);  // kept
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// After a soft build, a late assistant message: a sweep inside the window
+// does nothing; the sweep at +10 min rebuilds the turn from ALL staged
+// messages (both assistant texts in created_at order), bumps the
+// pre-inserted summary's stale, and still keeps the rows.
+void x68_test_late_message_rebuilds(ragger::Embedder& emb) {
+    std::println("  x68_test_late_message_rebuilds...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x68_stage_aged(db, "user", "q", "guid-x68-late", x47_T - 700000);
+    x68_stage_aged(db, "assistant", "a1", "guid-x68-late", x47_T - 690000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    sqlite3* raw = p1_open_raw();
+    const long long turn_id = p1_scalar_int(raw, "SELECT turn_id FROM turns");
+    {
+        ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on)"
+                            " VALUES (?, 'summary text x68', (SELECT created_at FROM turns WHERE turn_id = ?),"
+                            " 1700000000)");
+        s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
+        CHECK(s.exec());
+    }
+    CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == 0);
+    sqlite3_close(raw);
+    // Late reply: received 100 s before x47_T — inside the window for a sweep
+    // at x47_T, outside it for a sweep at x47_T + 10 min.
+    x47_stage(db, "assistant", "a2", "guid-x68-late", x47_T - 500000, x47_T - 100000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 0);
+    CHECK(db.soft_close_idle_groups(x47_T + 600000) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns") == "a1\n\na2");
+    CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 3);  // still kept
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// The next user message with a gap of 2 s or more after the newest assistant
+// message is a HARD close: the previous group's turn is current (both
+// timestamps derived from its messages) and its staged rows are deleted; the
+// new message is staged alone.
+void x68_test_next_user_hard_closes(ragger::Embedder& emb) {
+    std::println("  x68_test_next_user_hard_closes...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x68_stage_aged(db, "user", "q1", "guid-x68-hard", x47_T - 120000);
+    x68_stage_aged(db, "assistant", "a1", "guid-x68-hard", x47_T - 7000);
+    // store_message fills created from Ragger's own clock — far after a1, so
+    // the gap is well over kTurnGapMs and the group hard-closes.
+    const int64_t id = db.store_message("user", "q2", "guid-x68-hard").message_id;
+    CHECK(id > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT text FROM messages") == "q2");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(p1_scalar_text(raw, "SELECT user_text || '|' || IFNULL(assistant_text,'') FROM turns")
+          == "q1|a1");
+    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == (x47_T - 120000) / 1000);
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == (x47_T - 7000) / 1000);
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// An assistant message arriving AFTER a hard close is staged normally: it
+// starts a new group, the previous turn's text is unchanged, and the removed
+// after-close splice never runs (no info line "arrived after its group
+// closed"). A later soft close builds the new group into a turn whose
+// user_text is empty.
+void x68_test_after_close_stages_new_group(ragger::Embedder& emb) {
+    std::println("  x68_test_after_close_stages_new_group...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x68_stage_aged(db, "user", "q", "guid-x68-after", x47_T - 700000);
+    x68_stage_aged(db, "assistant", "reply", "guid-x68-after", x47_T - 690000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    CHECK(db.close_session_group("guid-x68-after") == 0);   // turn current; rows deleted
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 0);   // hard-closed
+    const std::string snap = x68_turn_snapshot(raw);
+    sqlite3_close(raw);
+    std::vector<std::string> infos;
+    auto saved = Diskerror::Logger::info;
+    Diskerror::Logger::info = [&](const std::string& m) { infos.push_back(m); };
+    x47_stage(db, "assistant", "late reply", "guid-x68-after",
+              x47_T - 500000, x47_T - x68_soft_ms - 20000);
+    Diskerror::Logger::info = saved;
+    bool splice_logged = false;
+    for (const auto& m : infos)
+        if (m.find("arrived after its group closed") != std::string::npos) splice_logged = true;
+    CHECK(!splice_logged);                                  // the splice path is gone
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM messages") == 1);   // staged
+    CHECK(p1_scalar_text(raw, "SELECT role FROM messages") == "assistant");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(x68_turn_snapshot(raw) == snap);                  // previous turn untouched
+    sqlite3_close(raw);
+    // The new group (no user message) builds on the next sweep.
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 2);
+    CHECK(p1_scalar_text(raw, "SELECT IFNULL(user_text,'') FROM turns WHERE turn_id = 2") == "");
+    CHECK(p1_scalar_text(raw, "SELECT assistant_text FROM turns WHERE turn_id = 2") == "late reply");
+    sqlite3_close(raw);
+    cleanup();
+}
+
+// The sweep's ms -> s conversion matches epoch_seconds_from_ms() exactly: a
+// group whose message timestamps are not whole seconds still recognises its
+// own turn, so a second sweep writes nothing.
+void x68_test_subsecond_ms_conversion(ragger::Embedder& emb) {
+    std::println("  x68_test_subsecond_ms_conversion...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t min_ms = x47_T - 660500;   // not a whole second
+    const int64_t max_ms = x47_T - 611250;   // not a whole second
+    x47_stage(db, "user", "q", "guid-x68-ms", min_ms, x47_T - x68_soft_ms - 20000);
+    x47_stage(db, "assistant", "a", "guid-x68-ms", max_ms, x47_T - x68_soft_ms - 20000);
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT started_on FROM turns") == ragger::epoch_seconds_from_ms(min_ms));
+    CHECK(p1_scalar_int(raw, "SELECT created_at FROM turns") == ragger::epoch_seconds_from_ms(max_ms));
+    sqlite3_close(raw);
+    CHECK(db.soft_close_idle_groups(x47_T + 1000) == 0);   // same turn found again
     cleanup();
 }
 
@@ -11225,7 +11405,7 @@ int main() {
     x47_test_two_user_messages(emb);
     x47_test_out_of_order_assistant(emb);
     x47_test_no_assistant_settled(emb);
-    x47_test_idle_close_no_assistant(emb);
+    x47_test_soft_build_no_assistant(emb);
     x47_test_derived_timestamps(emb);
     x47_test_new_user_closes_old_group(emb);
     x47_test_two_sessions_interleaved(emb);
@@ -11233,8 +11413,7 @@ int main() {
     x47_test_tick_twice(emb);
     x47_test_assembly_failure_rolls_back(emb);
 
-    // X48a: turn-boundary close trigger (replaces "settled" in
-    // close_settled_group).
+    // X48a: turn-boundary HARD close trigger (hard_close_group).
     x48a_test_no_assistant_second_user_joins(emb);
     x48a_test_assistant_1s_before_joins(emb);
     x48a_test_assistant_exactly_2s_before_closes(emb);
@@ -11248,7 +11427,6 @@ int main() {
     x48_test_two_rebuilds_stale_2(emb);
     x48_test_rebuild_episode_touch(emb);
     x48_test_rebuild_embedding_queued(emb);
-    x48_test_after_close_splices(emb);
     x48_test_identical_rebuild_no_churn(emb);
 
     // X49: a compaction request closes the session's open group.
@@ -11256,6 +11434,15 @@ int main() {
     x49_test_other_session_untouched(emb);
     x49_test_no_assistant_assembled_empty(emb);
     x49_test_no_staged_messages(emb);
+
+    // X68: soft close (the sweep builds, never deletes) and hard close.
+    x68_test_soft_close_keeps_rows(emb);
+    x68_test_younger_than_window_untouched(emb);
+    x68_test_soft_build_user_only(emb);
+    x68_test_late_message_rebuilds(emb);
+    x68_test_next_user_hard_closes(emb);
+    x68_test_after_close_stages_new_group(emb);
+    x68_test_subsecond_ms_conversion(emb);
 
     // X51: complete-turn intake also writes archive lines.
     x51_test_store_turn_bytes_unchanged(emb);

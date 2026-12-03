@@ -235,6 +235,12 @@ struct Config {
     // modelling the walk-away-and-return rhythm. Supersedes summary_pause_minutes,
     // which is accepted as a deprecated alias when this key is unset.
     int   episode_idle_minutes   = 15;
+    // X68: minutes of silence after which an open turn is BUILT (soft close)
+    // from its staged messages, so summaries and episodes can proceed while
+    // the messages themselves survive until a hard close (next user message,
+    // manual compaction, session end). Keep below episode_idle_minutes — at
+    // config load a value >= it logs one warn line (nothing is changed).
+    int   turn_soft_close_minutes = 10;
 
     // ---- Episode boundary: sliding average-similarity threshold ----
     // Mid-session episode boundaries are detected by comparing the average

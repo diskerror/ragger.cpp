@@ -75,13 +75,13 @@ MessageStoreResult Backend::store_message(const std::string& role,
                                 source_id, created_ms, session_name, name_source);
 }
 
-// X47: settle-timer assembly + idle close (see storage_backend.h).
-int Backend::assemble_settled_groups(int64_t now_ms) {
+// X47/X68: soft-close sweep of idle message groups (see storage_backend.h).
+int Backend::soft_close_idle_groups(int64_t now_ms) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
-    return pImpl->assemble_settled_groups(now_ms);
+    return pImpl->soft_close_idle_groups(now_ms);
 }
 
-// X49: close one session's open group immediately (compaction trigger;
+// X49: hard-close one session's open group immediately (compaction trigger;
 // see storage_backend.h).
 int Backend::close_session_group(const std::string& session_guid) {
     std::lock_guard<std::mutex> lk(pImpl->mu);

@@ -2,6 +2,7 @@
 #include "config_access.h"
 #include "daemon_control.h"
 #include "user_store.h"
+#include "Logger.h"      // Diskerror::Logger::warn seam (X68)
 #include "config_schema.h"
 #include "lang.h"          // kConfigSchema / config_schema() (inline in lang/en.h)
 #include "test_env.h"
@@ -651,6 +652,71 @@ void p9b_test_reload_config_episode_keys() {
     std::println(" OK");
 }
 
+// X68: turn_soft_close_minutes — the soft-close window of the housekeeping
+// sweep. Default 10, a housekeeping/Live schema row, overridable from the
+// settings table and hot-reloaded like its neighbours.
+void x68_soft_close_minutes_default_and_override() {
+    std::print("  x68_soft_close_minutes_default_and_override...\n");
+    CHECK(ragger::default_config().turn_soft_close_minutes == 10);
+
+    const auto* meta = ragger::lang::config_meta("turn_soft_close_minutes");
+    CHECK(meta != nullptr);
+    if (meta) {
+        CHECK(meta->section == std::string_view("housekeeping"));
+        CHECK(meta->type == ragger::lang::CfgType::Integer);
+        CHECK(meta->edit == ragger::lang::CfgEdit::Live);
+        CHECK(meta->default_value == std::string_view("10"));
+    }
+
+    const std::string db = ragger::config().resolved_db_path();
+    ragger::UserStore store(db);
+    store.set_setting("turn_soft_close_minutes", "7");
+    CHECK(ragger::reload_config() == 1);
+    CHECK(ragger::config().turn_soft_close_minutes == 7);
+    CHECK(ragger::reload_config() == 0);          // same rows: no further change
+
+    store.set_setting("turn_soft_close_minutes", "");
+    CHECK(ragger::reload_config() == 1);          // back to the shipped default
+    CHECK(ragger::config().turn_soft_close_minutes == 10);
+    std::println(" OK");
+}
+
+// X68: at config load, a window that is not below episode_idle_minutes logs
+// ONE warn line — and changes neither value (Reid's settings, Reid's call).
+void x68_warn_when_window_not_below_episode_idle() {
+    std::print("  x68_warn_when_window_not_below_episode_idle...\n");
+    const std::string db = ragger::config().resolved_db_path();
+    ragger::UserStore store(db);
+
+    std::vector<std::string> warns;
+    auto saved = Diskerror::Logger::warn;
+    Diskerror::Logger::warn = [&](const std::string& m) { warns.push_back(m); };
+    store.set_setting("turn_soft_close_minutes", "20");   // >= episode_idle_minutes (15)
+    CHECK(ragger::reload_config() == 1);
+    Diskerror::Logger::warn = saved;
+
+    bool logged = false;
+    for (const auto& m : warns)
+        if (m.find("turn_soft_close_minutes") != std::string::npos &&
+            m.find("episode_idle_minutes") != std::string::npos) logged = true;
+    CHECK(logged);
+    CHECK(ragger::config().turn_soft_close_minutes == 20);   // nothing was adjusted
+    CHECK(ragger::config().episode_idle_minutes == 15);
+
+    // A window below the idle gap logs nothing.
+    warns.clear();
+    Diskerror::Logger::warn = [&](const std::string& m) { warns.push_back(m); };
+    store.set_setting("turn_soft_close_minutes", "5");
+    CHECK(ragger::reload_config() == 1);
+    Diskerror::Logger::warn = saved;
+    for (const auto& m : warns)
+        CHECK(m.find("turn_soft_close_minutes") == std::string::npos);
+
+    store.set_setting("turn_soft_close_minutes", "");
+    CHECK(ragger::reload_config() == 1);
+    std::println(" OK");
+}
+
 // X2 (C2): kConfigSchema must have no value-initialized slots. GET /config,
 // MCP get_config and `config get -a` all iterate the schema, so an entry with
 // an empty key or an empty section is served to the dashboard as a blank row.
@@ -694,6 +760,8 @@ int main() {
     x28_episode_prompt_validation();
     x2_schema_no_blank_entries();
     p9b_test_reload_config_episode_keys();
+    x68_soft_close_minutes_default_and_override();
+    x68_warn_when_window_not_below_episode_idle();
     p9a_test_config_snapshots();
     test_catch_up_batch_size_default();
     test_catch_up_batch_size_ignores_nonpositive();

@@ -257,17 +257,18 @@ struct Server::Impl {
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
 
-        // 1. X47: assemble settled message groups into turns, and close
-        //    groups idle for 10 minutes (design §4). Runs before the
-        //    embedding backfill below so a freshly assembled turn is
-        //    embedded on this same tick. Capture must never raise
-        //    (rule 11): the backend guards each group; this wrapper is
-        //    the belt for the sweep itself.
+        // 1. X47/X68: soft-close idle message groups — build each idle
+        //    group's turn and KEEP its staged rows (design:
+        //    messages-and-turn-archive.md, Revision 2026-12-01). The window is
+        //    config's turn_soft_close_minutes. Runs before the embedding
+        //    backfill below so a freshly built turn is embedded on this same
+        //    tick. Capture must never raise (rule 11): the backend guards each
+        //    group; this wrapper is the belt for the sweep itself.
         try {
-            const int assembled = memory.assemble_settled_groups(now_ms);
+            const int assembled = memory.soft_close_idle_groups(now_ms);
             if (assembled > 0) {
                 Diskerror::Logger::info(std::format(
-                    "Housekeeping: assembled {} turn(s) from settled message groups",
+                    "Housekeeping: assembled {} turn(s) from idle message groups",
                     assembled));
             }
         } catch (const std::exception& e) {

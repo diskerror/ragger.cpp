@@ -143,10 +143,9 @@ public:
     /// archived only (archive line with an empty session, no `messages`
     /// row, no session row, no group touched) and the result reports
     /// message_id == 0. Returns {message_id, archived}: message_id is the
-    /// new row's id, or 0 when no message row was written (archive-only or
-    /// the after-close splice path); `archived` is the MessageArchive::
-    /// append() result for this arrival. Throws std::invalid_argument on a
-    /// validation failure.
+    /// new row's id, or 0 when no message row was written (archive-only);
+    /// `archived` is the MessageArchive::append() result for this arrival.
+    /// Throws std::invalid_argument on a validation failure.
     virtual MessageStoreResult store_message(const std::string& role,      // "user" | "assistant"
                                              const std::string& text,
                                              const std::string& session_guid,
@@ -157,44 +156,47 @@ public:
                                              const std::string& session_name = "",
                                              const std::string& name_source  = "") = 0;
 
-    /// X47: assemble settled message groups into turns, and close idle
-    /// ones (design §4). A group is the staged `messages` rows of one
-    /// session_id; it is settled when its newest received_at is older
-    /// than 60 s (hard-coded, as is the 10-minute idle close — no
-    /// settings keys). For each settled group that contains an assistant
-    /// message, write or rewrite the turn in one transaction: user_text
-    /// and assistant_text are the group's messages of each role joined
-    /// with a blank line in created_at order (the assistant side is
-    /// re-joined from ALL of them every time, never appended to),
-    /// started_on = MIN(created_at), created_at = MAX(created_at), both
-    /// converted ms -> s, model_id from the newest assistant message.
-    /// Staged rows are NOT deleted at assembly — they are deleted at
-    /// close, because a rebuild needs the whole message set. A group
-    /// whose newest message is older than 10 minutes closes: assembled
-    /// first (even with no assistant message — empty assistant_text),
-    /// then its staged rows are deleted, in one transaction with the
-    /// assembly. A settled group with no assistant message and under 10
-    /// minutes old is left alone (it is waiting for a reply). A group
-    /// whose session row vanished is logged and left in place. Assembly
-    /// never raises (rule 11): a failure rolls that group's transaction
-    /// back, keeps the staged rows, and the next tick retries — the
-    /// repair is idempotent. Returns the number of turns written or
-    /// rebuilt. Called from the housekeeping tick.
-    virtual int assemble_settled_groups(int64_t now_ms) = 0;
+    /// X47/X68: SOFT-close idle message groups — build their turns, keep the
+    /// messages (design: messages-and-turn-archive.md, Revision 2026-12-01 +
+    /// Addendum 2026-12-01). A group is the staged `messages` rows of one
+    /// session_id. The sweep picks the groups whose newest received_at is older
+    /// than `turn_soft_close_minutes` (a setting, default 10) AND that need a
+    /// build: no turn exists at (session_id, started_on = MIN(created_at) in
+    /// seconds), or that turn's created_at differs from MAX(created_at) in
+    /// seconds. For each, write or rewrite the turn in one transaction:
+    /// user_text and assistant_text are the group's messages of each role
+    /// joined with a blank line in created_at order (the assistant side is
+    /// re-joined from ALL of them every time, never appended to), started_on =
+    /// MIN(created_at), created_at = MAX(created_at), both converted ms -> s,
+    /// model_id from the newest assistant message. A user-only group is built
+    /// too, with empty assistant_text. This NEVER deletes the staged rows —
+    /// building early is what lets summaries and episodes proceed while the
+    /// messages survive until the turn is closed for certain. Only a HARD close
+    /// deletes them: the next user message (store_message's gap rule), a manual
+    /// compaction / the boundary verb (close_session_group), or a session end.
+    /// Known blind spot: an out-of-order message that changes neither MIN nor
+    /// MAX created_at is invisible to the sweep; the hard close re-derives the
+    /// whole turn and fixes it. A group whose session row vanished is logged and
+    /// left in place. Assembly never raises (rule 11): a failure rolls that
+    /// group's transaction back, keeps the staged rows, and the next tick
+    /// retries — the repair is idempotent. Returns the number of turns written
+    /// or rebuilt. Called from the housekeeping tick.
+    virtual int soft_close_idle_groups(int64_t now_ms) = 0;
 
-    /// X49: close ONE session's open group immediately — the compaction
-    /// trigger (design §4). A host asking for compaction has certainly
-    /// finished the turn: this is the only definite end-of-turn signal, and
-    /// it overrides the 60 s settle. Resolve `session_guid` to its session
-    /// row WITHOUT creating one (an unknown session has nothing staged); if
-    /// it exists, assemble its staged `messages` group regardless of age and
-    /// delete the staged rows, in one transaction (the same unit
-    /// assemble_one_group uses). A group with no assistant message assembles
-    /// with empty assistant_text; nothing staged is a no-op. Only this
-    /// session's rows are touched — other sessions are untouched. Returns the
-    /// number of turns written or rebuilt (0 when nothing was staged). May
-    /// throw on a write failure; the caller (build_context) guards it so a
-    /// failed close never fails the compaction (rule 11).
+    /// X49: HARD-close ONE session's open group immediately — the compaction
+    /// trigger (design §4), one of the three hard closes (X68). A host asking
+    /// for compaction has certainly finished the turn: this is the only
+    /// definite end-of-turn signal, and it ignores the idle soft-close window.
+    /// Resolve `session_guid` to its session row WITHOUT creating one (an
+    /// unknown session has nothing staged); if it exists, assemble its staged
+    /// `messages` group regardless of age and delete the staged rows, in one
+    /// transaction (the same unit assemble_one_group uses). A group with no
+    /// assistant message assembles with empty assistant_text; nothing staged is
+    /// a no-op. Only this session's rows are touched — other sessions are
+    /// untouched. Returns the number of turns written or rebuilt (0 when
+    /// nothing was staged). May throw on a write failure; the caller
+    /// (build_context) guards it so a failed close never fails the compaction
+    /// (rule 11).
     virtual int close_session_group(const std::string& session_guid) = 0;
 
     /// All raw turns belonging to a session GUID, oldest first. Empty if the

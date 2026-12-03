@@ -444,6 +444,17 @@ bool update_config(const std::function<bool(Config&)>& fn) {
     return true;
 }
 
+// X68: the soft-close window must sit BELOW the episode idle gap, or episodes
+// close over a turn that was never built. One warn line at config load —
+// neither value is touched (Reid's settings, Reid's call).
+static void warn_soft_close_window(const Config& cfg) {
+    if (cfg.turn_soft_close_minutes >= cfg.episode_idle_minutes)
+        Diskerror::Logger::warn(std::format(
+            "config: turn_soft_close_minutes ({}) is not below episode_idle_minutes ({}); "
+            "episodes may close before their turns are built",
+            cfg.turn_soft_close_minutes, cfg.episode_idle_minutes));
+}
+
 void init_config() {
     std::lock_guard<std::mutex> lock(g_write_mutex);
 
@@ -466,6 +477,7 @@ void init_config() {
     // yet (first run before serve creates it).
     overlay_settings_from_db(cfg, cfg.resolved_db_path());
 
+    warn_soft_close_window(cfg);
     publish_locked(std::move(cfg));
 }
 
@@ -477,6 +489,7 @@ int reload_config() {
     Config fresh = load_default_config();
     fresh.log_file = fresh.resolved_log_file_path();
     overlay_settings_from_db(fresh, fresh.resolved_db_path());
+    warn_soft_close_window(fresh);   // X68: one warn line per load, values untouched
 
     // All edits go to a copy that is published only if something changed
     // (see update_config). `changes` is read after the call.
@@ -576,6 +589,7 @@ int reload_config() {
     RELOAD(housekeeping_interval);
     RELOAD(summary_pause_minutes);
     RELOAD(episode_idle_minutes);
+    RELOAD(turn_soft_close_minutes);
     RELOAD(catch_up_batch_size);
     RELOAD(max_turn_failures);
     RELOAD(capture_turns);
