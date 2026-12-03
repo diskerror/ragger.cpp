@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <map>
 #include <stdexcept>
 #include <string_view>
@@ -378,16 +379,79 @@ nlohmann::json agent_capture_message(RaggerMemory& mem, const nlohmann::json& ar
 
 nlohmann::json agent_build_context(RaggerMemory& mem, const nlohmann::json& args) {
     const std::string session = args.value("session_id", std::string());
-    const auto ctx = build_context(mem, session, args.value("recipe", std::string()));
+
+    // X67: trigger + coverage options, validated HERE so both surfaces
+    // answer identically (HTTP 400 / MCP isError). A value may arrive as
+    // a JSON number (MCP) or a query-parameter string (HTTP GET);
+    // anything else is a malformed argument.
+    ContextOptions opt;
+    if (args.contains("trigger") && !args["trigger"].is_null()) {
+        if (!args["trigger"].is_string())
+            throw std::invalid_argument("trigger must be a string");
+        const std::string t = args["trigger"].get<std::string>();
+        if (t == "inject")                     opt.trigger = ContextTrigger::Inject;
+        else if (t == "compaction_auto")       opt.trigger = ContextTrigger::CompactionAuto;
+        else if (t == "compaction_manual")     opt.trigger = ContextTrigger::CompactionManual;
+        else throw std::invalid_argument("unknown trigger '" + t + "'");
+    }
+    auto present = [&](const char* k) {
+        return args.contains(k) && !args[k].is_null();
+    };
+    auto parse_int = [&](const char* k) -> int {
+        const auto& jv = args[k];
+        if (jv.is_number_integer()) return jv.get<int>();
+        if (jv.is_string()) {
+            const std::string s = jv.get<std::string>();
+            try {
+                size_t pos = 0;
+                const long v = std::stol(s, &pos);
+                if (pos == s.size() && v >= INT_MIN && v <= INT_MAX)
+                    return static_cast<int>(v);
+            } catch (const std::exception&) { /* fall through */ }
+        }
+        throw std::invalid_argument(std::string(k) + " must be an integer");
+    };
+    bool any_compaction_opt = false;
+    if (present("keep_first")) {
+        opt.keep_first = parse_int("keep_first");
+        if (opt.keep_first < 0)
+            throw std::invalid_argument("keep_first must be >= 0");
+        any_compaction_opt = true;
+    }
+    if (present("keep_last")) {
+        opt.keep_last = parse_int("keep_last");
+        if (opt.keep_last < 0)
+            throw std::invalid_argument("keep_last must be >= 0");
+        any_compaction_opt = true;
+    }
+    if (present("budget")) {
+        opt.budget = parse_int("budget");
+        if (*opt.budget <= 0)
+            throw std::invalid_argument("budget must be > 0");
+        any_compaction_opt = true;
+    }
+    if (any_compaction_opt && opt.trigger == ContextTrigger::Inject)
+        throw std::invalid_argument(
+            "keep_first/keep_last/budget apply to compaction triggers only");
+
+    const auto ctx = build_context(mem, session, args.value("recipe", std::string()), opt);
     if (!ctx.enabled)
         return nlohmann::json{{"status", "disabled"}};
     nlohmann::json chunks = nlohmann::json::array();
     for (const auto& c : ctx.chunks)
         chunks.push_back({{"kind", c.kind}, {"text", c.text}, {"timestamp", c.timestamp}});
-    return nlohmann::json{{"status", "ok"},
-                          {"session_id", session},
-                          {"recipe", ctx.recipe_name},
-                          {"chunks", std::move(chunks)}};
+    nlohmann::json out{{"status", "ok"},
+                       {"session_id", session},
+                       {"recipe", ctx.recipe_name},
+                       {"chunks", std::move(chunks)}};
+    // X67: compaction triggers report the trigger and the planner's
+    // fallback removals. The inject response keeps today's exact key set.
+    if (ctx.trigger != ContextTrigger::Inject) {
+        out["trigger"] = context_trigger_name(ctx.trigger);
+        out["dropped_episodes"] = ctx.dropped_episodes;
+        out["truncated"] = ctx.truncated;
+    }
+    return out;
 }
 
 } // namespace ragger

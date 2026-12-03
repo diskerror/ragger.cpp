@@ -376,14 +376,43 @@ struct ContextChunk {
     std::string timestamp;
 };
 
+/// X67: why build_context() is being called. `inject` is the per-turn
+/// pre-inject (today's walk); the compaction triggers build the whole
+/// compacted context band by coverage (X66 planner). Ruling 2026-11-29:
+/// `inject` and `compaction_auto` close nothing; `compaction_manual`
+/// hard-closes the session's open turn first (the X55 boundary verb).
+enum class ContextTrigger { Inject, CompactionAuto, CompactionManual };
+
+/// The JSON/MCP name of a trigger ("inject" | "compaction_auto" |
+/// "compaction_manual").
+const char* context_trigger_name(ContextTrigger t);
+
+/// X67: options for build_context(). Default-constructed = today's
+/// behaviour (inject walk). keep_first/keep_last count the session's
+/// oldest/newest TURNS the host keeps verbatim — they count toward the
+/// recipe's raw rungs. budget overrides the recipe's max_tokens ceiling
+/// (tokens). The keep_*/budget fields apply to compaction triggers only.
+struct ContextOptions {
+    ContextTrigger trigger     = ContextTrigger::Inject;
+    int            keep_first  = 0;
+    int            keep_last   = 0;
+    std::optional<int> budget;
+};
+
 /// Result of build_context(). `enabled` is false when the read side is off
 /// (config [server] build_context, which requires capture_turns). When
 /// enabled, `chunks` carries the recipe-assembled payload (oldest first);
 /// `recipe_name` reports which recipe was applied (default or caller-named).
+/// `trigger` echoes the request's trigger; `dropped_episodes` /
+/// `truncated` report the coverage planner's fallback removals (X66/X67)
+/// and are surfaced on compaction triggers only.
 struct SessionContext {
     bool                       enabled;
     std::string                recipe_name;
     std::vector<ContextChunk>  chunks;
+    ContextTrigger             trigger = ContextTrigger::Inject;
+    int                        dropped_episodes = 0;
+    bool                       truncated = false;
 };
 
 /// Shared entry point behind the `build_context` MCP tool and HTTP
@@ -393,11 +422,24 @@ struct SessionContext {
 /// pop turns chronologically; episode / decision / general_search pull
 /// recent rows). max_tokens is enforced as a ceiling.
 ///
+/// X67: `opt.trigger` selects the path. Inject = the walk above.
+/// CompactionAuto / CompactionManual = the coverage path: the recipe's
+/// `turns` / `turn_summaries` / `episodes` layers become coverage rungs
+/// for the X66 planner (plan_coverage), `knowledge` rows are emitted
+/// first, every other kind is ignored with one warn line. CompactionManual
+/// first runs the X55 session-boundary close (hard close of the open turn)
+/// before reading any rows. A compaction trigger with a `role: add` recipe
+/// throws std::invalid_argument.
+///
 /// No-op (enabled=false) unless BOTH capture_turns and build_context are
 /// on. `recipe_name` empty falls back to `[server] default_recipe`. If
-/// that recipe doesn't exist, the first built-in is used.
+/// that recipe doesn't exist, the first built-in is used. On compaction
+/// triggers an empty `recipe_name` resolves to a cached recipe named
+/// `compaction`, else builtin_compaction_recipe(); an unknown explicit
+/// name throws std::invalid_argument.
 SessionContext build_context(RaggerMemory& memory,
                              const std::string& session_id,
-                             const std::string& recipe_name = "");
+                             const std::string& recipe_name = "",
+                             const ContextOptions& opt = {});
 
 } // namespace ragger

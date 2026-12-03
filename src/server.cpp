@@ -738,13 +738,19 @@ struct Server::Impl {
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/session/boundary", "200"));
     }
 
-    // GET /session/<guid>[?recipe=name]: assemble a recipe-shaped context payload.
+    // GET /session/<guid>[?recipe=name][&trigger=…][&keep_first=N]
+    // [&keep_last=N][&budget=N]: assemble a recipe-shaped context payload.
     // LR S72 (R4): verb body moved to agent_build_context (agent_api.h);
     // the handler only maps path + query onto the shared args object (D21).
+    // X67: the four compaction options arrive as query strings;
+    // agent_build_context validates them (malformed integer or unknown
+    // trigger -> 400 via the guarded wrapper).
     void handle_session(const UserInfo& /*user*/, const httplib::Request& req,
                         httplib::Response& res) {
         json args{{"session_id", std::string(req.matches[1])},
                   {"recipe", req.get_param_value("recipe")}};
+        for (const char* k : {"trigger", "keep_first", "keep_last", "budget"})
+            if (req.has_param(k)) args[k] = req.get_param_value(k);
         respond_json(res, agent_build_context(memory, args));
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "GET", "/session", "200"));
     }

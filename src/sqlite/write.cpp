@@ -2555,6 +2555,57 @@ static std::string tags_from_metadata(const json& metadata) {
         return out;
     }
 
+    // X67: the coverage path's turn read — one row per turn of the
+    // session in POSITION order (position 1 = oldest), the same ordering
+    // key turns_by_session_desc uses (§1b-1: COALESCE(started_on,
+    // created_at), never created_at alone). The summary rides along via
+    // LEFT JOIN: ''-text marker rows (poison-abandon) count as "no
+    // summary" and take their episode_id with them (a stale summary is
+    // still a summary). Orphan turn summaries (turn_id IS NULL) have no
+    // position and never appear.
+    std::vector<Backend::CoverageTurnRow> Backend::Impl::coverage_turns(
+            const std::string& session_guid) {
+        std::vector<CoverageTurnRow> out;
+        if (session_guid.empty()) return out;
+        Stmt s(db,
+            "SELECT t.turn_id, t.user_text, t.assistant_text, "
+            "       datetime(COALESCE(t.started_on, t.created_at),'unixepoch','localtime'), "
+            "       COALESCE(ts.text, ''), COALESCE(ts.episode_id, 0) "
+            "FROM turns t "
+            "JOIN sessions ss ON t.session_id = ss.session_id "
+            "LEFT JOIN turn_summaries ts "
+            "       ON ts.turn_id = t.turn_id AND ts.text IS NOT NULL AND ts.text <> '' "
+            "WHERE ss.guid = ? "
+            "ORDER BY COALESCE(t.started_on, t.created_at) ASC, t.turn_id ASC");
+        s.bind(1, session_guid);
+        while (s.step()) {
+            out.push_back({s.column_int(0), s.column_text(1), s.column_text(2),
+                           s.column_text(3), s.column_text(4), s.column_int(5)});
+        }
+        return out;
+    }
+
+    // X67: the coverage path's episode read — the session's episodes
+    // with their text and display span_end (same rendering as
+    // episodes_by_session_desc). Empty-text rows are skipped.
+    std::vector<Backend::CoverageEpisodeRow> Backend::Impl::coverage_episodes(
+            const std::string& session_guid) {
+        std::vector<CoverageEpisodeRow> out;
+        if (session_guid.empty()) return out;
+        Stmt s(db,
+            "SELECT e.episode_id, e.text, "
+            "       datetime(e.span_end,'unixepoch','localtime') "
+            "FROM episodes e "
+            "JOIN sessions ss ON e.session_id = ss.session_id "
+            "WHERE ss.guid = ? AND e.text != '' "
+            "ORDER BY e.episode_id ASC");
+        s.bind(1, session_guid);
+        while (s.step()) {
+            out.push_back({s.column_int(0), s.column_text(1), s.column_text(2)});
+        }
+        return out;
+    }
+
 
 
     // Exact-match existence check for import idempotency: same text +

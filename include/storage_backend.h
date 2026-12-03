@@ -691,6 +691,43 @@ public:
     virtual std::vector<SummaryRecord> episodes_by_session_desc(
         const std::string& session_guid, int limit = 0) = 0;
 
+    /// X67: one turn as the coverage planner (X66) sees it, in position
+    /// order — the same order `turns_by_session_desc` uses, oldest first
+    /// (position 1 = oldest): ORDER BY COALESCE(started_on, created_at),
+    /// turn_id. `timestamp` is the display timestamp (local
+    /// datetime(COALESCE(started_on, created_at)), the X40 format).
+    /// `summary_text` is the turn's turn_summaries.text — empty when the
+    /// turn has no summary (no row, or the '' poison-abandon marker).
+    /// `episode_id` is that summary's episodes row id, 0 when the turn is
+    /// in no episode or has no summary. Orphan turn summaries
+    /// (turn_id IS NULL) have no position and never appear here.
+    struct CoverageTurnRow {
+        int         turn_id;
+        std::string user_text;
+        std::string assistant_text;
+        std::string timestamp;
+        std::string summary_text;
+        int         episode_id;
+    };
+
+    /// X67: one of the session's episodes for the coverage planner.
+    /// `timestamp` is the display span_end (same rendering as
+    /// episodes_by_session_desc). Empty-text rows are skipped.
+    struct CoverageEpisodeRow {
+        int         episode_id;
+        std::string text;
+        std::string timestamp;
+    };
+
+    /// X67: the coverage path's turn read (see CoverageTurnRow). Empty
+    /// when the session is unknown.
+    virtual std::vector<CoverageTurnRow> coverage_turns(
+        const std::string& session_guid) = 0;
+
+    /// X67: the coverage path's episode read (see CoverageEpisodeRow).
+    virtual std::vector<CoverageEpisodeRow> coverage_episodes(
+        const std::string& session_guid) = 0;
+
     // PHASE8: update_text is gone — text is never rewritten in place;
     // corrections go through store_knowledge with supersedes, or
     // agent_update for status/tag changes.

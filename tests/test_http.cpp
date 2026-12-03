@@ -829,6 +829,77 @@ void t_write_verbs_parity_s72(HttpFixture& fx) {
     std::println(" OK");
 }
 
+// X67: the four compaction options are validated at the shared verb
+// (agent_build_context), so HTTP and MCP answer with the same message —
+// 400 "ERROR: <msg>" over HTTP, isError "<msg>" over MCP. The happy
+// compaction response carries trigger / dropped_episodes / truncated;
+// the inject response does not.
+void x67_build_context_validation(HttpFixture& fx) {
+    std::println("  x67_build_context_validation...");
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    fx.mem->store_turn("x67 http q1", "x67 http a1", "", false, "x67-http-sess");
+    fx.mem->store_turn("x67 http q2", "x67 http a2", "", false, "x67-http-sess");
+
+    auto mcp_err = [&](const json& args) {
+        auto r = ragger::mcp_tool_call(*fx.mem, {{"name", "build_context"},
+                                                 {"arguments", args}});
+        CHECK(r.value("isError", false));
+        return r["content"][0]["text"].get<std::string>();
+    };
+    auto bad = [&](const std::string& qs, const json& mcp_args,
+                   const std::string& want) {
+        auto r = fx.client.get(fx.url("/session/x67-http-sess" + qs), fx.auth());
+        CHECK(r.status == 400);
+        CHECK(r.body == "ERROR: " + want);
+        CHECK(mcp_err(mcp_args) == want);
+    };
+    bad("?trigger=bogus", {{"session_id", "x67-http-sess"}, {"trigger", "bogus"}},
+        "unknown trigger 'bogus'");
+    bad("?keep_first=-1", {{"session_id", "x67-http-sess"}, {"keep_first", -1}},
+        "keep_first must be >= 0");
+    bad("?budget=0", {{"session_id", "x67-http-sess"}, {"budget", 0}},
+        "budget must be > 0");
+    bad("?keep_first=abc", {{"session_id", "x67-http-sess"}, {"keep_first", "abc"}},
+        "keep_first must be an integer");
+    bad("?keep_first=2", {{"session_id", "x67-http-sess"}, {"keep_first", 2}},
+        "keep_first/keep_last/budget apply to compaction triggers only");
+    bad("?trigger=inject&budget=500",
+        {{"session_id", "x67-http-sess"}, {"trigger", "inject"}, {"budget", 500}},
+        "keep_first/keep_last/budget apply to compaction triggers only");
+
+    // Happy compaction path (HTTP and MCP agree).
+    auto r = fx.client.get(fx.url("/session/x67-http-sess?trigger=compaction_auto"),
+                           fx.auth());
+    CHECK(r.status == 200);
+    const auto hj = json::parse(r.body);
+    CHECK(hj["status"] == "ok");
+    CHECK(hj["trigger"] == "compaction_auto");
+    CHECK(hj["recipe"] == "compaction");
+    CHECK(hj["dropped_episodes"] == 0);
+    CHECK(hj["truncated"] == false);
+    const auto [berr, btext] = [&] {
+        auto m = ragger::mcp_tool_call(*fx.mem, {{"name", "build_context"},
+            {"arguments", {{"session_id", "x67-http-sess"},
+                           {"trigger", "compaction_auto"}}}});
+        return std::make_pair(m.value("isError", false),
+                              m["content"][0]["text"].get<std::string>());
+    }();
+    CHECK(!berr);
+    CHECK(json::parse(btext) == hj);
+
+    // The inject response keeps today's key set — no trigger/coverage keys.
+    auto ri = fx.client.get(fx.url("/session/x67-http-sess"), fx.auth());
+    CHECK(ri.status == 200);
+    const auto ij = json::parse(ri.body);
+    CHECK(ij["status"] == "ok");
+    CHECK(!ij.contains("trigger"));
+    CHECK(!ij.contains("dropped_episodes"));
+    CHECK(!ij.contains("truncated"));
+
+    (void)ragger::set_config_persisted("build_context", "");   // restore default
+    std::println(" OK");
+}
+
 // An unrouted path is a 404, not a 500 or an auth failure.
 void t_unknown_route(HttpFixture& fx) {
     std::println("  t_unknown_route...");
@@ -1240,6 +1311,7 @@ int main() {
     t_store_http_mcp_parity(fx);
     t_read_verbs_parity_s71(fx);
     t_write_verbs_parity_s72(fx);
+    x67_build_context_validation(fx);
     t_unknown_route(fx);
     t_delete_routes_gone(fx);
     t_user_token_route_gone(fx);

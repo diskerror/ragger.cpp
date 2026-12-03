@@ -13,11 +13,14 @@
 #include <sqlite3.h>
 
 #include <ctime>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <print>
+#include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 using ragger::LayerKind;
@@ -915,6 +918,350 @@ void x65_compaction_builtin_matches_file() {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X67 — build_context triggers + the coverage path.
+//
+// Shared fixture: session "x67-sess" with 8 turns at hours 1..8 on
+// 2026-10-01 (so the rendered timestamps are "2026-10-01 0N:00:00"),
+// turn summaries for turns 1..6 ("x67 sN"), ONE stored episode over
+// turns 1..4 (episode_id recorded on those summaries), one knowledge
+// note in this session and one in another session.
+// -----------------------------------------------------------------------
+
+static const char* kX67Guid = "x67-sess";
+
+static std::vector<int> x67_seed(ragger::RaggerMemory& mem, const std::string& db_path,
+                                 const std::string& guid = kX67Guid) {
+    const auto ids = x40_seed(mem, guid, 1, 8, false);
+    for (int i = 0; i < 6; ++i)
+        CHECK(mem.backend()->finalize_turn_summary(
+            ids[i], "x67 s" + std::to_string(i + 1), "summarizer-model"));
+    x40_close_episode(mem, db_path, guid, "x67 episode one",
+                      {ids[0], ids[1], ids[2], ids[3]},
+                      "2026-10-01 01:00:00", "2026-10-01 04:00:00");
+    CHECK(mem.store_note("x67 note this session", "", "2026-10-01 00:30:00", "", guid) > 0);
+    CHECK(mem.store_note("x67 note other session", "", "2026-10-01 00:30:00", "", "x67-other") > 0);
+    return ids;
+}
+
+// Write the x67 recipe files alongside the x40/x65 ones, BEFORE the
+// first build_context() call in this process. natural_fading.json makes
+// the default-recipe resolution deterministic (the recipes dir is
+// non-empty, so builtin_recipes() is not the fallback and
+// directory-iteration order would decide `recipes.front()`).
+static void x67_write_recipes() {
+    std::error_code ec;
+    const std::string rdir = ragger::config().resolved_recipes_dir();
+    std::filesystem::create_directories(rdir, ec);
+    auto w = [&](const char* file, const char* body) {
+        std::ofstream f(std::string(rdir) + "/" + file);
+        f << body;
+    };
+    w("natural_fading.json", kNaturalFadingJson);
+    w("x67_rungs.json",
+      R"({"name":"x67_rungs","layers":[{"kind":"turns","limit":2},)"
+      R"({"kind":"turn_summaries","limit":2},{"kind":"episodes"}]})");
+    w("x67_addrole.json",
+      R"({"name":"x67_addrole","role":"add","layers":[{"kind":"turns","limit":1}]})");
+    w("x67_race.json",
+      R"({"name":"x67_race","layers":[{"kind":"turns","limit":1}]})");
+}
+
+// Raw COUNT(*) probe on the scratch DB (test-local; the binary already
+// links sqlite3 for x40_summary_id).
+static long long x67_count(const std::string& db_path, const char* sql) {
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(db_path.c_str(), &raw) == SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    CHECK(sqlite3_prepare_v2(raw, sql, -1, &st, nullptr) == SQLITE_OK);
+    long long v = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(raw);
+    return v;
+}
+
+// X67: compaction_auto over the fixture with the built-in compaction
+// recipe and keep 0/0.
+//
+// Derivation (X66 rules; N=8, keep_first=keep_last=0, budget = recipe
+// max_tokens 8000 — the fixture texts are tiny, no shrink):
+//   rungs (recipe order): Raw target 4 min 2 (newest), Summary target 6
+//   min 2 (newest), Episode, Raw target 2 min 1 (oldest).
+//   1. Host: none.
+//   2. Newest end: cursor=8, credit=0. Raw(4): used=0, n=4 -> positions
+//      8,7,6,5 labelled Raw. Summary(6): n=6, labelled downward from
+//      cursor=4 -> 4,3,2,1 Summary (stops at position 0).
+//   3. Oldest end: Raw(2): cursor=1 is already labelled -> 0 claimed.
+//   4. Middle = empty -> the stored episode {1..4} is NOT whole (its
+//      members are Summary-labelled), so no Episode unit here; the
+//      episode chunk (text = the episode's text) is pinned instead by
+//      x67_rung_order_reread, whose ladder leaves {1..4} in the middle.
+//   5. Fallback: Summary-labelled 1..4 all have summaries -> stay.
+//   Units: s1 s2 s3 s4 r5 r6 r7 r8. Knowledge first: only THIS session's
+//   note (scope forced to the session; the other session's note is out).
+void x67_compaction_auto_coverage(const std::string& db_path) {
+    std::print("  x67_compaction_auto_coverage...");
+    ragger::RaggerMemory mem(db_path);
+    x67_seed(mem, db_path);
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionAuto;
+    const auto ctx = ragger::build_context(mem, kX67Guid, "", opt);
+    CHECK(ctx.enabled);
+    CHECK(ctx.recipe_name == "compaction");   // built-in fallback
+    struct Exp { const char* kind; const char* text; const char* ts; };
+    static const Exp exp[] = {
+        {"knowledge",     "x67 note this session", "2026-10-01 00:30:00"},
+        {"turn_summary",  "x67 s1", "2026-10-01 01:00:00"},
+        {"turn_summary",  "x67 s2", "2026-10-01 02:00:00"},
+        {"turn_summary",  "x67 s3", "2026-10-01 03:00:00"},
+        {"turn_summary",  "x67 s4", "2026-10-01 04:00:00"},
+        {"raw_turn",      "User: x67-sess t5\n\nAssistant: ans x67-sess t5",
+                          "2026-10-01 05:00:00"},
+        {"raw_turn",      "User: x67-sess t6\n\nAssistant: ans x67-sess t6",
+                          "2026-10-01 06:00:00"},
+        {"raw_turn",      "User: x67-sess t7\n\nAssistant: ans x67-sess t7",
+                          "2026-10-01 07:00:00"},
+        {"raw_turn",      "User: x67-sess t8\n\nAssistant: ans x67-sess t8",
+                          "2026-10-01 08:00:00"},
+    };
+    CHECK(ctx.chunks.size() == std::size(exp));
+    for (size_t i = 0; i < ctx.chunks.size() && i < std::size(exp); ++i) {
+        CHECK(ctx.chunks[i].kind == exp[i].kind);
+        CHECK(ctx.chunks[i].text == exp[i].text);
+        CHECK(ctx.chunks[i].timestamp == exp[i].ts);
+    }
+    CHECK(ctx.dropped_episodes == 0);
+    CHECK(!ctx.truncated);
+    std::println(" OK");
+}
+
+// X67: the same with keep_last = 4 -> the newest 4 turns are Host
+// positions: emitted nothing for them (the host keeps them verbatim;
+// they count toward the raw rung). Units: s1 s2 s3 s4 only.
+void x67_compaction_keep_last(const std::string& db_path) {
+    std::print("  x67_compaction_keep_last...");
+    ragger::RaggerMemory mem(db_path);
+    x67_seed(mem, db_path);
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionAuto;
+    opt.keep_last = 4;
+    const auto ctx = ragger::build_context(mem, kX67Guid, "", opt);
+    CHECK(ctx.enabled);
+    CHECK(ctx.chunks.size() == 5);   // knowledge + s1..s4
+    static const char* kWant[] = {"2026-10-01 00:30:00", "2026-10-01 01:00:00",
+                                  "2026-10-01 02:00:00", "2026-10-01 03:00:00",
+                                  "2026-10-01 04:00:00"};
+    for (size_t i = 0; i < ctx.chunks.size() && i < 5; ++i)
+        CHECK(ctx.chunks[i].timestamp == kWant[i]);
+    // The newest 4 turns are absent entirely.
+    for (const auto& c : ctx.chunks) {
+        CHECK(c.timestamp != "2026-10-01 05:00:00");
+        CHECK(c.timestamp != "2026-10-01 06:00:00");
+        CHECK(c.timestamp != "2026-10-01 07:00:00");
+        CHECK(c.timestamp != "2026-10-01 08:00:00");
+    }
+    std::println(" OK");
+}
+
+// X67: a recipe file whose RUNG ORDER changed is picked up without a
+// restart (X65 cache) and changes the result.
+//   vA [turns 2, turn_summaries 2, episodes]: Raw labels 8,7; Summary
+//      labels 6,5; middle 1..4 -> episode {1..4} whole -> units
+//      e1-4 s5 s6 r7 r8 (the episode chunk carries the episode's text).
+//   vB [turn_summaries 2, turns 2, episodes]: Summary labels 8,7 (no
+//      summaries there -> fallback Raw); Raw labels 6,5; middle 1..4 ->
+//      units e1-4 r5 r6 r7 r8. The result differs at positions 5,6.
+void x67_rung_order_reread(const std::string& db_path) {
+    std::print("  x67_rung_order_reread...");
+    ragger::RaggerMemory mem(db_path);
+    x67_seed(mem, db_path);
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionAuto;
+    const std::string file =
+        ragger::config().resolved_recipes_dir() + "/x67_rungs.json";
+
+    const auto a = ragger::build_context(mem, kX67Guid, "x67_rungs", opt);
+    CHECK(a.enabled);
+    CHECK(a.chunks.size() == 5);
+    CHECK(a.chunks.size() == 5 && a.chunks[0].kind == "episode");
+    CHECK(a.chunks.size() == 5 && a.chunks[0].text == "x67 episode one");
+    CHECK(a.chunks.size() == 5 && a.chunks[0].timestamp == "2026-10-01 04:00:00");
+    CHECK(a.chunks.size() == 5 && a.chunks[1].kind == "turn_summary" &&
+          a.chunks[1].timestamp == "2026-10-01 05:00:00");
+    CHECK(a.chunks.size() == 5 && a.chunks[2].kind == "turn_summary" &&
+          a.chunks[2].timestamp == "2026-10-01 06:00:00");
+    CHECK(a.chunks.size() == 5 && a.chunks[3].kind == "raw_turn" &&
+          a.chunks[4].kind == "raw_turn");
+
+    // Rewrite with the rung order swapped; bump last_write_time
+    // explicitly (no mtime-granularity dependence, as in x65_recipe_reread).
+    {
+        std::ofstream f(file);
+        f << R"({"name":"x67_rungs","description":"swapped","layers":[)"
+          R"({"kind":"turn_summaries","limit":2},{"kind":"turns","limit":2},)"
+          R"({"kind":"episodes"}]})";
+    }
+    std::error_code ec;
+    const auto ft = std::filesystem::last_write_time(file, ec);
+    CHECK(!ec);
+    std::filesystem::last_write_time(file, ft + std::chrono::seconds(1), ec);
+    CHECK(!ec);
+
+    const auto b = ragger::build_context(mem, kX67Guid, "x67_rungs", opt);
+    CHECK(b.enabled);
+    CHECK(b.chunks.size() == 5);
+    CHECK(b.chunks.size() == 5 && b.chunks[0].kind == "episode" &&
+          b.chunks[0].text == "x67 episode one");
+    // Positions 5,6 are raw now (the swapped Summary rung landed on the
+    // summary-less newest turns and fell back).
+    CHECK(b.chunks.size() == 5 && b.chunks[1].kind == "raw_turn" &&
+          b.chunks[1].timestamp == "2026-10-01 05:00:00");
+    CHECK(b.chunks.size() == 5 && b.chunks[2].kind == "raw_turn" &&
+          b.chunks[2].timestamp == "2026-10-01 06:00:00");
+    std::println(" OK");
+}
+
+// X67 closing: a staged group (no turn yet) survives `inject` and
+// `compaction_auto` untouched; `compaction_manual` runs the X55 boundary
+// close — the group is assembled into a turn and its staged rows deleted.
+void x67_staged_messages_triggers(const std::string& db_path) {
+    std::print("  x67_staged_messages_triggers...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string g = "x67-staged";
+    mem.store_message("user", "x67 staged q", g);
+    mem.store_message("assistant", "x67 staged a", g);
+
+    ragger::ContextOptions inj;   // default = Inject
+    (void)ragger::build_context(mem, g, "x40_skip_turns", inj);
+    CHECK(x67_count(db_path, "SELECT COUNT(*) FROM messages") == 2);
+    CHECK(x67_count(db_path, "SELECT COUNT(*) FROM turns") == 0);
+
+    ragger::ContextOptions autopt;
+    autopt.trigger = ragger::ContextTrigger::CompactionAuto;
+    (void)ragger::build_context(mem, g, "", autopt);
+    CHECK(x67_count(db_path, "SELECT COUNT(*) FROM messages") == 2);
+    CHECK(x67_count(db_path, "SELECT COUNT(*) FROM turns") == 0);
+
+    ragger::ContextOptions man;
+    man.trigger = ragger::ContextTrigger::CompactionManual;
+    const auto ctx = ragger::build_context(mem, g, "", man);
+    CHECK(ctx.enabled);
+    CHECK(x67_count(db_path, "SELECT COUNT(*) FROM turns") == 1);
+    CHECK(x67_count(db_path, "SELECT COUNT(*) FROM messages") == 0);
+    std::println(" OK");
+}
+
+// X67: a `role: add` recipe with a compaction trigger is rejected, and so
+// is an unknown explicit recipe name (std::invalid_argument -> HTTP 400 /
+// MCP isError at both surfaces; see test_http x67_build_context_validation).
+void x67_role_add_and_unknown_recipe(const std::string& db_path) {
+    std::print("  x67_role_add_and_unknown_recipe...");
+    ragger::RaggerMemory mem(db_path);
+    x67_seed(mem, db_path);
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionAuto;
+    bool threw = false;
+    try {
+        (void)ragger::build_context(mem, kX67Guid, "x67_addrole", opt);
+    } catch (const std::invalid_argument& e) {
+        threw = true;
+        CHECK(std::string(e.what()) ==
+              "recipe 'x67_addrole' has role add; compaction needs a replace recipe");
+    }
+    CHECK(threw);
+    threw = false;
+    try {
+        (void)ragger::build_context(mem, kX67Guid, "x67_no_such_recipe", opt);
+    } catch (const std::invalid_argument& e) {
+        threw = true;
+        CHECK(std::string(e.what()) == "unknown recipe 'x67_no_such_recipe'");
+    }
+    CHECK(threw);
+    // The same recipe name is fine on the inject path (role is a
+    // compaction-path rule only).
+    const auto inj = ragger::build_context(mem, kX67Guid, "x67_addrole");
+    CHECK(inj.enabled);
+    std::println(" OK");
+}
+
+// X67 (4b smoke test): one thread builds contexts in a loop while another
+// rewrites a recipe file (bumping its last_write_time) 50 times, forcing
+// cache reloads. No crash, every call returns. A race test cannot prove
+// absence (the suite runs without a sanitizer — see step report); it is a
+// smoke test for the shared_ptr snapshot.
+void x67_cache_race(const std::string& db_path) {
+    std::print("  x67_cache_race...");
+    ragger::RaggerMemory mem(db_path);
+    x67_seed(mem, db_path);
+    const std::string file =
+        ragger::config().resolved_recipes_dir() + "/x67_race.json";
+    std::atomic<bool> done{false};
+    std::thread writer([&file, &done] {
+        for (int i = 0; i < 50; ++i) {
+            {
+                std::ofstream f(file);
+                f << R"({"name":"x67_race","layers":[{"kind":"turns","limit":)"
+                  << (1 + i % 3) << R"(},{"kind":"turns","limit":)"
+                  << (i % 2) << "}]}";
+            }
+            std::error_code ec;
+            const auto ft = std::filesystem::last_write_time(file, ec);
+            if (!ec) std::filesystem::last_write_time(file, ft + std::chrono::seconds(1), ec);
+        }
+        done = true;
+    });
+    int calls = 0;
+    for (; calls < 200; ++calls) {
+        const auto ctx = ragger::build_context(mem, kX67Guid, "x67_race");
+        CHECK(ctx.enabled);
+    }
+    writer.join();
+    CHECK(done.load());
+    CHECK(calls == 200);
+    std::println(" OK");
+}
+
+// X67 pin (rule 12 — "build_context() closing on every call" is
+// superseded; the inject path must stay byte-identical): inject with
+// today's default recipe over the x67 fixture. The expected sequence
+// below was captured from the PRE-X67 code (run of
+// x67_inject_output_unchanged at base 2d685a6, see step report) and is
+// asserted verbatim — kinds, texts and timestamps, in order.
+void x67_inject_output_unchanged(const std::string& db_path) {
+    std::print("  x67_inject_output_unchanged...");
+    CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
+    CHECK(ragger::set_config_persisted("build_context", "true").has_value());
+    ragger::RaggerMemory mem(db_path);
+    x67_seed(mem, db_path);
+    const auto ctx = ragger::build_context(mem, kX67Guid, "");
+    CHECK(ctx.enabled);
+    struct Exp { const char* kind; const char* text; const char* ts; };
+    static const Exp exp[] = {
+        // general_search block first (best-first block lands at the head
+        // of the reversed output — today's behaviour, pinned as-is). The
+        // asking session's own note is excluded from the relevance pass.
+        {"general_search",  "x67 note other session", "2026-10-01 00:30:00"},
+        {"episode",         "x67 episode one",        "2026-10-01 04:00:00"},
+        {"turn_summary",    "x67 s2",                 "2026-10-01 02:00:00"},
+        {"turn_summary",    "x67 s3",                 "2026-10-01 03:00:00"},
+        {"turn_summary",    "x67 s4",                 "2026-10-01 04:00:00"},
+        {"turn_summary",    "x67 s5",                 "2026-10-01 05:00:00"},
+        {"turn_summary",    "x67 s6",                 "2026-10-01 06:00:00"},
+        {"raw_turn",        "User: x67-sess t7\n\nAssistant: ans x67-sess t7",
+                            "2026-10-01 07:00:00"},
+        {"raw_turn",        "User: x67-sess t8\n\nAssistant: ans x67-sess t8",
+                            "2026-10-01 08:00:00"},
+    };
+    CHECK(ctx.chunks.size() == std::size(exp));
+    for (size_t i = 0; i < ctx.chunks.size() && i < std::size(exp); ++i) {
+        CHECK(ctx.chunks[i].kind == exp[i].kind);
+        CHECK(ctx.chunks[i].text == exp[i].text);
+        CHECK(ctx.chunks[i].timestamp == exp[i].ts);
+    }
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("x35_recipe");
     std::println("test_recipe:");
@@ -923,6 +1270,7 @@ int main() {
     // cache also re-reads when the directory contents change).
     x40_write_recipes();
     x65_write_recipes();
+    x67_write_recipes();
     x35_builtins_parse_unchanged();
     x35_legacy_count_alias();
     x35_layer_defaults();
@@ -954,6 +1302,13 @@ int main() {
         x40_boundary_ladder_queued_close(env.base() + "/x40_ladder.db");
         x65_search_skip_ignored(env.base() + "/x65_search.db");
         x65_recipe_reread(env.base() + "/x65_reread.db");
+        x67_inject_output_unchanged(env.base() + "/x67_inject_pin.db");
+        x67_compaction_auto_coverage(env.base() + "/x67_cov.db");
+        x67_compaction_keep_last(env.base() + "/x67_keep_last.db");
+        x67_rung_order_reread(env.base() + "/x67_rungs.db");
+        x67_staged_messages_triggers(env.base() + "/x67_staged.db");
+        x67_role_add_and_unknown_recipe(env.base() + "/x67_roleadd.db");
+        x67_cache_race(env.base() + "/x67_race.db");
     } else {
         std::println("  x38_documents_layer_e2e: SKIPPED (no model)");
     }

@@ -1,13 +1,34 @@
 {
-  "description": "Assemble a session's context as recipe-shaped chunks (oldest first). The default recipe walks back from the latest prompt: a few raw turns, then turn summaries, then recent episodes, then pertinent knowledge.",
+  "description": "Assemble a session's context as recipe-shaped chunks (oldest first). Two modes: trigger 'inject' (default) walks back from the latest prompt with the session recipe (a few raw turns, then turn summaries, episodes, knowledge); trigger 'compaction_auto'/'compaction_manual' builds the whole compacted context band by coverage with the compaction recipe ladder (knowledge first, then the opening turns raw, closed episodes in the middle, turn summaries approaching now, the newest turns raw). keep_first/keep_last/budget apply to compaction triggers only.",
   "inputSchema": {
     "properties": {
+      "budget": {
+        "description": "Token ceiling for a compaction trigger (tokens, > 0). Default: the recipe's max_tokens.",
+        "type": "integer"
+      },
+      "keep_first": {
+        "description": "Number of the session's oldest TURNS the host keeps verbatim; they count toward the recipe's raw rungs; 0/0 = Ragger returns the whole compacted context. Compaction triggers only.",
+        "type": "integer"
+      },
+      "keep_last": {
+        "description": "Number of the session's newest TURNS the host keeps verbatim; they count toward the recipe's raw rungs; 0/0 = Ragger returns the whole compacted context. Compaction triggers only.",
+        "type": "integer"
+      },
       "recipe": {
-        "description": "Optional recipe name (e.g. natural_fading, raw_only). Defaults to the server's default_recipe.",
+        "description": "Optional recipe name (e.g. natural_fading, raw_only). Defaults to the server's default_recipe; on compaction triggers, to the recipe named 'compaction' (built-in if absent).",
         "type": "string"
       },
       "session_id": {
         "description": "Conversation/session GUID to build context from.",
+        "type": "string"
+      },
+      "trigger": {
+        "description": "Why the context is built: 'inject' (default — per-turn pre-inject; closes nothing), 'compaction_auto' (the host's size/cache trigger; closes nothing), 'compaction_manual' (user asked — hard-closes the session's open turn first).",
+        "enum": [
+          "inject",
+          "compaction_auto",
+          "compaction_manual"
+        ],
         "type": "string"
       }
     },

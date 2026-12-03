@@ -372,6 +372,18 @@ Backend::episodes_by_session_desc(
     return pImpl->episodes_by_session_desc(session_guid, limit);
 }
 
+std::vector<Backend::CoverageTurnRow>
+Backend::coverage_turns(const std::string& session_guid) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->coverage_turns(session_guid);
+}
+
+std::vector<Backend::CoverageEpisodeRow>
+Backend::coverage_episodes(const std::string& session_guid) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->coverage_episodes(session_guid);
+}
+
 // PHASE8: update_text forwarder is gone (text is never rewritten in place).
 
 SearchResponse Backend::search(const std::string& query, int limit,

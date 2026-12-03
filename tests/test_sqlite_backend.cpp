@@ -10291,13 +10291,16 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
 
 // -----------------------------------------------------------------------
 // X49: a compaction request closes the session's open group. A host
-// asking for compaction (build_context) has certainly finished the turn —
-// the only definite end-of-turn signal. Before the layers are gathered,
-// build_context closes that session's staged group: assemble it (ignoring
-// the 60 s settle) and delete the staged rows. Only the requested
-// session's group is closed; a failure must not fail the payload (rule 11).
-// These tests drive the real entry point (ragger::build_context) so the
-// wiring is pinned, not just the close primitive.
+// asking for compaction has certainly finished the turn — the only
+// definite end-of-turn signal. RETARGETED at X67 (rule 12): the old rule
+// "build_context() closes on every call" is superseded — `inject` and
+// `compaction_auto` close nothing; only trigger `compaction_manual` runs
+// the close (the X55 boundary verb), which assembles the staged group
+// (ignoring the 60 s settle) and deletes the staged rows BEFORE the
+// coverage path reads rows. Only the requested session's group is closed;
+// a failure must not fail the payload (rule 11). These tests drive the
+// real entry point (ragger::build_context) so the wiring is pinned, not
+// just the close primitive.
 // -----------------------------------------------------------------------
 
 // Session with a freshly staged (unsettled — seconds old, far under the
@@ -10314,7 +10317,9 @@ void x49_test_compaction_closes_open_group(ragger::Embedder& emb) {
     // housekeeping tick would NOT assemble it. Only the compaction close can.
     mem.store_message("user", "hello", guid);
     mem.store_message("assistant", "reply", guid);
-    const auto ctx = ragger::build_context(mem, guid, "");
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionManual;   // X67 retarget
+    const auto ctx = ragger::build_context(mem, guid, "", opt);
     CHECK(ctx.enabled);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
@@ -10336,7 +10341,9 @@ void x49_test_other_session_untouched(ragger::Embedder& emb) {
     mem.store_message("assistant", "A-a", "guid-x49-A");
     mem.store_message("user", "B-q", "guid-x49-B");
     mem.store_message("assistant", "B-a", "guid-x49-B");
-    const auto ctx = ragger::build_context(mem, "guid-x49-A", "");
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionManual;   // X67 retarget
+    const auto ctx = ragger::build_context(mem, "guid-x49-A", "", opt);
     CHECK(ctx.enabled);
     sqlite3* raw = p1_open_raw();
     // A closed: turn written, staged rows gone.
@@ -10363,7 +10370,9 @@ void x49_test_no_assistant_assembled_empty(ragger::Embedder& emb) {
     ragger::RaggerMemory mem(TEMP_DB);
     const std::string guid = "guid-x49-noa";
     mem.store_message("user", "only-user", guid);
-    const auto ctx = ragger::build_context(mem, guid, "");
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionManual;   // X67 retarget
+    const auto ctx = ragger::build_context(mem, guid, "", opt);
     CHECK(ctx.enabled);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 1);
@@ -10380,7 +10389,9 @@ void x49_test_no_staged_messages(ragger::Embedder& emb) {
     CHECK(ragger::set_config_persisted("capture_turns", "true").has_value());
     CHECK(ragger::set_config_persisted("build_context", "true").has_value());
     ragger::RaggerMemory mem(TEMP_DB);
-    const auto ctx = ragger::build_context(mem, "guid-x49-empty", "");
+    ragger::ContextOptions opt;
+    opt.trigger = ragger::ContextTrigger::CompactionManual;   // X67 retarget
+    const auto ctx = ragger::build_context(mem, "guid-x49-empty", "", opt);
     CHECK(ctx.enabled);   // payload built, no throw
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turns") == 0);

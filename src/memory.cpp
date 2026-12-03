@@ -6,6 +6,7 @@
 #include "sqlite/backend.h"
 #include "embedder.h"
 #include "config.h"
+#include "coverage.h"
 #include "util/fs.h"
 #include "util/time.h"
 #include "Logger.h"
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <format>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <csignal>
@@ -831,13 +833,17 @@ namespace {
 // the directory's contents change (X65: a user edits a recipe mid-session
 // and the next compaction must use the edit — design "Re-compaction with
 // an edited recipe").
+// X67 (cache snapshot): the vector lives behind a shared_ptr. A reload
+// builds a NEW vector and swaps the pointer under the mutex; every caller
+// copies the shared_ptr and holds it for its whole call, so a concurrent
+// recipe-file edit on another server thread can never dangle a
+// `const Recipe*` a caller took into the old vector.
 struct RecipeCache {
-    std::mutex          mu;
-    std::vector<Recipe> recipes;
+    std::mutex mu;
+    std::shared_ptr<const std::vector<Recipe>> recipes;  // swapped on reload
     std::string         loaded_dir;       // path the cache was built from
     std::string         loaded_signature; // X65 dir signature it was built from
     bool                dir_warned = false;  // X65: warn once per process
-    bool                loaded = false;
 };
 
 RecipeCache& recipe_cache() {
@@ -879,7 +885,10 @@ std::string recipes_dir_signature(const std::string& dir, bool& ok) {
     return sig;
 }
 
-const std::vector<Recipe>& cached_recipes() {
+// X67: returns the snapshot shared_ptr BY VALUE (copied under the mutex).
+// Callers keep it alive for their whole call; a reload swaps in a new
+// vector without invalidating anything a caller holds.
+std::shared_ptr<const std::vector<Recipe>> cached_recipes() {
     auto& c = recipe_cache();
     std::lock_guard<std::mutex> lk(c.mu);
     const std::string dir = config().resolved_recipes_dir();
@@ -893,14 +902,15 @@ const std::vector<Recipe>& cached_recipes() {
                 "recipes: cannot list recipes dir '" + dir +
                 "'; keeping the previously loaded recipes");
         }
-        if (c.loaded && c.loaded_dir == dir) return c.recipes;
+        if (c.recipes && c.loaded_dir == dir) return c.recipes;
     }
-    if (!c.loaded || c.loaded_dir != dir || c.loaded_signature != signature) {
-        c.recipes = load_recipes_from_dir(dir);
-        if (c.recipes.empty()) c.recipes = builtin_recipes();
+    if (!c.recipes || c.loaded_dir != dir || c.loaded_signature != signature) {
+        auto fresh = std::make_shared<std::vector<Recipe>>(load_recipes_from_dir(dir));
+        if (fresh->empty()) *fresh = builtin_recipes();
+        c.recipes = std::move(fresh);   // the swap (old vectors live until
+                                        // their last holder drops them)
         c.loaded_dir = dir;
         c.loaded_signature = signature;
-        c.loaded = true;
     }
     return c.recipes;
 }
@@ -920,60 +930,253 @@ int approx_tokens(const std::string& s, float chars_per_token) {
 
 } // namespace
 
+const char* context_trigger_name(ContextTrigger t) {
+    switch (t) {
+        case ContextTrigger::Inject:           return "inject";
+        case ContextTrigger::CompactionAuto:   return "compaction_auto";
+        case ContextTrigger::CompactionManual: return "compaction_manual";
+    }
+    return "inject";
+}
+
+namespace {
+
+// X67: the JSON layer-kind name used in coverage-path warn lines.
+const char* layer_kind_name(LayerKind k) {
+    switch (k) {
+        case LayerKind::RawTurn:        return "turns";
+        case LayerKind::TurnSummary:    return "turn_summaries";
+        case LayerKind::Episode:        return "episodes";
+        case LayerKind::ProjectSummary: return "project_summary";
+        case LayerKind::Decisions:      return "decisions";
+        case LayerKind::GeneralSearch:  return "search";
+        case LayerKind::Knowledge:      return "knowledge";
+        case LayerKind::Document:       return "documents";
+        case LayerKind::SessionTitle:   return "sessions";
+    }
+    return "?";
+}
+
+// X67: the coverage path (design "Band by coverage"). Reads the
+// session's turns (position order, with summary + episode membership)
+// and its episodes, maps the recipe's layers to coverage rungs, runs
+// the X66 planner and emits the units as chunks. Knowledge rows go
+// FIRST; kinds the coverage path has no meaning for are ignored with
+// one warn line each per build. This path never calls the walk code
+// and never reads consumed_turn_ts.
+void build_coverage_context(RaggerMemory& /*memory*/, StorageBackend* backend,
+                            const Recipe& recipe, const std::string& session_id,
+                            const ContextOptions& opt, SessionContext& out) {
+    const float cpt = recipe.chars_per_token;
+
+    // Layers -> knowledge rows (oldest-first) + rungs.
+    std::vector<CovRung> rungs;
+    std::vector<KnowledgeRow> knowledge;
+    bool warned_scope = false;
+    std::set<LayerKind> warned_ignored;
+    for (const auto& layer : recipe.layers) {
+        switch (layer.kind) {
+            case LayerKind::Knowledge: {
+                // Scope is forced to the session: compaction never reads
+                // other sessions (a `scope: all` layer is treated as
+                // session with one warn line).
+                if (layer.scope == LayerScope::All && !warned_scope) {
+                    warned_scope = true;
+                    Diskerror::Logger::warn(std::format(
+                        "build_context: compaction recipe '{}': knowledge layer "
+                        "scope 'all' is treated as 'session' — compaction never "
+                        "reads other sessions", recipe.name));
+                }
+                auto rows = backend->knowledge_for_context(
+                    layer.of_kind, layer.status, session_id, layer.limit);
+                // newest-first -> append oldest-first.
+                knowledge.insert(knowledge.end(), rows.rbegin(), rows.rend());
+                break;
+            }
+            case LayerKind::RawTurn:
+                rungs.push_back({CovKind::Raw, layer.limit, layer.min,
+                                 layer.end == LayerEnd::Oldest});
+                break;
+            case LayerKind::TurnSummary:
+                rungs.push_back({CovKind::Summary, layer.limit, layer.min,
+                                 layer.end == LayerEnd::Oldest});
+                break;
+            case LayerKind::Episode:
+                // Marks that the middle may use episodes; the rung's
+                // limit/min/end are ignored (X66).
+                rungs.push_back({CovKind::Episode, 0, 0, false});
+                break;
+            default:
+                if (warned_ignored.insert(layer.kind).second)
+                    Diskerror::Logger::warn(std::format(
+                        "build_context: compaction recipe '{}': layer kind '{}' "
+                        "is ignored on the coverage path",
+                        recipe.name, layer_kind_name(layer.kind)));
+                break;
+        }
+    }
+
+    // Budget: opt.budget if set, else the recipe's max_tokens (0 = no
+    // ceiling, today's meaning). Knowledge first: if its tokens exceed
+    // the budget, drop knowledge rows oldest first until they fit; the
+    // planner gets the remainder.
+    const int cap = opt.budget.value_or(recipe.max_tokens);
+    int kn_tokens = 0;
+    for (const auto& k : knowledge) kn_tokens += approx_tokens(k.text, cpt);
+    size_t kn_first = 0;
+    while (cap > 0 && kn_tokens > cap && kn_first < knowledge.size()) {
+        kn_tokens -= approx_tokens(knowledge[kn_first].text, cpt);
+        ++kn_first;
+    }
+
+    // Planner input: one CovTurn per position (1-based, oldest first).
+    auto rows = backend->coverage_turns(session_id);
+    CovInput in;
+    for (const auto& r : rows) {
+        CovTurn ct;
+        ct.has_summary = !r.summary_text.empty();
+        ct.episode_id = ct.has_summary ? r.episode_id : 0;
+        const TurnRecord tr{r.turn_id, r.user_text, r.assistant_text,
+                            "", r.timestamp, session_id};
+        ct.raw_tokens = approx_tokens(format_raw_turn(tr), cpt);
+        ct.summary_tokens = approx_tokens(r.summary_text, cpt);
+        in.turns.push_back(ct);
+    }
+    auto eps = backend->coverage_episodes(session_id);
+    for (const auto& e : eps)
+        in.episode_tokens[e.episode_id] = approx_tokens(e.text, cpt);
+    in.rungs = rungs;
+    in.keep_first = opt.keep_first;
+    in.keep_last = opt.keep_last;
+    if (cap > 0) in.budget = std::max(0, cap - kn_tokens);
+
+    const CovResult res = plan_coverage(in);
+
+    // Units -> chunks: knowledge first, then the planner's order. The
+    // kind strings are the existing ones; timestamp = the row's display
+    // timestamp.
+    for (size_t i = kn_first; i < knowledge.size(); ++i)
+        out.chunks.push_back({"knowledge", knowledge[i].text, knowledge[i].created_at});
+    for (const auto& u : res.units) {
+        if (u.kind == CovKind::Episode) {
+            const auto it = std::find_if(
+                eps.begin(), eps.end(),
+                [&](const StorageBackend::CoverageEpisodeRow& e) {
+                    return e.episode_id == u.episode_id;
+                });
+            if (it == eps.end()) continue;   // row vanished between reads
+            out.chunks.push_back({"episode", it->text, it->timestamp});
+        } else {
+            const auto& r = rows[static_cast<size_t>(u.first_pos) - 1];
+            if (u.kind == CovKind::Summary) {
+                out.chunks.push_back({"turn_summary", r.summary_text, r.timestamp});
+            } else {
+                const TurnRecord tr{r.turn_id, r.user_text, r.assistant_text,
+                                    "", r.timestamp, session_id};
+                out.chunks.push_back({"raw_turn", format_raw_turn(tr), r.timestamp});
+            }
+        }
+    }
+    out.dropped_episodes = res.dropped_episodes;
+    out.truncated = res.truncated;
+    if (res.dropped_episodes > 0 || res.truncated)
+        Diskerror::Logger::warn(std::format(
+            "build_context: session {} compaction budget {}: "
+            "dropped_episodes={} truncated={}",
+            session_id, cap, res.dropped_episodes, res.truncated));
+}
+
+} // namespace
+
 SessionContext build_context(RaggerMemory& memory,
                              const std::string& session_id,
-                             const std::string& recipe_name) {
+                             const std::string& recipe_name,
+                             const ContextOptions& opt) {
     // Gate: the read side requires both capture (something to read) and the
     // build-context toggle. Off → enabled=false, no chunks.
     if (!config().capture_turns || !config().build_context) {
         return {false, "", {}};
     }
 
-    const auto& recipes = cached_recipes();
-    // Resolve the effective default:
-    //   1. DB `settings.recipe` (set by `ragger recipe`). The sentinel
-    //      value "default" means "track the configured default" —
-    //      equivalent to having no row.
-    //   2. The configured `default_recipe` (compiled-in default, overlaid
-    //      by the `settings` table).
-    //   3. First built-in (last-resort fallback).
-    // One keyed read per build_context call — cheap, and the user's
-    // choice takes effect without a daemon restart.
-    std::string effective_default = config().default_recipe;
-    if (auto stored = memory.get_setting("recipe");
-        stored && !stored->empty() && *stored != "default") {
-        effective_default = *stored;
+    const bool compaction = opt.trigger != ContextTrigger::Inject;
+
+    // X67 (cache snapshot): hold the shared_ptr for the whole call so
+    // every `const Recipe*` taken below stays valid even when another
+    // thread's recipe-file edit swaps in a freshly loaded vector.
+    const auto recipes = cached_recipes();
+
+    const Recipe* recipe = nullptr;
+    Recipe builtin_compaction;   // storage for the built-in fallback
+    if (compaction) {
+        // X67 compaction resolution: explicit `recipe` argument (unknown
+        // name is an error) > a cached recipe named `compaction` >
+        // builtin_compaction_recipe().
+        if (!recipe_name.empty()) {
+            recipe = find_recipe(*recipes, recipe_name);
+            if (!recipe)
+                throw std::invalid_argument("unknown recipe '" + recipe_name + "'");
+        } else {
+            recipe = find_recipe(*recipes, "compaction");
+            if (!recipe) {
+                builtin_compaction = builtin_compaction_recipe();
+                recipe = &builtin_compaction;
+            }
+        }
+        if (recipe->role == RecipeRole::Add)
+            throw std::invalid_argument(
+                "recipe '" + recipe->name +
+                "' has role add; compaction needs a replace recipe");
+    } else {
+        // Inject resolution (today's):
+        //   1. DB `settings.recipe` (set by `ragger recipe`). The sentinel
+        //      value "default" means "track the configured default" —
+        //      equivalent to having no row.
+        //   2. The configured `default_recipe` (compiled-in default,
+        //      overlaid by the `settings` table).
+        //   3. First built-in (last-resort fallback).
+        // One keyed read per build_context call — cheap, and the user's
+        // choice takes effect without a daemon restart.
+        std::string effective_default = config().default_recipe;
+        if (auto stored = memory.get_setting("recipe");
+            stored && !stored->empty() && *stored != "default") {
+            effective_default = *stored;
+        }
+        recipe = find_recipe(*recipes, recipe_name);
+        if (!recipe) recipe = find_recipe(*recipes, effective_default);
+        if (!recipe && !recipes->empty()) recipe = &recipes->front();
     }
-    // Resolve recipe: explicit > effective default > first built-in.
-    const Recipe* recipe = find_recipe(recipes, recipe_name);
-    if (!recipe) recipe = find_recipe(recipes, effective_default);
-    if (!recipe && !recipes.empty()) recipe = &recipes.front();
     if (!recipe) return {true, "", {}};
 
-    SessionContext out{true, recipe->name, {}};
+    SessionContext out{true, recipe->name, {}, opt.trigger};
     if (session_id.empty()) return out;
 
     auto* backend = memory.backend();
     if (!backend) return out;
 
-    // X49: a compaction request is the only definite end-of-turn signal
-    // Ragger gets (design §4). Close this session's open group BEFORE the
-    // layers are gathered, so the just-closed turn can appear in the
-    // payload: assemble it ignoring the 60 s settle, and delete the staged
-    // rows. Only the requested session's group is closed. Rule 11: a failure
-    // to close must not fail the compaction — log and build the payload
-    // anyway. NOTE (deviation): there is no separate compaction entry point
-    // in the code — a compaction request IS a build_context() call (the
-    // `build_context` MCP tool / GET /session/<id>), indistinguishable from
-    // any other read, so the close applies to every build_context() call.
-    try {
-        backend->close_session_group(session_id);
-    } catch (const std::exception& e) {
-        Diskerror::Logger::warn(std::format(
-            "build_context: close_session_group failed for session {}: {}; "
-            "building the payload anyway", session_id, e.what()));
+    // X67 closing (ruling 2026-11-29 + design "soft close and hard
+    // close"): `inject` and `compaction_auto` close NOTHING — the
+    // unconditional X49 close on every call is gone. `compaction_manual`
+    // runs the X55 boundary verb (RaggerMemory::session_boundary) BEFORE
+    // any rows are read: it hard-closes the session's open message group
+    // and queues the episode close (X69 replaces "queue" with "run and
+    // wait"). A throw is logged and the payload is still built (rule 11).
+    if (opt.trigger == ContextTrigger::CompactionManual) {
+        try {
+            memory.session_boundary(session_id);
+        } catch (const std::exception& e) {
+            Diskerror::Logger::warn(std::format(
+                "build_context: session_boundary failed for session {}: {}; "
+                "building the payload anyway", session_id, e.what()));
+        }
     }
 
+    if (compaction) {
+        build_coverage_context(memory, backend, *recipe, session_id, opt, out);
+        return out;
+    }
+
+    // ---- inject walk (today's path, unchanged by X67 except that the
+    // X49 close above is gone) ------------------------------------------
     // The walk: turns + turn summaries newest-first. raw_turn / turn_summary
     // layers consume from these in chronological order (newest popped
     // first). Other layers (session/project/decisions) pull recent rows

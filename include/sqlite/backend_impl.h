@@ -757,6 +757,12 @@ struct Backend::Impl {
     std::vector<TurnRecord> turns_by_session_desc(
             const std::string& session_guid, int limit);
 
+    // X67: the coverage path's reads (see storage_backend.h for the
+    // contract) — turns in position order with summary + episode
+    // membership, and the session's episodes.
+    std::vector<CoverageTurnRow> coverage_turns(const std::string& session_guid);
+    std::vector<CoverageEpisodeRow> coverage_episodes(const std::string& session_guid);
+
 
     // Exact-match existence check for import idempotency: same text +
     // same created_at timestamp already present among knowledge notes

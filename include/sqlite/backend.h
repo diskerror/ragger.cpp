@@ -198,6 +198,10 @@ public:
         const std::string& session_guid, int limit = 0) override;
     std::vector<SummaryRecord> episodes_by_session_desc(
         const std::string& session_guid, int limit = 0) override;
+    std::vector<CoverageTurnRow> coverage_turns(
+        const std::string& session_guid) override;
+    std::vector<CoverageEpisodeRow> coverage_episodes(
+        const std::string& session_guid) override;
 
     // PHASE8: update_text is gone (text is never rewritten in place).
 
