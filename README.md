@@ -244,6 +244,46 @@ macOS (arm64 and x86_64) and Linux (x86_64 and aarch64) are supported. Windows n
 > conversations and no integration is shipped. The Claude Code desktop app uses
 > the Claude Code integration.
 
+## Agent integrations
+
+Ragger captures each agent conversation **per message**: one user message and
+one assistant reply are sent as two `POST /message` records (MCP:
+`capture_message`) and Ragger assembles the turn. Install the daemon first
+(`scripts/install-bin.sh`), then run the installer for each host you use. Every
+host installer is idempotent, takes `--uninstall`, and writes a dated backup
+before editing any host config. See
+[Agent integration](docs/agent-integration.md) for the full table with
+manual-compaction boundary support and known gaps.
+
+| Host | Installer | Captured (per message) |
+|------|-----------|------------------------|
+| Hermes | `scripts/install-hermes.sh` | user + assistant via `sync_turn` |
+| OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end` (deduped) |
+| Claude Code | `scripts/install-claude-code.sh` | user `UserPromptSubmit` + assistant `Stop` |
+| Gemini CLI | `scripts/install-gemini-cli.sh` | user `BeforeAgent` + assistant `AfterAgent` |
+| OpenCode | `scripts/install-opencode.sh` | user `prompt` + assistant `experimental.idle` (deduped) |
+| Agent Zero | `scripts/install-agent-zero.sh` | user `monologue_start` + assistant `monologue_end` (root agent only) |
+| Codex CLI | `scripts/install-codex.sh` | user `UserPromptSubmit` + assistant `Stop` |
+
+**Not supported** (no hook captures every message without a model decision):
+
+- **Claude Desktop** (the chat app) — MCP only, no hooks; no integration is
+  shipped. The Claude Code desktop app uses the Claude Code integration.
+- **ZeroClaw** — assistant replies are filtered out on purpose.
+- **grip-ai** — its `HooksManager` is never instantiated; the SDK `Stop` hook
+  is hard-coded.
+
+**Deferred:** Nanobot (capture needs a one-line host source patch), NanoClaw
+(per-group `settings.json` + container network egress; no install to test
+against), IronClaw (a compiled-in Rust memory provider, not a plugin).
+
+Tool calls, tool results and reasoning/thinking are **never** captured. The old
+`/turn` path remains for imports. Codex CLI needs a one-time step after install:
+open Codex, run `/hooks`, and trust the two Ragger hooks. Every integration was
+exercised against the stub Ragger in `tests/plugins/`; only Hermes and Claude
+Code have run against a live host, and that was on the older turn-based path —
+the new per-message paths are **stub-tested only, not run against a live host**.
+
 ## Tests
 
 ```bash

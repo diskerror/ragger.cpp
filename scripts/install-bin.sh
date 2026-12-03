@@ -335,3 +335,27 @@ if [ -d "$HOME/.hermes" ]; then
     echo ""
     info "Hermes Agent detected — run ./install-hermes.sh to wire the memory plugin."
 fi
+
+if [ -d "$HOME/.claude" ]; then
+    echo ""
+    info "Claude Code detected — run scripts/install-claude-code.sh to wire per-message capture."
+fi
+
+if [ -d "$HOME/.gemini" ]; then
+    echo ""
+    info "Gemini CLI detected — run scripts/install-gemini-cli.sh to wire per-message capture."
+fi
+
+if [ -d "$HOME/.config/opencode" ]; then
+    echo ""
+    info "OpenCode detected — run scripts/install-opencode.sh to wire per-message capture."
+fi
+
+if [ -d "$HOME/.codex" ]; then
+    echo ""
+    info "Codex CLI detected — run scripts/install-codex.sh, then open Codex, run /hooks, and trust the two Ragger hooks."
+fi
+
+echo ""
+echo "Other hosts: Agent Zero (scripts/install-agent-zero.sh <agent-zero-root>)."
+echo "See docs/agent-integration.md for the full host/installer table."

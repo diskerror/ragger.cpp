@@ -1,17 +1,22 @@
 # What capture records
 
 Ragger's memory grows from two streams: **live capture** (your agent's
-conversation turns, pushed by the Hermes plugin) and **imports** (documents
-and conversation exports you bring in yourself). This page states exactly
-what enters the database and what does not — read from the code, not from
+conversation messages, pushed by the host's integration plugin) and **imports**
+(documents and conversation exports you bring in yourself). This page states
+exactly what enters the database and what does not — read from the code, not from
 aspiration.
 
-## Live capture (Hermes plugin)
+## Live capture (per message)
 
-While the `capture_turns` setting is on, the plugin sends **one record per
-completed turn**: the user text, the final assistant text, the model id and
-the session id (`sync_turn` → `POST /turn`). A hook that knows when the user
-prompt arrived may also send `started_at` (epoch seconds or a
+While the `capture_turns` setting is on, each supported host's integration sends
+**one record per message**: a user message and an assistant reply arrive as two
+`POST /message` records (MCP: `capture_message`), each carrying its role, text,
+model id and the host session id; Ragger assembles them into a turn. Tool calls,
+tool results and reasoning are never sent. The legacy `POST /turn` path — one
+record per completed turn — remains in use for **imports** and is described
+below.
+
+A hook that knows when the user prompt arrived may also send `started_at` (epoch seconds or a
 `YYYY-MM-DD HH:MM:SS` timestamp); it is stored as `turns.started_on` and
 episode timing then measures the idle gap from the end of one turn to the
 start of the next instead of end-to-end (a long reply no longer counts as

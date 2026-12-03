@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Docs: added the agent-integration index — a per-host table (installer, what is captured per message, manual-compaction boundary support, known gaps, tested status), a not-supported list (Claude Desktop, ZeroClaw, grip-ai) with the reason per host, and a deferred list (Nanobot, NanoClaw, IronClaw). States that tool calls and reasoning are never captured and that the old `/turn` path remains for imports; marks every new integration stub-tested only, not run against a live host. `install-bin.sh` now prints closing hints for Claude Code, Gemini CLI, OpenCode and Codex CLI.
 - Removed the Claude Desktop integration. Claude Desktop (the chat app) has no hooks, so Ragger cannot capture its conversations and no integration is shipped; `scripts/install-claude-desktop.sh` is gone. The Claude Code desktop app uses the Claude Code integration.
 
 ## v0.17.0.6

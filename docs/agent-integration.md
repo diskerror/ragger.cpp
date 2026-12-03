@@ -5,6 +5,54 @@ agent automatically, and what's left for the agent to decide. Applies
 to OpenClaw, Claude Code, Hermes, or any framework
 that can call MCP tools or hit an HTTP endpoint.
 
+## Supported hosts and installers
+
+Live capture is **per message**: each user message and each assistant reply is
+sent as its own `POST /message` (MCP: `capture_message`) and Ragger assembles
+the turn. Install the daemon with `scripts/install-bin.sh`, then run the
+installer for each host. Every host installer is idempotent, takes
+`--uninstall`, and writes a dated backup before editing a host config.
+
+| Host | Installer | Captured (per message) | Manual-compaction boundary | Known gaps | Tested |
+|------|-----------|------------------------|----------------------------|------------|--------|
+| Hermes | `scripts/install-hermes.sh` | user + assistant via `sync_turn` | `pre_command` on `/compress` | — | live host (legacy turn path); per-message path stub-tested |
+| OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end`, deduped by message id | none (no manual/auto signal in the compaction event) | — | stub-tested only |
+| Claude Code | `scripts/install-claude-code.sh` | user `UserPromptSubmit` + assistant `Stop` | `PreCompact` matcher `manual` | — | live host (legacy turn path); per-message path stub-tested |
+| Gemini CLI | `scripts/install-gemini-cli.sh` | user `BeforeAgent` + assistant `AfterAgent` | `PreCompress` matcher `manual` | — | stub-tested only (new) |
+| OpenCode | `scripts/install-opencode.sh` | user `prompt` + assistant `experimental.idle`, deduped by a per-session cursor | `session.compaction.started` with reason `manual` | `experimental.idle` does not run after an interrupted/failed turn; that text is captured at the next idle | stub-tested only (new) |
+| Agent Zero | `scripts/install-agent-zero.sh` | user `monologue_start` + assistant `monologue_end` (root agent, `agent.number == 0`, only) | none (no compaction hook exists) | runs in Docker: set `RAGGER_URL` (default `http://host.docker.internal:<port>`); the Unix socket cannot cross the container boundary | stub-tested only (new) |
+| Codex CLI | `scripts/install-codex.sh` | user `UserPromptSubmit` + assistant `Stop` | `PreCompact` matcher `manual` | one-time: open Codex, run `/hooks`, and trust the two Ragger hooks (the installer never writes trust state) | stub-tested only (new) |
+
+A manual compaction tells Ragger "the user paused here" through the
+`POST /session/<id>/boundary` verb, which closes the session's open turn and
+queues its episode close; automatic compaction sends nothing. Where a host gives
+no manual/auto distinction (OpenClaw, Agent Zero) no boundary is wired.
+
+**Not supported** — no hook can capture every user message and every assistant
+reply without a model decision:
+
+- **Claude Desktop** (the chat app) — MCP only, no hooks; no integration is
+  shipped. The Claude Code desktop app uses the Claude Code integration.
+- **ZeroClaw** — assistant replies are filtered out on purpose.
+- **grip-ai** — its `HooksManager` is never instantiated; the SDK `Stop` hook is
+  hard-coded in the engine.
+
+**Deferred:**
+
+- **Nanobot** — capture needs a one-line patch to the host's hard-coded hook
+  list (two call sites), which would have to be carried on every update.
+- **NanoClaw** — works without source changes, but hooks live in each group's
+  mounted `settings.json` and the container must reach the host's Ragger; no
+  install exists to test against yet.
+- **IronClaw** — not a plugin: a Rust crate compiled into the host that replaces
+  its memory provider; needs a separate design.
+
+Tool calls, tool results and reasoning/thinking are **never** captured. The old
+`/turn` path remains for imports. Every integration above was exercised against
+the stub Ragger in `tests/plugins/`; only Hermes and Claude Code have run against
+a live host, and that was on the older turn-based path — the new per-message
+paths are **stub-tested only, not run against a live host**.
+
 ## The contract
 
 Ragger exposes four agent-facing operations. Two are
@@ -158,9 +206,10 @@ events don't exist. Claude Desktop (the chat app) has no hooks, so
 Ragger cannot capture its conversations and no integration is shipped.
 The Claude Code desktop app uses the Claude Code integration. That means in pure-MCP setups, your *agent* has
 to remember to call `capture_turn` after each turn. In agents with
-real hooks (OpenClaw, Claude Code, Hermes), the integration plugin
-calls `capture_turn` for you on the `agent_end` / `sync_turn` /
-post-tool-use signal.
+real hooks (OpenClaw, Claude Code, Hermes, Gemini CLI, OpenCode, Agent Zero,
+Codex CLI), the integration captures each user and assistant message for you —
+one `POST /message` (MCP: `capture_message`) per message — on the host's own
+turn/message hooks.
 
 `search` and `store` are the agent's responsibility either way —
 even MCP can't make the model decide *when* memory is relevant.
