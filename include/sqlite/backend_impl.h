@@ -487,13 +487,8 @@ struct Backend::Impl {
     // `source_timestamp` (non-empty, db format) overrides created_at for
     // historical imports; the regeneration-dedup window is skipped in that
     // case (it reasons about "now", which is meaningless for old turns).
-    // Widen a session's derived span (PHASE4): started_on = MIN, ended_on =
-    // MAX over stored turn epochs. NULL bounds start at the first value.
-    // Bounds are never recomputed smaller when turns are later culled —
-    // cheap and conservative: a stale-wide span is harmless, a wrong-narrow
-    // one would hide the session from range queries.
-    void touch_session_span(int session_id, int64_t epoch);
-
+    // X70: sessions.started_on/ended_on are no longer written (the old
+    // touch_session_span is gone) — readers derive the span from turns.
     int store_turn(const std::string& user_text, const std::string& assistant_text,
                    const std::string& model_name, bool defer_embedding,
                    const std::string& session_guid,
@@ -844,8 +839,10 @@ struct Backend::Impl {
                                                     int limit);
 
     // X39: named sessions for the `sessions` ingredient, most recently
-    // active first (COALESCE(ended_on, started_on, created_at) DESC). See
-    // storage_backend.h for the filter contract.
+    // active first. X70: "most recently active" is the DERIVED end
+    // (MAX(turns.created_at)), falling back to sessions.created_at when
+    // the session has no turns; the started_on/ended_on columns are not
+    // read. See storage_backend.h for the filter contract.
     std::vector<SessionTitleRow> recent_session_titles(int limit,
                                                        const std::string& exclude_guid);
 

@@ -1262,6 +1262,47 @@ void x67_inject_output_unchanged(const std::string& db_path) {
     std::println(" OK");
 }
 
+// -----------------------------------------------------------------------
+// X70 — the `sessions` ingredient emits its block NEWEST-first in the
+// final output (Reid 2026-12-01; it used to read oldest-first).
+// -----------------------------------------------------------------------
+static void x70_write_recipes() {
+    std::error_code ec;
+    const std::string rdir = ragger::config().resolved_recipes_dir();
+    std::filesystem::create_directories(rdir, ec);
+    std::ofstream f(std::string(rdir) + "/x70_sessions.json");
+    f << R"({"name":"x70_sessions","layers":[{"kind":"sessions","limit":3}]})";
+}
+
+void x70_sessions_chunk_newest_first(const std::string& db_path) {
+    std::print("  x70_sessions_chunk_newest_first...");
+    ragger::RaggerMemory mem(db_path);
+    const std::string CUR = "x70-cur";
+    CHECK(mem.store_turn("x70 old q", "a", "test-model", true, "x70-old",
+                         "2026-10-01 09:00:00", "Old session", "user") > 0);
+    CHECK(mem.store_turn("x70 mid q", "a", "test-model", true, "x70-mid",
+                         "2026-10-02 09:00:00", "Mid session", "user") > 0);
+    CHECK(mem.store_turn("x70 new q", "a", "test-model", true, "x70-new",
+                         "2026-10-03 09:00:00", "New session", "user") > 0);
+    CHECK(mem.store_turn("x70 current q", "a", "test-model", true, CUR,
+                         "2026-10-04 09:00:00", "Current session", "user") > 0);
+    const auto ctx = ragger::build_context(mem, CUR, "x70_sessions");
+    CHECK(ctx.enabled);
+    std::vector<std::string> titles, stamps;
+    for (const auto& c : ctx.chunks)
+        if (c.kind == "session_title") { titles.push_back(c.text); stamps.push_back(c.timestamp); }
+    CHECK(titles.size() == 3);   // the current session is always excluded
+    if (titles.size() == 3) {
+        CHECK(titles[0] == "New session");
+        CHECK(titles[1] == "Mid session");
+        CHECK(titles[2] == "Old session");
+        CHECK(stamps[0] == "2026-10-03 09:00:00");
+        CHECK(stamps[1] == "2026-10-02 09:00:00");
+        CHECK(stamps[2] == "2026-10-01 09:00:00");
+    }
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("x35_recipe");
     std::println("test_recipe:");
@@ -1271,6 +1312,7 @@ int main() {
     x40_write_recipes();
     x65_write_recipes();
     x67_write_recipes();
+    x70_write_recipes();
     x35_builtins_parse_unchanged();
     x35_legacy_count_alias();
     x35_layer_defaults();
@@ -1309,6 +1351,7 @@ int main() {
         x67_staged_messages_triggers(env.base() + "/x67_staged.db");
         x67_role_add_and_unknown_recipe(env.base() + "/x67_roleadd.db");
         x67_cache_race(env.base() + "/x67_race.db");
+        x70_sessions_chunk_newest_first(env.base() + "/x70_sessions.db");
     } else {
         std::println("  x38_documents_layer_e2e: SKIPPED (no model)");
     }

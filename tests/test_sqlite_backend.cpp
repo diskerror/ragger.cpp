@@ -5660,7 +5660,10 @@ void p3_test_update_embedding(ragger::Embedder& emb) {
 }
 
 
-// PHASE4 Step 4: sessions.started_on/ended_on are the derived turn span.
+// PHASE4 Step 4 — RETARGETED by X70 (rule 12): sessions.started_on/ended_on
+// are no longer maintained. New writes leave them NULL, update_turn_meta
+// neither writes nor clears them, and readers derive the span from turns
+// (the derived-span pins live in the x70_ tests below).
 static std::string p4_span(sqlite3* raw, const std::string& guid) {
     std::string sql = "SELECT ifnull(started_on,'NULL') || '-' || "
                       "ifnull(ended_on,'NULL') FROM sessions WHERE guid = '" + guid + "'";
@@ -5672,7 +5675,8 @@ void p4_session_span(ragger::Embedder& emb) {
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
 
-    // (a) Out-of-order source timestamps widen to MIN/MAX, not insert order.
+    // (a) Out-of-order source timestamps: the columns stay NULL (X70 — the
+    // old MIN/MAX touch is gone).
     db.store_turn("span b", "", "", false, "span-s", "2026-04-02 10:00:00");
     db.store_turn("span a", "", "", false, "span-s", "2026-04-01 09:00:00");
     db.store_turn("span c", "", "", false, "span-s", "2026-04-03 11:00:00");
@@ -5690,28 +5694,20 @@ void p4_session_span(ragger::Embedder& emb) {
     }
 
     sqlite3* raw = p1_open_raw();
-    CHECK(p4_span(raw, "span-s") ==
-          p1_scalar_text(raw, "SELECT (SELECT MIN(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s')) || '-' || "
-                              "(SELECT MAX(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s'))"));
+    CHECK(p4_span(raw, "span-s") == "NULL-NULL");
     CHECK(p4_span(raw, "span-none") == "NULL-NULL");
-
-    // Dedup path: re-storing 'span b' with a later timestamp updates the
-    // row's created_at and widens ended_on (touch on the dedup branch).
-    db.store_turn("span b", "", "", false, "span-s", "2026-04-05 08:00:00");
-    CHECK(p4_span(raw, "span-s") ==
-          p1_scalar_text(raw, "SELECT (SELECT MIN(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s')) || '-' || "
-                              "(SELECT MAX(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s'))"));
-    CHECK(p1_scalar_text(raw, "SELECT ended_on FROM sessions WHERE guid='span-s'") ==
-          p1_scalar_text(raw, "SELECT MAX(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s')"));
     sqlite3_close(raw);
 
-    // (d) update_turn_meta moving the ONLY 'span-none'-adjacent turn... use
-    // span-s: move one turn to a new session; both spans are recomputed.
+    // Dedup path: re-storing 'span b' with a later timestamp updates the
+    // row's created_at and leaves the columns NULL (no touch on the dedup
+    // branch either).
+    db.store_turn("span b", "", "", false, "span-s", "2026-04-05 08:00:00");
+    raw = p1_open_raw();
+    CHECK(p4_span(raw, "span-s") == "NULL-NULL");
+    sqlite3_close(raw);
+
+    // (d) update_turn_meta moving a turn to a new session: neither
+    // session's columns are written (the old recompute_span is gone).
     {
         sqlite3* r2 = p1_open_raw();
         const std::string moved = p1_scalar_text(r2,
@@ -5720,22 +5716,25 @@ void p4_session_span(ragger::Embedder& emb) {
         CHECK(db.update_turn_meta(std::stoi(moved), "2026-04-10 12:00:00", "span-t"));
     }
     raw = p1_open_raw();
-    CHECK(p4_span(raw, "span-t") ==
-          p1_scalar_text(raw, "SELECT created_at || '-' || created_at FROM turns "
-                              "WHERE session_id = (SELECT session_id FROM sessions WHERE guid='span-t')"));
-    CHECK(p4_span(raw, "span-s") ==
-          p1_scalar_text(raw, "SELECT (SELECT MIN(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s')) || '-' || "
-                              "(SELECT MAX(created_at) FROM turns WHERE session_id = "
-                              "(SELECT session_id FROM sessions WHERE guid='span-s'))"));
-    // The moved turn left span-s at a later timestamp than before.
-    CHECK(p1_scalar_text(raw, "SELECT started_on FROM sessions WHERE guid='span-s'") > "1774000000");
+    CHECK(p4_span(raw, "span-t") == "NULL-NULL");
+    CHECK(p4_span(raw, "span-s") == "NULL-NULL");
+    // What readers see instead is the DERIVED span over the remaining
+    // turns: MIN(COALESCE(started_on, created_at)) < MAX(created_at), and
+    // the moved turn left span-s (only 'span b' and 'span c' remain).
+    CHECK(p1_scalar_int(raw,
+        "SELECT (SELECT MIN(COALESCE(t.started_on, t.created_at)) FROM turns t "
+        "         WHERE t.session_id = (SELECT session_id FROM sessions WHERE guid='span-s')) < "
+        "       (SELECT MAX(t.created_at) FROM turns t "
+        "         WHERE t.session_id = (SELECT session_id FROM sessions WHERE guid='span-s'))"
+        ) == 1);
+    CHECK(p1_scalar_int(raw,
+        "SELECT COUNT(*) FROM turns WHERE user_text IN ('span b','span c') AND "
+        "session_id = (SELECT session_id FROM sessions WHERE guid='span-s')") == 3);
     sqlite3_close(raw);
 
-    // Move the last remaining... empty the old session completely:
-    // span-none never had turns; verify a session emptied of turns goes
-    // NULL/NULL by moving every span-s turn out is overkill — instead move
-    // the sole turn of a two-turn session out and check shrink.
+    // A single-turn session moved out entirely: the columns stay NULL and
+    // the derived span simply follows the turns (span-u keeps its one turn
+    // until moved; after the move its derived span is empty).
     {
         db.store_turn("solo turn", "", "", false, "span-u", "2026-04-06 06:00:00");
         sqlite3* r2 = p1_open_raw();
@@ -5744,7 +5743,10 @@ void p4_session_span(ragger::Embedder& emb) {
         sqlite3_close(r2);
         CHECK(db.update_turn_meta(std::stoi(tid), "2026-04-07 07:00:00", "span-s"));
         raw = p1_open_raw();
-        CHECK(p4_span(raw, "span-u") == "NULL-NULL");   // emptied -> NULL
+        CHECK(p4_span(raw, "span-u") == "NULL-NULL");
+        CHECK(p1_scalar_int(raw,
+            "SELECT COUNT(*) FROM turns WHERE session_id = "
+            "(SELECT session_id FROM sessions WHERE guid='span-u')") == 0);
         sqlite3_close(raw);
     }
 
@@ -6327,10 +6329,10 @@ void x4_test_store_turn_atomicity(ragger::Embedder& emb) {
     }
 
     // (b) the rename UPDATE fails: a BEFORE UPDATE OF name trigger that
-    // RAISE(ABORT, ...) fires ONLY on the rename (touch_session_span updates
-    // started_on/ended_on, never name), so this pins the rename's own exec()
-    // check rather than a later write. store_turn must throw, the session keeps
-    // its old name, and the turn is not written.
+    // RAISE(ABORT, ...) fires ONLY on the rename (X70: store_turn no longer
+    // updates started_on/ended_on at all), so this pins the rename's own
+    // exec() check rather than a later write. store_turn must throw, the
+    // session keeps its old name, and the turn is not written.
     {
         cleanup();
         ragger::sqlite::Backend db(emb, TEMP_DB);
@@ -11143,9 +11145,9 @@ void x37_test_decisions_layer_unchanged(ragger::Embedder& emb) {
 // Four sessions: two named with different activity times, one unnamed, one
 // being the "current" one. The read returns the two named others,
 // most-recently-active first, excluding the current; limit=1 returns only
-// the newest. One named session has ended_on forced to NULL so the
-// COALESCE(ended_on, started_on, created_at) ordering rule is pinned, not
-// just assumed.
+// the newest. RETARGETED by X70: "most recently active" is the DERIVED end
+// (MAX turn created_at) — a stale ended_on column must not affect the
+// order or the returned activity time.
 // -----------------------------------------------------------------------
 
 static std::vector<std::string> x39_guids(const std::vector<ragger::SessionTitleRow>& rows) {
@@ -11161,8 +11163,8 @@ void x39_test_recent_session_titles(ragger::Embedder& emb) {
 
     const std::string OLD = "x39-sess-old", NEW = "x39-sess-new",
                       NAMELESS = "x39-sess-nameless", CUR = "x39-sess-current";
-    // store_turn creates the sessions row, names it, and derives the span
-    // from source_timestamp (touch_session_span).
+    // store_turn creates the sessions row and names it; the activity time
+    // the read reports is derived from the turn (X70).
     CHECK(db.store_turn("x39 old question", "a", "test-model", false, OLD,
                         "2026-10-01 09:00:00", "Older named session", "user") > 0);
     CHECK(db.store_turn("x39 new question", "a", "test-model", false, NEW,
@@ -11172,11 +11174,12 @@ void x39_test_recent_session_titles(ragger::Embedder& emb) {
     CHECK(db.store_turn("x39 current question", "a", "test-model", false, CUR,
                         "2026-10-05 09:00:00", "Current session", "user") > 0);
 
-    // Pin the COALESCE rule: the older session loses ended_on (a session
-    // that never closed), so its activity time must come from started_on.
+    // Pin the X70 rule: a stale, huge ended_on column (a value written
+    // before this change) must not change the order or the activity time —
+    // the read derives both from turns.
     {
         sqlite3* raw = p1_open_raw();
-        CHECK(sqlite3_exec(raw, "UPDATE sessions SET ended_on = NULL WHERE guid = 'x39-sess-old'",
+        CHECK(sqlite3_exec(raw, "UPDATE sessions SET ended_on = 4000000000 WHERE guid = 'x39-sess-old'",
                            nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_close(raw);
     }
@@ -11191,8 +11194,8 @@ void x39_test_recent_session_titles(ragger::Embedder& emb) {
             CHECK(rows[0].name == "Newest named session");
             CHECK(rows[1].name == "Older named session");
             // The activity time is rendered local wall-time on every row —
-            // including the one whose ended_on is NULL (COALESCE fallback
-            // to started_on), which is the whole point of the rule.
+            // the DERIVED end (the newest turn), never the stale column,
+            // which is the whole point of the X70 rule.
             CHECK(rows[0].ended_on == "2026-10-03 09:00:00");
             CHECK(rows[1].ended_on == "2026-10-01 09:00:00");
         }
@@ -11213,6 +11216,199 @@ void x39_test_recent_session_titles(ragger::Embedder& emb) {
         for (const auto& r : rows) CHECK(r.guid != NAMELESS);
     }
 
+    db.close();
+    cleanup();
+}
+
+// -----------------------------------------------------------------------
+// X70 (decision 2337): sessions.started_on/ended_on are ignored. New
+// writes leave them NULL; existing values stay, unread (no UPDATE clears
+// them). Spans are derived from turns: start = MIN(COALESCE(t.started_on,
+// t.created_at)), end = MAX(t.created_at).
+// -----------------------------------------------------------------------
+
+static std::string x70_span(sqlite3* raw, const std::string& guid) {
+    return p1_scalar_text(raw,
+        "SELECT ifnull(started_on,'NULL') || '-' || ifnull(ended_on,'NULL') "
+        "FROM sessions WHERE guid = '" + guid + "'");
+}
+
+// store_turn leaves both columns NULL; a pre-set value survives a later
+// turn store untouched; update_turn_meta neither writes nor clears them.
+void x70_span_columns_ignored_on_write(ragger::Embedder& emb) {
+    std::println("  x70_span_columns_ignored_on_write...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+
+    CHECK(db.store_turn("x70w q1", "a", "test-model", false, "x70w-s",
+                        "2026-07-01 10:00:00") > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(x70_span(raw, "x70w-s") == "NULL-NULL");   // new writes leave them NULL
+    sqlite3_close(raw);
+
+    CHECK(db.store_turn("x70w q2", "a", "test-model", false, "x70w-s",
+                        "2026-07-02 10:00:00") > 0);
+    raw = p1_open_raw();
+    CHECK(x70_span(raw, "x70w-s") == "NULL-NULL");
+    sqlite3_close(raw);
+
+    // A value written before this change is left untouched by a later
+    // store — and never cleared (rule: no UPDATE that clears existing values).
+    raw = p1_open_raw();
+    CHECK(sqlite3_exec(raw, "UPDATE sessions SET started_on = 100, ended_on = 200 "
+                            "WHERE guid = 'x70w-s'", nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+    CHECK(db.store_turn("x70w q3", "a", "test-model", false, "x70w-s",
+                        "2026-07-03 10:00:00") > 0);
+    raw = p1_open_raw();
+    CHECK(x70_span(raw, "x70w-s") == "100-200");
+    sqlite3_close(raw);
+
+    // update_turn_meta (the old recompute_span path): neither the old nor
+    // the new session's columns are written.
+    {
+        raw = p1_open_raw();
+        const std::string tid = p1_scalar_text(raw,
+            "SELECT turn_id FROM turns WHERE user_text = 'x70w q3'");
+        sqlite3_close(raw);
+        CHECK(db.update_turn_meta(std::stoi(tid), "2026-07-04 10:00:00", "x70w-t"));
+        raw = p1_open_raw();
+        CHECK(x70_span(raw, "x70w-s") == "100-200");   // untouched, not cleared
+        CHECK(x70_span(raw, "x70w-t") == "NULL-NULL"); // new session: NULL
+        sqlite3_close(raw);
+    }
+    db.close();
+    cleanup();
+}
+
+// recent_session_titles orders by the DERIVED end (MAX turn created_at),
+// falling back to sessions.created_at when the session has no turns. A
+// stale, huge ended_on column must NOT sort its session first.
+void x70_recent_titles_order_by_turns(ragger::Embedder& emb) {
+    std::println("  x70_recent_titles_order_by_turns...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+
+    const std::string OLD = "x70r-old", NEW = "x70r-new", STALE = "x70r-stale";
+    CHECK(db.store_turn("x70r old q", "a", "test-model", false, OLD,
+                        "2026-10-01 09:00:00", "Old session", "user") > 0);
+    CHECK(db.store_turn("x70r new q", "a", "test-model", false, NEW,
+                        "2026-10-03 09:00:00", "New session", "user") > 0);
+    CHECK(db.store_turn("x70r stale q", "a", "test-model", false, STALE,
+                        "2026-10-02 08:00:00", "Stale column session", "user") > 0);
+    // A pre-X70 row: a stale, huge ended_on. The old
+    // COALESCE(ended_on, started_on, created_at) ordering would sort it
+    // FIRST; the derived rule sorts it by its newest turn (2026-10-02).
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, "UPDATE sessions SET ended_on = 4000000000 "
+                                "WHERE guid = 'x70r-stale'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    // A named session with no turns: activity falls back to s.created_at
+    // (2026-10-02 12:00 — between STALE's turn and NEW's).
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, ("INSERT INTO sessions (guid, name, created_at) "
+                                 "VALUES ('x70r-noturns', 'Turnless session', "
+                                 + std::to_string(p5_epoch("2026-10-02 12:00:00")) + ")").c_str(),
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+
+    const auto rows = db.recent_session_titles(0, "");
+    CHECK(rows.size() == 4);
+    if (rows.size() == 4) {
+        CHECK(rows[0].guid == NEW);
+        CHECK(rows[1].guid == std::string("x70r-noturns"));
+        CHECK(rows[2].guid == STALE);
+        CHECK(rows[3].guid == OLD);
+        // The returned activity time is the DERIVED end (or created_at),
+        // never the stale column, rendered as local wall-time.
+        CHECK(rows[0].ended_on == "2026-10-03 09:00:00");
+        CHECK(rows[1].ended_on == "2026-10-02 12:00:00");
+        CHECK(rows[2].ended_on == "2026-10-02 08:00:00");
+        CHECK(rows[3].ended_on == "2026-10-01 09:00:00");
+    }
+    db.close();
+    cleanup();
+}
+
+// session_guid_at (import matching) derives start/end from turns; the
+// guid-date part and the one-day rule stay.
+void x70_session_guid_at_from_turns(ragger::Embedder& emb) {
+    std::println("  x70_session_guid_at_from_turns...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+
+    // Two guid-dated sessions (the import-matching shape): effective start
+    // = min(derived turn start, guid date).
+    CHECK(db.store_turn("x70g a q", "a", "test-model", false,
+                        "20260415_080000_aaaaaaaa", "2026-04-15 11:00:00") > 0);
+    CHECK(db.store_turn("x70g b q", "a", "test-model", false,
+                        "20260415_140000_bbbbbbbb", "2026-04-15 14:30:00") > 0);
+    // A guid without an embedded date: the DERIVED turn start decides.
+    CHECK(db.store_turn("x70g c q", "a", "test-model", false,
+                        "x70g-plain", "2026-04-16 09:00:00") > 0);
+
+    CHECK(db.session_guid_at("2026-04-15 12:00:00") == "20260415_080000_aaaaaaaa");
+    CHECK(db.session_guid_at("2026-04-15 15:00:00") == "20260415_140000_bbbbbbbb");
+    // 09:30 on 04-16: the plain session's derived start (09:00) is the
+    // greatest at or before ts (session A's is 08:00 from its guid).
+    CHECK(db.session_guid_at("2026-04-16 09:30:00") == "x70g-plain");
+    // Before every derived start and every guid date: no match.
+    CHECK(db.session_guid_at("2026-04-15 07:00:00").empty());
+    // Years later: every derived end is more than a day before ts.
+    CHECK(db.session_guid_at("2029-04-15 12:00:00").empty());
+    db.close();
+    cleanup();
+}
+
+// The session listing (agent_timeline granularity=session) renders the
+// DERIVED span; stale column values never leak; a session with no turns
+// renders NULL bounds, exactly as today's NULL columns render.
+void x70_timeline_session_derived_span(ragger::Embedder& emb) {
+    std::println("  x70_timeline_session_derived_span...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+
+    CHECK(db.store_turn("x70t q1", "a", "test-model", false, "x70t-a",
+                        "2026-08-01 09:00:00") > 0);
+    CHECK(db.store_turn("x70t q2", "a", "test-model", false, "x70t-a",
+                        "2026-08-02 17:00:00") > 0);
+    // Stale pre-X70 column values must not appear in the listing.
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, "UPDATE sessions SET started_on = 1000000000, "
+                                "ended_on = 4000000000 WHERE guid = 'x70t-a'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    ragger::TimelineQuery q;
+    q.granularity = "session";
+    auto page = db.agent_timeline(q);
+    CHECK(page["items"].size() == 1);
+    if (!page["items"].empty()) {
+        CHECK(page["items"][0]["guid"].get<std::string>() == "x70t-a");
+        CHECK(page["items"][0]["started_on"].get<std::string>() == "2026-08-01 09:00:00");
+        CHECK(page["items"][0]["ended_on"].get<std::string>() == "2026-08-02 17:00:00");
+    }
+    // A session with no turns still appears, with NULL bounds.
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, "INSERT INTO sessions (guid) VALUES ('x70t-none')",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    page = db.agent_timeline(q);
+    CHECK(page["items"].size() == 2);
+    if (page["items"].size() == 2) {
+        // first_expr falls back to epoch 0 -> sorts last.
+        CHECK(page["items"][1]["guid"].get<std::string>() == "x70t-none");
+        CHECK(page["items"][1]["started_on"].is_null());
+        CHECK(page["items"][1]["ended_on"].is_null());
+    }
     db.close();
     cleanup();
 }
@@ -11466,6 +11662,12 @@ int main() {
 
     // X39: the sessions ingredient's backend read.
     x39_test_recent_session_titles(emb);
+
+    // X70: session span columns ignored; readers derive from turns.
+    x70_span_columns_ignored_on_write(emb);
+    x70_recent_titles_order_by_turns(emb);
+    x70_session_guid_at_from_turns(emb);
+    x70_timeline_session_derived_span(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

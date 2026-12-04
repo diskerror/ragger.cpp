@@ -358,17 +358,24 @@ std::vector<AgentHit> Backend::Impl::agent_search(const AgentSearchQuery& q) {
         }
     }
     // LR S81: spans for session-hit extras — one batched read for the pool.
+    // X70 (decision 2337): the span is DERIVED from the session's turns
+    // (start = MIN(COALESCE(t.started_on, t.created_at)), end =
+    // MAX(t.created_at)); a session with no turns renders empty bounds,
+    // exactly as a NULL column did before.
     std::unordered_map<int, std::pair<std::string, std::string>> sess_span;
     {
         auto it = ids_by_layer.find("session");
         if (it != ids_by_layer.end() && !it->second.empty()) {
             Stmt s(db, std::format(
                 "SELECT session_id, "
-                "CASE WHEN started_on IS NULL THEN '' "
-                "     ELSE datetime(started_on,'unixepoch','localtime') END, "
-                "CASE WHEN ended_on IS NULL THEN '' "
-                "     ELSE datetime(ended_on,'unixepoch','localtime') END "
-                "FROM sessions WHERE session_id IN ({})", in_clause(it->second)));
+                "  COALESCE(datetime(start_e,'unixepoch','localtime'), ''), "
+                "  COALESCE(datetime(end_e,'unixepoch','localtime'), '') "
+                "FROM (SELECT s.session_id AS session_id, "
+                "        (SELECT MIN(COALESCE(t.started_on, t.created_at)) FROM turns t "
+                "          WHERE t.session_id = s.session_id) AS start_e, "
+                "        (SELECT MAX(t.created_at) FROM turns t "
+                "          WHERE t.session_id = s.session_id) AS end_e "
+                "     FROM sessions s WHERE s.session_id IN ({}))", in_clause(it->second)));
             while (s.step())
                 sess_span[s.column_int(0)] = {s.column_text(1), s.column_text(2)};
         }
@@ -751,17 +758,25 @@ json Backend::Impl::agent_timeline(const TimelineQuery& q) {
         }
     } else { // session
         // PHASE5 C.3: one row per session in range — never reads summaries
-        // (there are no session rollups at 0.17). started_on/ended_on are the
-        // derived turn span (NULL for a session with no turns). Date filters
-        // match on span overlap, same rule as episodes.
-        first_expr = "COALESCE(s.started_on, s.ended_on, 0)";
+        // (there are no session rollups at 0.17). X70 (decision 2337): the
+        // span is DERIVED from the session's turns (start = MIN(COALESCE(
+        // t.started_on, t.created_at)), end = MAX(t.created_at)); NULL for
+        // a session with no turns. Date filters match on span overlap, same
+        // rule as episodes.
+        first_expr =
+            "COALESCE((SELECT MIN(COALESCE(t.started_on, t.created_at)) FROM turns t "
+            "WHERE t.session_id = s.session_id), 0)";
         row_expr = "s.session_id";
-        since_expr = "COALESCE(s.ended_on, s.started_on, 0)";
+        since_expr =
+            "COALESCE((SELECT MAX(t.created_at) FROM turns t "
+            "WHERE t.session_id = s.session_id), 0)";
         sql =
             "SELECT " + first_expr + ", " + row_expr + ", "
             "  s.guid, s.name, "
-            "  datetime(s.started_on,'unixepoch','localtime'), "
-            "  datetime(s.ended_on,'unixepoch','localtime'), "
+            "  datetime((SELECT MIN(COALESCE(t.started_on, t.created_at)) FROM turns t "
+            "            WHERE t.session_id = s.session_id),'unixepoch','localtime'), "
+            "  datetime((SELECT MAX(t.created_at) FROM turns t "
+            "            WHERE t.session_id = s.session_id),'unixepoch','localtime'), "
             "  (SELECT COUNT(*) FROM episodes e WHERE e.session_id = s.session_id), "
             "  COALESCE((SELECT e.text FROM episodes e "
             "            WHERE e.session_id = s.session_id "

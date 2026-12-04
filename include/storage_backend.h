@@ -436,9 +436,10 @@ public:
 
     /// Named sessions, most recently active first. Rows with a NULL or empty
     /// name are skipped. `exclude_guid` ("" = none) drops the current session.
-    /// "Most recently active" = COALESCE(ended_on, started_on, created_at)
-    /// descending — any of the first two columns may be NULL, so never
-    /// assume `ended_on` is set (X39). `limit` 0 means unlimited.
+    /// "Most recently active" = the session's DERIVED end — MAX of its
+    /// turns' created_at — falling back to the sessions row's created_at
+    /// when it has no turns (X70: the started_on/ended_on columns are
+    /// ignored). `limit` 0 means unlimited.
     virtual std::vector<SessionTitleRow> recent_session_titles(
         int limit, const std::string& exclude_guid) = 0;
 

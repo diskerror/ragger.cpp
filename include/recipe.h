@@ -42,9 +42,12 @@
  *   sessions         — X39: the N most recently active NAMED sessions as a
  *                      scannable list (chunk label "session_title", text =
  *                      the title), for the session-start recipe. "Most
- *                      recently active" = COALESCE(ended_on, started_on,
- *                      created_at). The current session is always excluded
- *                      (the agent is in it).
+ *                      recently active" = the session's newest turn
+ *                      (MAX(turns.created_at)), falling back to the
+ *                      sessions row's created_at when it has no turns
+ *                      (X70: the started_on/ended_on columns are ignored).
+ *                      The current session is always excluded (the agent
+ *                      is in it). Emitted newest-first (X70).
  *   search (alias: general_search)
  *                      — up to `limit` relevance-ranked results from across
  *                      ALL turn summaries, episodes, knowledge and documents

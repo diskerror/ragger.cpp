@@ -1520,12 +1520,13 @@ SessionContext build_context(RaggerMemory& memory,
                 // other sessions). The current session is ALWAYS excluded:
                 // the agent is in it. `limit` counts rows; 0 = unlimited
                 // (the backend's documented contract).
-                // ORDERING: recent_session_titles returns most-recently-
-                // active first and `rev` is newest-first, so pushing in the
-                // returned order pushes NEWEST-FIRST — the final reverse
-                // then makes this block read oldest-first, matching every
-                // other session-scoped layer (only GeneralSearch/Document
-                // push the other way, because they want best-first output).
+                // ORDERING (X70, Reid 2026-12-01): this block reads
+                // NEWEST-first in the final output. `rev` is reversed at
+                // the end, so push OLDEST-first: recent_session_titles
+                // returns most-recently-active first and the loop below
+                // walks that list backwards. (GeneralSearch/Document push
+                // the same way for their own reasons; the other
+                // session-scoped layers still read oldest-first.)
                 // The chunk label is "session_title" (singular): it names
                 // one row, while the ingredient names the table.
                 // X40: `skip` drops the N most recently active qualifying
@@ -1533,15 +1534,16 @@ SessionContext build_context(RaggerMemory& memory,
                 // skip is 0).
                 const int fetch =
                     layer.limit > 0 ? layer.limit + layer.skip : 0;
-                int to_skip = layer.skip;
-                int taken = 0;
-                for (const auto& st : backend->recent_session_titles(
-                         fetch, session_id)) {
-                    if (to_skip > 0) { --to_skip; continue; }
-                    if (layer.limit > 0 && taken >= layer.limit) break;
-                    rev.push_back({"session_title", st.name, st.ended_on});
-                    ++taken;
+                auto rows = backend->recent_session_titles(fetch, session_id);
+                if (layer.skip > 0) {
+                    const auto drop = std::min(rows.size(),
+                                               static_cast<size_t>(layer.skip));
+                    rows.erase(rows.begin(), rows.begin() + static_cast<long>(drop));
                 }
+                if (layer.limit > 0 && rows.size() > static_cast<size_t>(layer.limit))
+                    rows.resize(static_cast<size_t>(layer.limit));
+                for (auto it = rows.rbegin(); it != rows.rend(); ++it)
+                    rev.push_back({"session_title", it->name, it->ended_on});
                 break;
             }
         }

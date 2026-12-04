@@ -531,23 +531,6 @@ static std::string tags_from_metadata(const json& metadata) {
     // `source_timestamp` (non-empty, db format) overrides created_at for
     // historical imports; the regeneration-dedup window is skipped in that
     // case (it reasons about "now", which is meaningless for old turns).
-    void Backend::Impl::touch_session_span(int session_id, int64_t epoch) {
-        if (session_id <= 0) return;   // turn has no session
-        // NOTE: two-arg scalar MIN()/MAX() are NOT used — they return NULL
-        // when either side is NULL, which would pin a NULL bound forever.
-        Stmt s(db,
-            "UPDATE sessions SET "
-            "started_on = CASE WHEN started_on IS NULL OR ?1 < started_on THEN ?1 ELSE started_on END, "
-            "ended_on   = CASE WHEN ended_on IS NULL OR ?1 > ended_on   THEN ?1 ELSE ended_on END "
-            "WHERE session_id = ?2");
-        s.bind(1, epoch);
-        s.bind(2, session_id);
-        if (!s.exec())
-            throw std::runtime_error(std::format(
-                "touch_session_span (session {}): {}", session_id, sqlite3_errmsg(db)));
-    }
-
-
     // ORDER (X4/M6, same contract as store_episode_close): validate -> embed
     // (outside the txn) -> BEGIN -> resolve model/session -> INSERT -> index ->
     // commit. Everything from BEGIN on is one unit: a session created or
@@ -739,13 +722,14 @@ static std::string tags_from_metadata(const json& metadata) {
         s.bind(7, ts);
         if (started_epoch != 0) s.bind(8, started_epoch); else s.bind_null(8);
 
-        // row + postings + session span atomic (B §1.3; X4/M6 folds the
+        // row + postings atomic (B §1.3; X4/M6 folds the
         // session/model resolution opened above into the same commit).
+        // X70: the sessions.started_on/ended_on span columns are no longer
+        // written — readers derive the span from turns.
         if (!s.exec())
             throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
         const int new_id = static_cast<int>(sqlite3_last_insert_rowid(db));
         text_index_->index_record("turns", new_id, a.empty() ? u : (u + "\n" + a));
-        touch_session_span(session_id, ts);
         tx.commit();
         invalidate_raw_turn_cache();  // LR S75
         // X51: one archive line per side, user first (design §4/§5). d for
@@ -2628,23 +2612,31 @@ static std::string tags_from_metadata(const json& metadata) {
 
     // Which real session was current at `ts`? "" when none fits.
     //
-    // A session's effective start is the EARLIER of started_on and the
-    // timestamp encoded in its guid (YYYYMMDD_HHMMSS_hex): started_on is
-    // derived from the turns actually stored, so a session whose opening
+    // X70 (decision 2337): sessions.started_on/ended_on are ignored — the
+    // span is DERIVED from the session's turns (start = MIN(COALESCE(
+    // started_on, created_at)), end = MAX(created_at)).
+    //
+    // A session's effective start is the EARLIER of the derived start and
+    // the timestamp encoded in its guid (YYYYMMDD_HHMMSS_hex): the derived
+    // start comes from the turns actually stored, so a session whose opening
     // turns were never captured looks like it began far too late — exactly
     // the gap an import is filling.
     //
     // The session with the greatest start at or before `ts` wins. Synthetic
     // import guids are excluded (they are what we are trying to replace),
-    // and a session that ended more than a day before `ts` is not a match —
-    // otherwise a years-old history import gets filed under whatever session
-    // happened to be open last.
+    // and a session whose derived end is more than a day before `ts` is not
+    // a match — otherwise a years-old history import gets filed under
+    // whatever session happened to be open last. A session with no turns
+    // has no derived end and stays unbounded, as an ended_on NULL did.
     std::string Backend::Impl::session_guid_at(const std::string& ts) {
         const int64_t ep = resolve_epoch(ts);
         Stmt s(db,
             "WITH s AS ("
-            "  SELECT guid, ended_on,"
-            "         MIN(COALESCE(started_on, 1e18),"
+            "  SELECT guid,"
+            "         (SELECT MAX(t.created_at) FROM turns t"
+            "           WHERE t.session_id = sessions.session_id) AS end_at,"
+            "         MIN(COALESCE((SELECT MIN(COALESCE(t.started_on, t.created_at)) FROM turns t"
+            "                        WHERE t.session_id = sessions.session_id), 1e18),"
             "             COALESCE(unixepoch("
             "               substr(guid,1,4)||'-'||substr(guid,5,2)||'-'||substr(guid,7,2)||' '||"
             "               substr(guid,10,2)||':'||substr(guid,12,2)||':'||substr(guid,14,2),"
@@ -2652,7 +2644,7 @@ static std::string tags_from_metadata(const json& metadata) {
             "    FROM sessions"
             "   WHERE guid NOT LIKE 'telegram-import%' AND guid NOT LIKE 'import-%')"
             "SELECT guid FROM s "
-            " WHERE start_at <= ?1 AND (ended_on IS NULL OR ended_on >= ?1 - 86400) "
+            " WHERE start_at <= ?1 AND (end_at IS NULL OR end_at >= ?1 - 86400) "
             " ORDER BY start_at DESC LIMIT 1");
         s.bind(1, ep);
         return s.step() ? s.column_text(0) : std::string();
@@ -3022,35 +3014,10 @@ static std::string tags_from_metadata(const json& metadata) {
                           const std::string& session_guid) {
         if (timestamp.empty() && session_guid.empty()) return true;
 
-        // Bounds are DERIVED here, not touched: a timestamp move can leave
-        // the old span stale in either direction, so both affected sessions
-        // get a full MIN/MAX recompute from their remaining turns. A session
-        // left with no turns goes back to NULL/NULL.
-        auto recompute_span = [&](int sid) {
-            if (sid <= 0) return;
-            Stmt q(db, "SELECT MIN(created_at), MAX(created_at) FROM turns WHERE session_id = ?");
-            q.bind(1, sid);
-            Stmt u(db, "UPDATE sessions SET started_on = ?, ended_on = ? WHERE session_id = ?");
-            if (q.step() && !q.is_null(0)) {
-                u.bind(1, q.column_int64(0));
-                u.bind(2, q.column_int64(1));
-            } else {
-                u.bind_null(1);
-                u.bind_null(2);
-            }
-            u.bind(3, sid);
-            if (!u.exec())
-                throw std::runtime_error(std::format(
-                    "update_turn_meta recompute (session {}): {}", sid, sqlite3_errmsg(db)));
-        };
-
-        int old_session_id = 0;
-        {
-            Stmt f(db, "SELECT session_id FROM turns WHERE turn_id = ?");
-            f.bind(1, turn_id);
-            if (f.step() && !f.is_null(0)) old_session_id = f.column_int(0);
-        }
-
+        // X70: the sessions.started_on/ended_on span columns are ignored —
+        // readers derive the span from turns, so a timestamp/session move
+        // needs no span bookkeeping here (the old full MIN/MAX recompute
+        // is gone). Existing column values stay, unread.
         std::string sql = "UPDATE turns SET ";
         bool first = true;
         int new_session_id = 0;
@@ -3074,8 +3041,8 @@ static std::string tags_from_metadata(const json& metadata) {
         }
         s.bind(idx, turn_id);
         // X12 (M5): a failed turns UPDATE used to be swallowed (changed=false,
-        // silent return false). Check it and throw, same style as recompute_span
-        // below; the RAII Transaction rolls the whole thing back.
+        // silent return false). Check it and throw; the RAII Transaction
+        // rolls the whole thing back.
         if (!s.exec())
             throw std::runtime_error(std::format(
                 "update_turn_meta (turn {}): {}", turn_id, sqlite3_errmsg(db)));
@@ -3103,10 +3070,6 @@ static std::string tags_from_metadata(const json& metadata) {
             if (!ls.exec())
                 throw std::runtime_error(std::format(
                     "update_turn_meta turn summary (turn {}): {}", turn_id, sqlite3_errmsg(db)));
-
-            recompute_span(old_session_id);
-            if (new_session_id && new_session_id != old_session_id)
-                recompute_span(new_session_id);
         }
         tx.commit();
         if (changed) invalidate_raw_turn_cache();  // LR S75: time/session moved
@@ -3178,28 +3141,32 @@ static std::string tags_from_metadata(const json& metadata) {
 
 
     // X39: the read behind the `sessions` ingredient — named sessions,
-    // most recently active first. "Most recently active" is
-    // COALESCE(ended_on, started_on, created_at): any of the first two
-    // columns may be NULL (a session that never closed has ended_on NULL;
-    // a raw-inserted one may have neither), so never assume ended_on is
-    // set. Rows with a NULL or empty name are skipped — the ingredient is
-    // a list of TITLES. `exclude_guid` ("" = none) drops the current
-    // session; `limit` 0 means unlimited. The returned `ended_on` carries
-    // the COALESCE activity time rendered as local wall-time, matching
-    // knowledge_for_context's timestamp convention.
+    // most recently active first. X70 (decision 2337): "most recently
+    // active" is the session's DERIVED end — MAX(turns.created_at) —
+    // falling back to the sessions row's created_at when it has no turns;
+    // the started_on/ended_on columns are not read. Rows with a NULL or
+    // empty name are skipped — the ingredient is a list of TITLES.
+    // `exclude_guid` ("" = none) drops the current session; `limit` 0 means
+    // unlimited. The returned `ended_on` carries the activity time rendered
+    // as local wall-time, matching knowledge_for_context's timestamp
+    // convention.
     std::vector<SessionTitleRow> Backend::Impl::recent_session_titles(
             int limit, const std::string& exclude_guid) {
         std::vector<SessionTitleRow> out;
         std::string sql =
             "SELECT guid, name, "
-            "       datetime(COALESCE(ended_on, started_on, created_at),"
+            "       datetime(COALESCE((SELECT MAX(t.created_at) FROM turns t"
+            "                          WHERE t.session_id = sessions.session_id),"
+            "                         created_at),"
             "                'unixepoch','localtime') "
             "FROM sessions "
             "WHERE name IS NOT NULL AND name != ''";
         if (!exclude_guid.empty()) sql += " AND guid != ?";
         // session_id DESC breaks ties deterministically when two sessions
         // share an activity second (same discipline as knowledge_for_context).
-        sql += " ORDER BY COALESCE(ended_on, started_on, created_at) DESC,"
+        sql += " ORDER BY COALESCE((SELECT MAX(t.created_at) FROM turns t"
+               "                    WHERE t.session_id = sessions.session_id),"
+               "                   created_at) DESC,"
                " session_id DESC";
         if (limit > 0) sql += " LIMIT ?";   // 0 = unlimited
         Stmt s(db, sql);
