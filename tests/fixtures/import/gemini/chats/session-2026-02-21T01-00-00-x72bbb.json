@@ -1,0 +1,12 @@
+{
+  "sessionId": "x72-gemini-info-tool",
+  "projectHash": "abc123hash",
+  "startTime": "2026-02-21T01:00:00.000Z",
+  "lastUpdated": "2026-02-21T01:05:00.000Z",
+  "messages": [
+    {"id": "i1", "timestamp": "2026-02-21T01:00:00.000Z", "type": "user", "content": "Check the disk."},
+    {"id": "i2", "timestamp": "2026-02-21T01:00:01.000Z", "type": "info", "content": "Session started."},
+    {"id": "i3", "timestamp": "2026-02-21T01:00:02.000Z", "type": "tool", "content": "df -h", "toolCalls": [{"name": "run_shell_command"}]},
+    {"id": "i4", "timestamp": "2026-02-21T01:00:05.000Z", "type": "gemini", "content": "Plenty of space left."}
+  ]
+}

@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"x72-guid-toolresult","timestamp":"2026-02-21T01:00:00.000Z","cwd":"/tmp/x72-fixture"}
+{"type":"message","id":"t1","timestamp":"2026-02-21T01:00:00.000Z","message":{"role":"user","content":"Run the tests.","timestamp":1771634546390}}
+{"type":"message","id":"t2","timestamp":"2026-02-21T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Running now."}],"timestamp":1771634600100}}
+{"type":"message","id":"t3","timestamp":"2026-02-21T01:00:06.000Z","message":{"role":"toolResult","content":[{"type":"text","text":"42 passed"}],"timestamp":1771634600200}}
+{"type":"message","id":"t4","timestamp":"2026-02-21T01:00:07.000Z","message":{"role":"assistant","content":[{"type":"text","text":"All green."}],"timestamp":1771634600300}}

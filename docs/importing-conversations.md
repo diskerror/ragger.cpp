@@ -50,6 +50,64 @@ consecutive same-sender bubbles into one turn and splits sessions at each
 dropped); `--self="Your Display Name"` is required so it knows which side
 of the chat is you.
 
+## Supported sources
+
+| Format       | Default path (with `--format=`, no path)      | Dedup key                                   | Read-only |
+|--------------|-----------------------------------------------|---------------------------------------------|-----------|
+| `code`       | — (path required)                             | `user_text` + time window (`find_turn_fuzzy`) | yes |
+| `web`        | — (path required)                             | `user_text` + time window (`find_turn_fuzzy`) | yes |
+| `telegram`   | — (path required)                             | `user_text` + time window (`find_turn_fuzzy`) | yes |
+| `openclaw`   | `~/.openclaw/agents/main/sessions/`           | `user_text` + time window (`find_turn_fuzzy`) | yes |
+| `hermes`     | `~/.hermes/state.db`                          | `user_text` + time window (`find_turn_fuzzy`) | yes (`mode=ro&immutable=1`) |
+| `gemini_cli` | `~/.gemini/tmp/*/chats/session-*.json`        | `user_text` + time window (`find_turn_fuzzy`) | yes |
+
+The dedup key is the same for every source: an incoming turn whose
+`user_text` matches a stored turn inside the time window (90 s back,
+1 h forward) grows the stored row instead of inserting a second one.
+Imported messages also land in `history/messages-YYYY-MM.jsonl` — that
+archive is an event log and is never deduplicated; the database is the
+deduped store.
+
+**OpenClaw** (`--format=openclaw`): one session per JSONL file. The first
+line is a session header (`{"type":"session","id":...}`); the rest are
+events, of which only `{"type":"message",...}` lines are conversation —
+`custom`, `model_change`, `thinking_level_change`, `label`,
+`session_info`, `compaction` and `reset` lines are skipped, as are
+messages whose role is not `user`/`assistant` (e.g. `toolResult`).
+Message content is a string or a list of parts; only `text` parts are
+kept (tool calls and thinking blocks are dropped). In a folder,
+`*.jsonl` files import; `*.jsonl.deleted.*` only with
+`--include-deleted`; `sessions.json`, `*.trajectory.jsonl`,
+`*.trajectory-path.json`, `*.bak` and `*.jsonl.reset.*` are never
+transcripts. Point at a non-default folder by passing it as the path:
+`ragger import-conversations ~/some/openclaw/sessions --format=openclaw`.
+
+**Hermes** (`--format=hermes`): the Hermes `state.db` SQLite file,
+opened strictly read-only (`mode=ro&immutable=1` — never written, no
+sidecar WAL). Sessions import in `started_at` order; per session,
+`messages` rows with role `user`/`assistant`, non-blank `content` and
+`_compressed_summary = 0` import, ordered by `(timestamp, id)`.
+`system`/`tool`/`developer` rows, tool-call-only rows (NULL content) and
+synthetic compressed summaries are dropped; `active`, `hidden` and
+`archived` are *not* filtered — Hermes messages import liberally. Each
+turn is filed under the Hermes `sessions.id` and labelled
+`hermes-<source>` (`hermes-cli`, `hermes-telegram`). A copy of the db
+imports the same way: `ragger import-conversations /path/to/state.db
+--format=hermes`.
+
+**Gemini CLI** (`--format=gemini_cli`): one session per JSON file under
+`~/.gemini/tmp/<project-hash>/chats/session-<timestamp>-<uuid>.json`.
+Only `type: "user"` and `type: "gemini"` messages import (`info` and
+`tool` rows are dropped); content is a plain string and an empty one
+(a turn that was only a tool call) drops the row. With no path the
+default root `~/.gemini/tmp` is scanned for `session-*.json` directly
+and under each project hash's `chats/`. Point elsewhere with
+`ragger import-conversations ~/gemini-snap --format=gemini_cli`.
+
+With `--format=openclaw|hermes|gemini_cli` and no path, the default path
+from the table is used. With neither a path nor `--format`, the command
+refuses rather than scanning every default location at once.
+
 ## Basic use
 
 ~~~bash

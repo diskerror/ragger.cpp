@@ -117,6 +117,12 @@ enum class ConversationFormat {
                       // — rejected by import-conversations (no derivable
                       // date without --fdate/--date=), handled instead by
                       // import-conversations's memories path or import-docs.
+    OpenClaw,        // X72: OpenClaw session JSONL — first line
+                     // {"type":"session","id":...}, then {"type":"message",...}
+                     // lines carrying the role inside `message`.
+    Hermes,          // X72: Hermes state.db (SQLite: sessions + messages).
+    GeminiCli,       // X72: Gemini CLI chat JSON — top-level sessionId +
+                     // projectHash + messages[].
     Unknown
 };
 
@@ -192,6 +198,16 @@ struct ImportTurn {
     std::string assistant_text;
     std::string session_id;
     std::string source;        // "claude-code" or "claude-web"
+    // X72: per-message provenance carried by the multi-source importers
+    // (openclaw / hermes / gemini_cli). Empty for the Claude/Telegram
+    // parsers, which have no per-message host id or agent label. The
+    // archive/DB write path does not consume these today (archive dedup
+    // was removed from X72); they exist so a parser's host ids, agent
+    // label and model are observable and testable.
+    std::string source_id;             // host's id for the USER message
+    std::string assistant_source_id;   // host's id for the ASSISTANT message
+    std::string agent;                 // agent label, e.g. "hermes-cli"
+    std::string model;                 // model name from the source, "" when absent
 };
 
 /// Optional filters applied while iterating turns.

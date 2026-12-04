@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"x72-guid-two-turn","timestamp":"2026-02-21T00:42:26.393Z","cwd":"/tmp/x72-fixture"}
+{"type":"message","id":"m1","parentId":null,"timestamp":"2026-02-21T00:42:26.393Z","message":{"role":"user","content":[{"type":"text","text":"What is the capital of France?"}],"timestamp":1771634546390}}
+{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-02-21T00:43:20.100Z","message":{"role":"assistant","content":[{"type":"text","text":"Paris."}],"timestamp":1771634600100}}
+{"type":"message","id":"m3","parentId":"m2","timestamp":"2026-02-21T00:45:00.000Z","message":{"role":"user","content":"And its population?","timestamp":1771634700000}}
+{"type":"message","id":"m4","parentId":"m3","timestamp":"2026-02-21T00:46:40.000Z","message":{"role":"assistant","content":[{"type":"text","text":"About 2.1 million in the city proper."}],"timestamp":1771634800000}}

@@ -1,0 +1,7 @@
+{"type":"session","version":3,"id":"x72-guid-nontypes","timestamp":"2026-02-21T01:00:00.000Z","cwd":"/tmp/x72-fixture"}
+{"type":"message","id":"n1","timestamp":"2026-02-21T01:00:00.000Z","message":{"role":"user","content":"Any news?","timestamp":1771634546390}}
+{"type":"custom","id":"n2","customType":"x72-noise","data":{"note":"not a conversation line"}}
+{"type":"model_change","id":"n3","model":"gpt-someone"}
+{"type":"message","id":"n4","timestamp":"2026-02-21T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"None."}],"timestamp":1771634600100}}
+{"type":"reset","id":"n5"}
+{"type":"compaction","id":"n6","summary":"ignored"}

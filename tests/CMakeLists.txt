@@ -157,3 +157,13 @@ add_test(NAME test_budget COMMAND test_budget)
 add_executable(test_coverage test_coverage.cpp)
 target_link_libraries(test_coverage PRIVATE ragger_core)
 add_test(NAME test_coverage COMMAND test_coverage)
+
+# X72: multi-source conversation import (OpenClaw JSONL, Hermes SQLite,
+# Gemini CLI JSON). Fixtures are synthetic (tests/fixtures/import/); the
+# CLI no-arg check spawns the freshly-built ragger on a scratch base.
+add_executable(test_import_sources test_import_sources.cpp)
+target_link_libraries(test_import_sources PRIVATE ragger_core)
+target_compile_definitions(test_import_sources PRIVATE
+    X72_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/import"
+    RAGGER_BIN="$<TARGET_FILE:ragger>")
+add_test(NAME test_import_sources COMMAND test_import_sources)

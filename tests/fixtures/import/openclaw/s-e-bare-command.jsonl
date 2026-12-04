@@ -1,0 +1,5 @@
+{"type":"session","version":3,"id":"x72-guid-bare-cmd","timestamp":"2026-02-21T01:00:00.000Z","cwd":"/tmp/x72-fixture"}
+{"type":"message","id":"b1","timestamp":"2026-02-21T01:00:00.000Z","message":{"role":"user","content":"Hello there.","timestamp":1771634546390}}
+{"type":"message","id":"b2","timestamp":"2026-02-21T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Hi! How can I help?"}],"timestamp":1771634600100}}
+{"type":"message","id":"b3","timestamp":"2026-02-21T01:00:10.000Z","message":{"role":"user","content":"/clear","timestamp":1771634600200}}
+{"type":"message","id":"b4","timestamp":"2026-02-21T01:00:11.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Context cleared."}],"timestamp":1771634600300}}
