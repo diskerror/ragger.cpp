@@ -381,6 +381,9 @@ interface RaggerTransport {
   call(tool: string, args: Record<string, unknown>): Promise<unknown>;
   /** One conversation message (X58 per-message capture). HTTP: POST /message; MCP: capture_message. */
   captureMessage(message: Record<string, unknown>): Promise<unknown>;
+  /** Session boundary (X71): close the session's open turn + queue episode close.
+   *  HTTP: POST /session/<id>/boundary (empty body); MCP: session_boundary. */
+  sessionBoundary(sessionId: string): Promise<unknown>;
   health(): Promise<{ status: string; memories?: number }>;
   status(): Promise<unknown>;
 }
@@ -415,6 +418,15 @@ function makeHttpTransport(serverUrl: string): RaggerTransport {
     async captureMessage(message) {
       return raggerFetch(serverUrl, "/message", message, CAPTURE_TIMEOUT_MS);
     },
+    async sessionBoundary(sessionId) {
+      // Empty body: pass {} so raggerFetch issues a POST (no body => GET).
+      return raggerFetch(
+        serverUrl,
+        `/session/${encodeURIComponent(sessionId)}/boundary`,
+        {},
+        CAPTURE_TIMEOUT_MS,
+      );
+    },
     async health() {
       return raggerFetch(serverUrl, "/health") as Promise<{ status: string; memories: number }>;
     },
@@ -442,6 +454,9 @@ function makeMcpTransport(client: McpClient): RaggerTransport {
     },
     async captureMessage(message) {
       return withTimeout(client.callTool("capture_message", message), CAPTURE_TIMEOUT_MS);
+    },
+    async sessionBoundary(sessionId) {
+      return withTimeout(client.callTool("session_boundary", { session_id: sessionId }), CAPTURE_TIMEOUT_MS);
     },
     async health() {
       // If MCP client is running, it's healthy
@@ -822,6 +837,33 @@ const raggerPlugin = {
         }
       });
     }
+
+    // ========================================================================
+    // Session boundary (X71): a session switch hard-closes the OLD session.
+    // ========================================================================
+    // OpenClaw's `session_end` hook fires with the ended session's id and a
+    // reason (host src/plugins/hook-types.ts:562-583: reason is one of
+    // new|reset|idle|daily|compaction|deleted|shutdown|restart|unknown). Only
+    // a genuine switch to a new conversation ("new" | "reset") is a hard close
+    // here: "shutdown"/"restart" resume the same session (never send a boundary
+    // on a restart that resumes), and "idle"/"daily"/"compaction" are not a
+    // user switch. Fire-and-forget — the host awaits hooks, so the bounded POST
+    // settles on its own and no error is ever raised into the host.
+    api.on("session_end", async (event: Record<string, unknown>) => {
+      if (!transport) return;
+      try {
+        const ev = event;
+        const reason = typeof ev.reason === "string" ? ev.reason : "";
+        if (reason !== "new" && reason !== "reset") return;
+        const sessionId = typeof ev.sessionId === "string" ? ev.sessionId : "";
+        if (!sessionId) return;
+        const t = transport;
+        void t.sessionBoundary(sessionId).catch((err) =>
+          api.logger.warn(`ragger: session boundary failed: ${String(err)}`));
+      } catch (err) {
+        api.logger.warn(`ragger: session boundary failed: ${String(err)}`);
+      }
+    });
 
     // ========================================================================
     // Transport initialization helpers

@@ -7,9 +7,10 @@
 # and the live daemon are never touched.
 #
 # Checks (same shape as X59):
-#  * installer twice → exactly one Ragger BeforeAgent, AfterAgent and
-#    PreCompress(matcher 'manual') entry, foreign BeforeAgent hook intact,
-#    foreign MCP server intact, dated backup exists, script executable;
+#  * installer twice → exactly one Ragger BeforeAgent, AfterAgent,
+#    PreCompress(matcher 'manual') and SessionEnd(matcher 'clear') entry,
+#    foreign BeforeAgent hook intact, foreign MCP server intact, dated backup
+#    exists, script executable;
 #  * piping sample payloads into the installed script (fake running) →
 #    correct /message POSTs (roles, text, session_guid, agent=gemini-cli,
 #    created_ms derived from the payload timestamp), no source_id, empty
@@ -109,6 +110,13 @@ assert len(pc) == 1, f"exactly one Ragger PreCompress entry, got {pc}"
 assert any(e.get("matcher") == "manual" for e in hooks.get("PreCompress", [])
            for h in e.get("hooks", []) if new in h.get("command", "")), \
     "the Ragger PreCompress entry must use matcher 'manual'"
+
+# X71: SessionEnd wired to boundary with matcher 'clear' (excludes exit/logout).
+se = ragger_cmds("SessionEnd")
+assert len(se) == 1, f"exactly one Ragger SessionEnd entry, got {se}"
+assert any(e.get("matcher") == "clear" for e in hooks.get("SessionEnd", [])
+           for h in e.get("hooks", []) if new in h.get("command", "")), \
+    "the Ragger SessionEnd entry must use matcher 'clear'"
 
 # foreign BeforeAgent hook survives
 foreign = [h.get("command", "")

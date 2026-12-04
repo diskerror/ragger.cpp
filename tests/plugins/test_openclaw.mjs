@@ -116,6 +116,15 @@ async function waitForCount(logPath, n, timeoutMs = 5000) {
   return false;
 }
 
+async function waitFor(logPath, pred, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred(readPosts(logPath))) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
 function waitForPort(port, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolve, reject) => {
@@ -257,6 +266,27 @@ try {
   await new Promise((r) => setTimeout(r, 300));
   check("incognito (messages: []): no POSTs",
     readPosts(logPath).length === before);
+
+  // X71: session_end boundary — only a genuine switch (new/reset) hard-closes.
+  const sessionEnd = handlers.get("session_end");
+  check("session_end hook registered", typeof sessionEnd === "function",
+    `keys=[${[...handlers.keys()]}]`);
+  await sessionEnd({ sessionId: "oc-new", reason: "new" });
+  check("session_end(new) posts one boundary",
+    await waitFor(logPath, (ps) => ps.some((p) => p.path === "/session/oc-new/boundary")),
+    "no boundary POST");
+  await sessionEnd({ sessionId: "oc-reset", reason: "reset" });
+  check("session_end(reset) posts one boundary",
+    await waitFor(logPath, (ps) => ps.some((p) => p.path === "/session/oc-reset/boundary")),
+    "no boundary POST");
+  let b0 = readPosts(logPath).length;
+  await sessionEnd({ sessionId: "oc-shut", reason: "shutdown" });
+  await sessionEnd({ sessionId: "oc-restart", reason: "restart" });
+  await sessionEnd({ sessionId: "oc-idle", reason: "idle" });
+  await sessionEnd({ sessionId: "oc-comp", reason: "compaction" });
+  await new Promise((r) => setTimeout(r, 300));
+  check("session_end(shutdown/restart/idle/compaction) sends no boundary",
+    readPosts(logPath).length === b0, `got ${readPosts(logPath).length - b0} new`);
 
   // Failed daemon: restart the fake with --fail on the SAME port (the
   // transport is already connected); no exception escapes the handler.

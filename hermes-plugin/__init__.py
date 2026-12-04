@@ -1269,6 +1269,32 @@ class RaggerMemoryProvider(MemoryProvider):
         except Exception as exc:      # the boundary must never break the host
             logger.debug("Ragger boundary failed for %s: %s", session_guid, exc)
 
+    def _boundary_async(self, session_guid: str) -> None:
+        """Fire a session boundary off-thread (X71): the host hook returns
+        immediately and a slow/unreachable daemon never blocks it. The POST
+        itself stays bounded at 4 s inside session_boundary; errors are logged
+        at debug there. A daemon thread never keeps the process alive."""
+        if not session_guid:
+            return
+        threading.Thread(target=self.session_boundary, args=(session_guid,),
+                         daemon=True, name="ragger-boundary").start()
+
+    def on_session_switch(self, new_session_id: str, *,
+                          parent_session_id: str = "", reset: bool = False,
+                          rewound: bool = False, **kwargs) -> None:
+        """Hermes reassigned the session id mid-process (memory_provider.py:200).
+
+        A genuinely new conversation (``reset`` True — /new, /reset) ends the
+        previous one: hard-close the OLD session (``parent_session_id``) through
+        the X55 boundary verb, fire-and-forget. ``reset`` is False for /resume,
+        /branch and compression (compression's boundary is the post_compaction
+        hook instead), so nothing is sent for those — and never for the new
+        session id, and never on a plain restart that resumes the same session
+        (a restart calls initialize(), not on_session_switch).
+        """
+        if reset and parent_session_id:
+            self._boundary_async(parent_session_id)
+
     # ------------------------------------------------------------------
     # Spool: turns the daemon could not take
     # ------------------------------------------------------------------
@@ -1631,22 +1657,31 @@ def register(ctx) -> None:
     # unknown name at registration but still stores and dispatches the callback.
     ctx.register_hook("post_turn_finalized", _capture_interrupted_turn)
 
-    def _boundary_on_compress(command="", **hook_kwargs) -> None:
-        """Manual-compaction boundary (X55 table, Hermes row).
+    def _boundary_on_compaction(session_id: str = "", old_session_id: str = "",
+                                reason: str = "", **hook_kwargs) -> None:
+        """Manual-compaction boundary (X55 table, Hermes row; moved off
+        pre_command in X71).
 
-        pre_command is an observer-only hook that fires BEFORE the command
-        runs (cli.py, gateway/session_commands.py), so the open turn closes
-        before the summary is cut. The canonical name of /compress is
-        "compress" (hermes_cli/commands.py CommandDef). Automatic compaction
-        never fires a command, so nothing is sent for it. Never vetoes:
-        pre_command ignores return values; we return nothing anyway.
+        ``post_compaction`` fires after a committed compaction
+        (agent/compaction_events.py:239-250 invoke_hook kwargs: session_id,
+        old_session_id, kind, reason, before_tokens, after_tokens,
+        messages_removed). ``reason`` is the compaction trigger; the manual
+        value is exactly "manual" (compaction_events.py:39 _TRIGGERS, :44
+        _TRIGGER_CLASSES). Any other reason (automatic: turn_start_threshold,
+        pre_api, overflow, ...) or a missing reason sends nothing.
+
+        The session to close is ``old_session_id`` when non-empty (a rotating
+        compaction moved the live transcript off the id whose turn is open),
+        else ``session_id``. Both empty → nothing. Fire-and-forget on a daemon
+        thread so the hook returns immediately; Ragger is not Hermes's
+        compressor yet, so firing after the compaction is fine.
         """
-        if str(command).lstrip("/") != "compress":
+        if reason != "manual":
             return
-        # Same session id capture uses: on local surfaces (CLI/Ink/Desktop)
-        # session_key is the session's own id; fall back to this provider's
-        # initialized session id.
-        provider.session_boundary(str(hook_kwargs.get("session_key") or "")
-                                  or provider._session_id)
+        target = old_session_id or session_id
+        if not target:
+            logger.debug("Ragger boundary: post_compaction had no session id; skipped")
+            return
+        provider._boundary_async(target)
 
-    ctx.register_hook("pre_command", _boundary_on_compress)
+    ctx.register_hook("post_compaction", _boundary_on_compaction)

@@ -98,6 +98,18 @@ async function waitForCount(logPath, n, timeoutMs = 5000) {
   return false;
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Wait until `pred(posts)` is true over the full POST list.
+async function waitFor(logPath, pred, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (pred(readPosts(logPath))) return true;
+    await sleep(50);
+  }
+  return false;
+}
+
 const fakes = [];
 function startFake(port, logPath, fail) {
   const args = [FAKE, String(port), logPath];
@@ -113,6 +125,9 @@ function makeCtx() {
   const hooks = new Map();
   const storage = new Map();
   let contextImpl = async () => [];
+  // Controllable event bus: pushEvent() wakes the plugin's subscription loop.
+  const eventQueue = [];
+  let wake = null;
   const ctx = {
     session: {
       hook(name, callback) { hooks.set(name, callback); return Promise.resolve({ dispose: async () => {} }); },
@@ -124,9 +139,30 @@ function makeCtx() {
       remove: async (k) => { storage.delete(k); },
       scan: async () => ({ items: [] }),
     },
-    // no `event` domain: the boundary wiring must be skipped, not crash.
+    event: {
+      subscribe({ signal } = {}) {
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              async next() {
+                while (eventQueue.length === 0) {
+                  if (signal && signal.aborted) return { done: true, value: undefined };
+                  await new Promise((r) => { wake = r; });
+                }
+                if (signal && signal.aborted) return { done: true, value: undefined };
+                return { done: false, value: eventQueue.shift() };
+              },
+            };
+          },
+        };
+      },
+    },
   };
-  return { ctx, hooks, storage, setContext: (fn) => { contextImpl = fn; } };
+  const pushEvent = (e) => {
+    eventQueue.push(e);
+    if (wake) { const w = wake; wake = null; w(); }
+  };
+  return { ctx, hooks, storage, setContext: (fn) => { contextImpl = fn; }, pushEvent };
 }
 
 // --- run ------------------------------------------------------------------
@@ -141,7 +177,7 @@ try {
   await waitForHealth(port);
   process.env.RAGGER_URL = `http://127.0.0.1:${port}`;
 
-  const { ctx, hooks, setContext } = makeCtx();
+  const { ctx, hooks, setContext, pushEvent } = makeCtx();
   plugin.setup(ctx);
   check("prompt + experimental.idle hooks registered",
     hooks.has("prompt") && hooks.has("experimental.idle"), `got [${[...hooks.keys()]}]`);
@@ -209,6 +245,84 @@ try {
   check("context() throws: hook does not throw out", !threw);
   check("context() throws: no new POSTs", readPosts(logPath).length === before,
     `got ${readPosts(logPath).length - before} new`);
+
+  // 5. Boundary event shape (X71): fields nested under `data`.
+  let b = readPosts(logPath).length;
+  pushEvent({ type: "session.compaction.started", data: { sessionID: S, reason: "manual" } });
+  check("manual compaction event -> one boundary POST",
+    await waitFor(logPath, (ps) => ps.filter((p) => p.path === `/session/${S}/boundary`).length >= 1),
+    `no boundary POST`);
+  b = readPosts(logPath).length;
+  pushEvent({ type: "session.compaction.started", data: { sessionID: S, reason: "auto" } });
+  await sleep(300);
+  check("auto compaction event -> no boundary", readPosts(logPath).length === b,
+    `got ${readPosts(logPath).length - b} new`);
+  b = readPosts(logPath).length;
+  pushEvent({ type: "session.compaction.started", reason: "manual", sessionID: S }); // flat/wrong shape
+  await sleep(300);
+  check("flat (wrong-shape) compaction event -> no boundary", readPosts(logPath).length === b,
+    `got ${readPosts(logPath).length - b} new`);
+
+  // 6. Cursor survives compaction (X71): a1 disappears from context().
+  const S2 = "ses_opencode_2";
+  setContext(async () => [
+    { id: "u1", type: "user", content: [{ type: "text", text: "q1" }], time: { created: 1000 } },
+    { id: "a1", type: "assistant", content: [{ type: "text", text: "r1" }], time: { created: 1001 } },
+  ]);
+  let c2 = readPosts(logPath).length;
+  await hooks.get("experimental.idle")({ sessionID: S2 });
+  check("idle posts a1", await waitForCount(logPath, c2 + 1), `got ${readPosts(logPath).length - c2}`);
+  setContext(async () => [
+    { id: "sum", type: "summary", content: [{ type: "text", text: "summary" }], time: { created: 1002 } },
+    { id: "u2", type: "user", content: [{ type: "text", text: "q2" }], time: { created: 1003 } },
+    { id: "a2", type: "assistant", content: [{ type: "text", text: "r2" }], time: { created: 1004 } },
+  ]);
+  c2 = readPosts(logPath).length;
+  await hooks.get("experimental.idle")({ sessionID: S2 });
+  await sleep(300);
+  let n2 = readPosts(logPath).slice(c2).filter((p) => p.path === "/message");
+  check("after compaction posts only a2 (cursor by created_ms)",
+    n2.length === 1 && n2[0].body.text === "r2", JSON.stringify(n2.map((p) => p.body.text)));
+  c2 = readPosts(logPath).length;
+  await hooks.get("experimental.idle")({ sessionID: S2 });
+  await sleep(300);
+  check("idle again after compaction -> 0 new", readPosts(logPath).length === c2,
+    `got ${readPosts(logPath).length - c2} new`);
+
+  // 7. Legacy string cursor not found -> 0 posts, then only newer replies.
+  const S3 = "ses_opencode_3";
+  await ctx.storage.set("ragger/last-posted/" + S3, "gone-id"); // X61 string cursor, id gone
+  setContext(async () => [
+    { id: "x1", type: "assistant", content: [{ type: "text", text: "old" }], time: { created: 2000 } },
+  ]);
+  let c3 = readPosts(logPath).length;
+  await hooks.get("experimental.idle")({ sessionID: S3 });
+  await sleep(300);
+  check("legacy string cursor not found -> 0 posts", readPosts(logPath).length === c3,
+    `got ${readPosts(logPath).length - c3} new`);
+  setContext(async () => [
+    { id: "x1", type: "assistant", content: [{ type: "text", text: "old" }], time: { created: 2000 } },
+    { id: "x2", type: "assistant", content: [{ type: "text", text: "newer" }], time: { created: 2001 } },
+  ]);
+  c3 = readPosts(logPath).length;
+  await hooks.get("experimental.idle")({ sessionID: S3 });
+  await sleep(300);
+  let n3 = readPosts(logPath).slice(c3).filter((p) => p.path === "/message");
+  check("after legacy cursor, next idle posts only the newer reply",
+    n3.length === 1 && n3[0].body.text === "newer", JSON.stringify(n3.map((p) => p.body.text)));
+
+  // 8. created_ms from a DateTime-shaped { epochMillis } is sent as-is.
+  const S4 = "ses_opencode_4";
+  setContext(async () => [
+    { id: "e1", type: "assistant", content: [{ type: "text", text: "epoch" }],
+      time: { created: { epochMillis: 1234567890123 } } },
+  ]);
+  let c4 = readPosts(logPath).length;
+  await hooks.get("experimental.idle")({ sessionID: S4 });
+  check("epochMillis-shaped created -> a POST arrives", await waitForCount(logPath, c4 + 1));
+  let ep = readPosts(logPath).slice(c4).find((p) => p.path === "/message");
+  check("created_ms equals the epochMillis value",
+    ep?.body.created_ms === 1234567890123, String(ep?.body.created_ms));
 
   stopFakes();
 } catch (err) {

@@ -134,7 +134,16 @@ function modelRef(model: unknown): string | undefined {
   return typeof m.providerID === "string" ? `${m.providerID}/${m.id}` : m.id;
 }
 
-/** Host timestamp (ms) when present, else wall clock at receipt. */
+/** Host timestamp (ms) when present, else wall clock at receipt.
+ *
+ * `time.created` is an Effect `DateTime.Utc` in the schema
+ * (schema/src/session-message.ts:34 `time: Schema.Struct({ created:
+ * DateTimeUtcFromMillis })`). The promise adapter encodes the context result
+ * (plugin/src/promise/adapter.ts:316 `compiled.encode(result)`), and
+ * `DateTimeUtcFromMillis` encodes via `DateTime.toEpochMillis`
+ * (schema/src/schema.ts:36-40), so a plugin normally receives a NUMBER. Handle
+ * number, a JS `Date`, and an un-encoded `{ epochMillis }` object defensively;
+ * fall back to the wall clock only when none applies. */
 function createdMs(time: unknown): number {
   if (time && typeof time === "object") {
     const created = (time as { created?: unknown }).created;
@@ -142,6 +151,10 @@ function createdMs(time: unknown): number {
     if (created instanceof Date) {
       const ms = created.getTime();
       if (!Number.isNaN(ms)) return ms;
+    }
+    if (created && typeof created === "object") {
+      const em = (created as { epochMillis?: unknown }).epochMillis;
+      if (typeof em === "number") return em;
     }
   }
   return Date.now();
@@ -172,22 +185,52 @@ const raggerPlugin: Plugin.Plugin = {
     });
 
     // 2. Assistant message — `experimental.idle` → context(), deduped by a
-    //    per-session cursor (the last message id we have already seen).
+    //    per-session cursor. `ctx.session.context()` returns only the messages
+    //    since the latest completed compaction (core/src/session/store.ts:206 →
+    //    SessionHistory.load(db, sessionID, "latest")), so a bare id cursor
+    //    breaks after a compaction drops that message. The cursor is therefore
+    //    `{ id, created_ms }` of the last message seen:
+    //      * no cursor            → post all (first idle);
+    //      * id found in the list → post everything after it;
+    //      * id gone (compaction) → post messages whose created_ms > the
+    //        stored created_ms;
+    //      * legacy string cursor → id-only: found → as now; not found → post
+    //        nothing this idle (avoid a duplicate flood) and store the new form.
     void ctx.session.hook("experimental.idle", async (input) => {
       try {
         const sessionID = input.sessionID;
         if (!sessionID) return;
-        const messages = await ctx.session.context({ sessionID });
+        type IdleMsg = {
+          id: string;
+          type?: string;
+          time?: unknown;
+          model?: unknown;
+          content?: unknown;
+        };
+        const messages = (await ctx.session.context({ sessionID })) as IdleMsg[];
         const cursorKey = CURSOR_PREFIX + sessionID;
-        const cursor = (await ctx.storage.get(cursorKey)) as string | undefined;
+        const raw = await ctx.storage.get(cursorKey);
 
-        // Post assistant text for every message strictly after the cursor.
-        let posting = cursor === undefined;
-        for (const message of messages) {
-          if (!posting) {
-            if (message.id === cursor) posting = true;
-            continue;
+        let toPost: IdleMsg[];
+        if (raw === undefined || raw === null) {
+          toPost = messages;
+        } else if (typeof raw === "string") {
+          const idx = messages.findIndex((m) => m.id === raw);
+          toPost = idx >= 0 ? messages.slice(idx + 1) : [];
+        } else {
+          const cur = raw as { id?: unknown; created_ms?: unknown };
+          const idx =
+            typeof cur.id === "string" ? messages.findIndex((m) => m.id === cur.id) : -1;
+          if (idx >= 0) {
+            toPost = messages.slice(idx + 1);
+          } else {
+            const since =
+              typeof cur.created_ms === "number" ? cur.created_ms : Number.POSITIVE_INFINITY;
+            toPost = messages.filter((m) => createdMs((m as { time?: unknown }).time) > since);
           }
+        }
+
+        for (const message of toPost) {
           if (message.type !== "assistant") continue;
           const text = assistantText(message);
           if (!text) continue;
@@ -204,9 +247,13 @@ const raggerPlugin: Plugin.Plugin = {
           await postJson("/message", payload);
         }
 
-        // Advance the cursor to the last message we saw this idle.
+        // Advance the cursor to the last message we saw this idle (new form).
         if (messages.length > 0) {
-          await ctx.storage.set(cursorKey, messages[messages.length - 1].id);
+          const last = messages[messages.length - 1];
+          await ctx.storage.set(cursorKey, {
+            id: last.id,
+            created_ms: createdMs((last as { time?: unknown }).time),
+          });
         }
       } catch {
         // never throw into the host
@@ -216,6 +263,16 @@ const raggerPlugin: Plugin.Plugin = {
     // 3. Manual-compaction boundary — `session.compaction.started` with
     //    reason "manual" closes the open turn (X55). Automatic compaction is
     //    ignored. Guarded so a host without an event domain is fine.
+    //
+    //    Bus events carry their fields under `data`: schema/src/event.ts:108-116
+    //    `durable()` returns `{ id, created, metadata?, type, durable, location?,
+    //    data }`, and the promise adapter re-encodes each event through the
+    //    OpenCodeEvent schema (plugin/src/promise/adapter.ts:370-383), so the
+    //    plugin reads `event.data.*` (the pattern core/src/plugin/goal.ts:296
+    //    uses: `event.data.sessionID`). The compaction payload is
+    //    `{ sessionID, reason: "auto"|"manual", inputID? }`
+    //    (schema/src/session-event.ts:598-607 + Base at :29-31). Post
+    //    fire-and-forget: one slow daemon must not delay later events.
     if (ctx.event && typeof ctx.event.subscribe === "function") {
       const controller = new AbortController();
       void (async () => {
@@ -224,14 +281,12 @@ const raggerPlugin: Plugin.Plugin = {
             types: ["session.compaction.started"],
             signal: controller.signal,
           })) {
-            if (
-              event.type === "session.compaction.started" &&
-              (event as { reason?: unknown }).reason === "manual"
-            ) {
-              const sessionID = (event as { sessionID?: unknown }).sessionID;
-              if (typeof sessionID === "string" && sessionID) {
-                await postJson(`/session/${sessionID}/boundary`);
-              }
+            if (event.type !== "session.compaction.started") continue;
+            const data = (event as { data?: { reason?: unknown; sessionID?: unknown } }).data;
+            if (!data || data.reason !== "manual") continue;
+            const sessionID = data.sessionID;
+            if (typeof sessionID === "string" && sessionID) {
+              void postJson(`/session/${sessionID}/boundary`);
             }
           }
         } catch {

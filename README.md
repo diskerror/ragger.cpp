@@ -255,15 +255,19 @@ before editing any host config. See
 [Agent integration](docs/agent-integration.md) for the full table with
 manual-compaction boundary support and known gaps.
 
-| Host | Installer | Captured (per message) |
-|------|-----------|------------------------|
-| Hermes | `scripts/install-hermes.sh` | user + assistant via `sync_turn` |
-| OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end` (deduped) |
-| Claude Code | `scripts/install-claude-code.sh` | user `UserPromptSubmit` + assistant `Stop` |
-| Gemini CLI | `scripts/install-gemini-cli.sh` | user `BeforeAgent` + assistant `AfterAgent` |
-| OpenCode | `scripts/install-opencode.sh` | user `prompt` + assistant `experimental.idle` (deduped) |
-| Agent Zero | `scripts/install-agent-zero.sh` | user `monologue_start` + assistant `monologue_end` (root agent only) |
-| Codex CLI | `scripts/install-codex.sh` | user `UserPromptSubmit` + assistant `Stop` |
+| Host | Installer | Captured (per message) | Session end → boundary |
+|------|-----------|------------------------|------------------------|
+| Hermes | `scripts/install-hermes.sh` | user + assistant via `sync_turn` | `post_compaction` (manual) + `on_session_switch` (reset) |
+| OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end` (deduped) | `session_end` (reason `new`/`reset`) |
+| Claude Code | `scripts/install-claude-code.sh` | user `UserPromptSubmit` + assistant `Stop` | none (no source checkout to verify a safe reason) |
+| Gemini CLI | `scripts/install-gemini-cli.sh` | user `BeforeAgent` + assistant `AfterAgent` | `PreCompress` (manual) + `SessionEnd` (reason `clear`) |
+| OpenCode | `scripts/install-opencode.sh` | user `prompt` + assistant `experimental.idle` (deduped) | `session.compaction.started` (reason `manual`) |
+| Agent Zero | `scripts/install-agent-zero.sh` | user `monologue_start` + assistant `monologue_end` (root agent only) | none (`reset` keeps the same session id — no boundary target) |
+| Codex CLI | `scripts/install-codex.sh` | user `UserPromptSubmit` + assistant `Stop` | none (`SessionEnd` reason is always `other`, fires on idle/teardown) |
+
+A boundary hard-closes the **old** session's open turn (`POST /session/<id>/boundary`,
+MCP `session_boundary`), fire-and-forget. A plain process restart that resumes
+the same session never sends one.
 
 **Not supported** (no hook captures every message without a model decision):
 

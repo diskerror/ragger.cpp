@@ -20,8 +20,11 @@ Checks (X57):
   * fake --fail: no exception escapes, 2 payloads land in the spool tagged
     with their path; after the fake recovers, replay posts them in order;
   * a legacy spool line (no path tag) still replays to /turn;
-  * the pre_command boundary hook: /compress -> one
-    POST /session/<id>/boundary; any other command -> nothing.
+  * the X71 boundary hooks: post_compaction(reason="manual") -> one
+    POST /session/<old>/boundary (old_session_id, else session_id); automatic
+    or missing reason -> nothing; on_session_switch(reset=True) -> boundary for
+    parent_session_id, reset=False -> nothing; no pre_command hook registered;
+    the hook returns immediately while a slow daemon delays.
 """
 
 import importlib.util
@@ -96,22 +99,24 @@ def free_port() -> int:
 
 
 class Fake:
-    def __init__(self, log_path, fail=False):
+    def __init__(self, log_path, fail=False, delay=0.0):
         self.port = free_port()
         self.log_path = log_path
         cmd = [sys.executable, str(FAKE), str(self.port), log_path]
         if fail:
             cmd.append("--fail")
+        if delay:
+            cmd += ["--delay", str(delay)]
         self.proc = subprocess.Popen(cmd)
+        # Up = the port accepts a TCP connection. A plain connect (not an HTTP
+        # probe) is delay-independent: a --delay fake sleeps before answering
+        # even /health, so an HTTP probe would never confirm it.
         deadline = time.time() + 10
         while time.time() < deadline:
             try:
-                with urllib.request.urlopen(
-                        f"http://127.0.0.1:{self.port}/health", timeout=1.0):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=1.0):
                     return
-            except urllib.error.HTTPError:
-                return          # answered (even 500 in --fail mode) = up
-            except Exception:
+            except OSError:
                 time.sleep(0.05)
         raise RuntimeError("fake_ragger.py did not start")
 
@@ -205,7 +210,15 @@ try:
     check(len(new) == 2 and all(b["session_guid"] == "" for _, b in new),
           f"empty session_id -> 2 POSTs with session_guid '', got {new}")
 
-    # --- 6. boundary hook: pre_command /compress -> one boundary POST -----
+    # --- 6. boundary hooks: post_compaction + on_session_switch (X71) -----
+    def wait_posts(log_path, n, timeout=5.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if len(posts(log_path)) >= n:
+                return True
+            time.sleep(0.05)
+        return False
+
     class FakeCtx:
         def __init__(self):
             self.hooks = {}
@@ -224,15 +237,79 @@ try:
     reg._flags_warned = True
     reg._socket_enable = False
     reg._base_url = f"http://127.0.0.1:{fake.port}"
-    pre = ctx.hooks.get("pre_command", [])
-    check(len(pre) == 1, f"register() must register one pre_command hook, got {len(pre)}")
+
+    # X71: the pre_command boundary is gone; post_compaction replaces it.
+    def ck(name, ok, detail=""):
+        if not ok:
+            raise AssertionError(f"{name}: {detail}")
+
+    ck("pre_command hook is NOT registered (X71)",
+       "pre_command" not in ctx.hooks, f"hooks={list(ctx.hooks)}")
+    post = ctx.hooks.get("post_compaction", [])
+    ck("register() registers one post_compaction hook", len(post) == 1, f"got {len(post)}")
+    hook = post[0]
+
+    # manual compaction with a rotated session -> boundary for the OLD id.
     n = len(posts(LOG))
-    pre[0](command="help", session_key="sess-A")
-    check(len(posts(LOG)) == n, "a non-compress command must send nothing")
-    pre[0](command="compress", session_key="sess-A")
+    hook(session_id="sess-new", old_session_id="sess-old", reason="manual")
+    ck("post_compaction manual posts one boundary for old_session_id",
+       wait_posts(LOG, n + 1), f"got {posts(LOG, n)}")
     new = posts(LOG, n)
-    check(len(new) == 1 and new[0][0] == "/session/sess-A/boundary",
-          f"/compress must POST exactly one boundary, got {new}")
+    ck("boundary path is /session/sess-old/boundary",
+       len(new) == 1 and new[0][0] == "/session/sess-old/boundary", f"got {new}")
+
+    # empty old_session_id -> boundary for session_id.
+    n = len(posts(LOG))
+    hook(session_id="sess-live", old_session_id="", reason="manual")
+    ck("empty old_session_id falls back to session_id",
+       wait_posts(LOG, n + 1) and posts(LOG, n)[0][0] == "/session/sess-live/boundary",
+       f"got {posts(LOG, n)}")
+
+    # automatic reasons send nothing (the source's automatic values).
+    n = len(posts(LOG))
+    hook(session_id="sess-auto", old_session_id="sess-auto-old", reason="auto")
+    hook(session_id="sess-auto", old_session_id="sess-auto-old", reason="turn_start_threshold")
+    hook(session_id="sess-auto", old_session_id="sess-auto-old")  # missing reason
+    time.sleep(0.3)
+    ck("automatic / missing reason sends no boundary", len(posts(LOG)) == n,
+       f"got {posts(LOG, n)}")
+
+    # both ids empty -> nothing.
+    n = len(posts(LOG))
+    hook(session_id="", old_session_id="", reason="manual")
+    time.sleep(0.3)
+    ck("post_compaction with no session id sends nothing", len(posts(LOG)) == n,
+       f"got {posts(LOG, n)}")
+
+    # on_session_switch: reset=True closes the parent; reset=False sends nothing.
+    n = len(posts(LOG))
+    reg.on_session_switch("sess-next", parent_session_id="sess-prev", reset=True)
+    ck("on_session_switch(reset=True) posts boundary for parent_session_id",
+       wait_posts(LOG, n + 1) and posts(LOG, n)[0][0] == "/session/sess-prev/boundary",
+       f"got {posts(LOG, n)}")
+    n = len(posts(LOG))
+    reg.on_session_switch("sess-next", parent_session_id="sess-prev", reset=False)  # /resume,/branch,compression
+    reg.on_session_switch("sess-next", parent_session_id="", reset=True)            # no parent
+    time.sleep(0.3)
+    ck("on_session_switch(reset=False or no parent) sends nothing",
+       len(posts(LOG)) == n, f"got {posts(LOG, n)}")
+
+    # fire-and-forget: a 3 s slow daemon must not block the hook (< 0.5 s).
+    fake.stop()
+    fake = Fake(LOG, delay=3.0)
+    reg._base_url = f"http://127.0.0.1:{fake.port}"
+    n = len(posts(LOG))
+    t0 = time.time()
+    hook(session_id="sess-slow", old_session_id="sess-slow-old", reason="manual")
+    elapsed = time.time() - t0
+    ck("post_compaction returns immediately while the daemon delays 3 s",
+       elapsed < 0.5, f"hook call took {elapsed:.2f}s")
+    ck("the boundary POST still lands after the delay",
+       wait_posts(LOG, n + 1, timeout=6.0), f"got {posts(LOG, n)}")
+    fake.stop()
+    fake = Fake(LOG)
+    reg._base_url = f"http://127.0.0.1:{fake.port}"
+
 
     # --- 7. fake --fail: no exception, 2 payloads spool -------------------
     fake.stop()

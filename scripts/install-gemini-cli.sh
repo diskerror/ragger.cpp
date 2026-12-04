@@ -14,15 +14,21 @@
 #      (the settings schema has an `mcpServers` map — settingsSchema.ts:165)
 #      so the search / store / capture tools appear in every Gemini session.
 #   3. Installs ~/.ragger/hooks/gemini-capture-message.sh and wires it
-#      three times in ~/.gemini/settings.json (X60):
+#      four times in ~/.gemini/settings.json (X60, X71):
 #        BeforeAgent            → role user     (POST /message, .prompt)
 #        AfterAgent             → role assistant(POST /message, .prompt_response)
 #        PreCompress(manual)    → boundary      (POST /session/<id>/boundary)
+#        SessionEnd(clear)      → boundary      (POST /session/<id>/boundary)
 #      Hooks live under the `hooks` key of the same settings.json
 #      (settingsSchema.ts:2613; each event is an array of
 #      {matcher?, hooks:[{type:"command", command, timeout?(ms)}]}).
 #      `hooksConfig.enabled` defaults to true (settingsSchema.ts:2581), so no
 #      extra enable step is needed.
+#      The SessionEnd matcher is "clear" only: the host fires SessionEnd on
+#      process exit too (AppContainer.tsx:657, gemini.tsx:814, reason "exit"),
+#      and a matcher is compared against the reason (hookEventHandler.ts:198,
+#      hookPlanner.ts:94-95), so "clear" excludes exit/logout/other — a plain
+#      restart that resumes the same session never sends a boundary.
 #
 # The config edit is conservative: a dated backup is written before any
 # change, existing entries for other servers/hooks are preserved.
@@ -93,7 +99,7 @@ else:
 target = os.environ["HOOK_SCRIPT"]
 hooks = data.get("hooks", {})
 hooks_removed = False
-for event in ("BeforeAgent", "AfterAgent", "PreCompress"):
+for event in ("BeforeAgent", "AfterAgent", "PreCompress", "SessionEnd"):
     entries = hooks.get(event, [])
     new_entries = []
     for entry in entries:
@@ -179,12 +185,14 @@ cat > "$HOOK_SCRIPT" <<'HOOKEOF'
 #   user       BeforeAgent        → POST /message role=user      (.prompt)
 #   assistant  AfterAgent         → POST /message role=assistant (.prompt_response)
 #   boundary   PreCompress(manual)→ POST /session/<id>/boundary (empty body)
+#   boundary   SessionEnd(clear)  → POST /session/<id>/boundary (empty body)
 #
 # Field names come from packages/core/src/hooks/types.ts:
 #   HookInput.session_id / .timestamp (ISO 8601)
 #   BeforeAgentInput.prompt, AfterAgentInput.prompt_response / .stop_hook_active
-# The PreCompress matcher ("manual") already filters automatic compaction, so
-# this script does not re-check the trigger.
+# The matchers ("manual" for PreCompress, "clear" for SessionEnd) already
+# filter out automatic compaction and process-exit ends, so this script does
+# not re-check the trigger/reason.
 #
 # Anything that fails here is silently swallowed: stdout stays empty (a
 # non-empty stdout is parsed by the runner as a hook decision — plain text on
@@ -329,6 +337,7 @@ wiring = [
     ("BeforeAgent", "", f'"{target}" user'),
     ("AfterAgent",  "", f'"{target}" assistant'),
     ("PreCompress", "manual", f'"{target}" boundary'),
+    ("SessionEnd",  "clear", f'"{target}" boundary'),
 ]
 for event, matcher, command in wiring:
     entries = hooks.setdefault(event, [])
@@ -360,5 +369,5 @@ PYEOF
 echo ""
 info "Done."
 info "Restart your Gemini CLI session so it picks up the MCP registration and"
-info "the BeforeAgent / AfterAgent / PreCompress hooks."
+info "the BeforeAgent / AfterAgent / PreCompress / SessionEnd hooks."
 info "The ragger daemon must be running for message capture: 'ragger start'."
