@@ -543,6 +543,11 @@ struct Backend::Impl {
     // guards it (rule 11).
     int close_session_group(const std::string& session_guid);
 
+    // X75: the backup verb (see StorageBackend::backup for the contract).
+    // Assumes the Backend-level lock is held; calls close_session_group
+    // directly for the open-episode close loop.
+    BackupResult backup(const BackupOptions& opts);
+
     // X48/X68 hard close (store_message) — one of the three hard closes: the
     // next user message in the session. (The others: a manual compaction /
     // boundary verb via close_session_group, and a session end or switch.) A

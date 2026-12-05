@@ -76,6 +76,10 @@ public:
     /// X49: hard-close one session's open group immediately (compaction trigger).
     /// See StorageBackend::close_session_group for the contract.
     int close_session_group(const std::string& session_guid) override;
+    /// X75: snapshot verb — close open episodes, WAL checkpoint, VACUUM INTO
+    /// a sibling .db, optional history tarball.
+    /// See StorageBackend::backup for the contract.
+    BackupResult backup(const BackupOptions& opts) override;
     std::vector<TurnRecord> turns_by_session(
         const std::string& session_guid) override;
     bool finalize_turn(int turn_id,

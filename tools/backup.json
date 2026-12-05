@@ -1,0 +1,21 @@
+{
+  "description": "Write a VACUUM-compacted snapshot of the database to a sibling file, first closing every open episode (unless close=false). Returns the path and size. The live database keeps moving; any in-flight reply takes the late-reply path.",
+  "inputSchema": {
+    "properties": {
+      "close": {
+        "description": "Close every open episode before the snapshot (default true).",
+        "type": "boolean"
+      },
+      "history": {
+        "description": "Also tar up the history/ archive directory next to the snapshot (default true).",
+        "type": "boolean"
+      },
+      "to": {
+        "description": "Explicit target .db path (a leading ~ expands). Default: memories-<UTC stamp>.db beside memories.db. An existing target is refused.",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  },
+  "name": "backup"
+}

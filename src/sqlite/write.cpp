@@ -10,6 +10,7 @@
 
 
 #include <chrono>
+#include <cstdlib>
 #include <regex>
 
 namespace ragger::sqlite {
@@ -1175,6 +1176,140 @@ static std::string tags_from_metadata(const json& metadata) {
         const auto sid = find_session(session_guid);   // resolve, do NOT create
         if (!sid) return 0;                            // no such session -> nothing staged
         return assemble_one_group(*sid, /*close_group=*/true);
+    }
+
+    // X75: single-quote a path for the shell (the tar call below).
+    static std::string x75_shell_quote(const std::string& s) {
+        std::string out = "'";
+        for (const char c : s) {
+            if (c == '\'') out += "'\\''";
+            else out += c;
+        }
+        return out + "'";
+    }
+
+    // X75: the backup verb — see StorageBackend::backup in storage_backend.h
+    // for the full contract. One connection, no transaction spans the call
+    // (VACUUM INTO forbids running inside one). The live DB keeps moving
+    // afterwards: the copy is standalone, and a late reply that lands after
+    // it takes the normal late-reply path (X22/X23).
+    BackupResult Backend::Impl::backup(const BackupOptions& opts) {
+        BackupResult out;
+
+        // 1. Close every open episode (unless --no-close). For each session
+        // with an open episode, run the X55 boundary verb's synchronous
+        // half — close_session_group, the hard close that assembles the
+        // staged group into its turn (do NOT re-implement it) — then seal
+        // the open episode's span at the session's last activity:
+        // MAX(turns.created_at), falling back to span_start when the
+        // session has no turns. The summarizer's async episode-close needs
+        // inference and cannot be awaited here; the sealed row keeps its
+        // derived text flowing through the late-reply machinery. A
+        // per-session failure warns and the loop continues (rule 11).
+        if (opts.close) {
+            std::vector<std::string> guids;
+            {
+                Stmt s(db, "SELECT DISTINCT s.guid FROM sessions s "
+                           "JOIN episodes e USING(session_id) "
+                           "WHERE e.span_end IS NULL");
+                while (s.step()) guids.push_back(s.column_text(0));
+            }
+            for (const auto& guid : guids) {
+                try {
+                    close_session_group(guid);
+                    const auto sid = find_session(guid);
+                    if (!sid) continue;
+                    Stmt u(db,
+                        "UPDATE episodes SET span_end = COALESCE("
+                        "  (SELECT MAX(created_at) FROM turns WHERE session_id = ?),"
+                        "  span_start) "
+                        "WHERE session_id = ? AND span_end IS NULL");
+                    u.bind(1, *sid).bind(2, *sid);
+                    if (!u.exec()) {
+                        Diskerror::Logger::warn(std::format(
+                            "backup: open-episode close failed for session {}: {}",
+                            guid, sqlite3_errmsg(db)));
+                        continue;
+                    }
+                    out.sessions_closed += sqlite3_changes(db);
+                } catch (const std::exception& e) {
+                    Diskerror::Logger::warn(std::format(
+                        "backup: open-episode close failed for session {}: {}",
+                        guid, e.what()));
+                }
+            }
+            if (out.sessions_closed > 0) invalidate_episode_cache();
+        }
+
+        // 2. Checkpoint the WAL before the vacuum. A warning only: VACUUM
+        // INTO is still correct without a drained WAL, just slightly larger.
+        {
+            Stmt ck(db, "PRAGMA wal_checkpoint(FULL)");
+            bool drained = false;
+            if (ck.step()) drained = ck.column_int(0) == 0;
+            if (!drained)
+                Diskerror::Logger::warn(
+                    "backup: wal_checkpoint(FULL) did not drain; the "
+                    "VACUUM INTO copy is still correct, just slightly larger");
+        }
+
+        // 3. Resolve the target. Explicit --to wins (a leading ~ expands);
+        // the default is a sibling of memories.db under the base dir, named
+        // with an ISO-like UTC stamp (no colons): memories-2026-12-05T14-03-22Z.db.
+        // An existing target is refused — the user re-runs with --to.
+        std::string target;
+        if (!opts.to.empty()) {
+            target = expand_path(opts.to);
+        } else {
+            char ts[32] = {0};
+            const std::time_t now = std::time(nullptr);
+            std::tm utc{};
+            gmtime_r(&now, &utc);
+            std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H-%M-%SZ", &utc);
+            target = ragger_base_dir() + "/memories-" + ts + ".db";
+        }
+        std::error_code ec;
+        if (auto abs = fs::absolute(target, ec); !ec) target = abs.string();
+        if (fs::exists(target))
+            throw std::invalid_argument("backup target exists: " + target);
+
+        // 4. VACUUM INTO — one statement; SQLite writes the compacted copy
+        // atomically. On any failure no partial target is left behind.
+        std::string quoted;
+        quoted.reserve(target.size() + 2);
+        for (const char c : target)
+            quoted += (c == '\'') ? "''" : std::string(1, c);
+        Stmt vac(db, "VACUUM INTO '" + quoted + "'");
+        if (!vac.exec()) {
+            const std::string err = sqlite3_errmsg(db);
+            fs::remove(target, ec);   // best effort: no partial file survives
+            throw std::runtime_error("backup: VACUUM INTO failed: " + err);
+        }
+        out.db_path = target;
+        if (auto sz = fs::file_size(target, ec); !ec) out.db_bytes = static_cast<int64_t>(sz);
+
+        // 5. Optional history tarball: same stem as the db, .history.tar.gz.
+        // A non-zero tar rc warns and leaves history_path "" — the db copy
+        // is the primary artifact, the backup does not fail over it.
+        const fs::path hist_dir = fs::path(ragger_base_dir()) / "history";
+        std::error_code hec;
+        if (opts.history && fs::exists(hist_dir, hec) && !fs::is_empty(hist_dir, hec)) {
+            fs::path tar_target = fs::path(target);
+            tar_target.replace_extension(".history.tar.gz");
+            const std::string cmd = "tar -czf " + x75_shell_quote(tar_target.string()) +
+                                    " -C " + x75_shell_quote(ragger_base_dir()) + " history";
+            const int rc = std::system(cmd.c_str());
+            if (rc == 0 && fs::exists(tar_target)) {
+                out.history_path = tar_target.string();
+                if (auto sz = fs::file_size(tar_target, ec); !ec)
+                    out.history_bytes = static_cast<int64_t>(sz);
+            } else {
+                fs::remove(tar_target, ec);   // drop a partial tarball
+                Diskerror::Logger::warn(std::format(
+                    "backup: history tarball failed (rc={}); the db copy is unaffected", rc));
+            }
+        }
+        return out;
     }
 
 

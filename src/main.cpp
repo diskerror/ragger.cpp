@@ -88,7 +88,7 @@ struct DbChangeNotifier {
         static const char* const kMayWrite[] = {
             "store", "decision", "import-docs", "delete-doc",
             "import-conversations", "import", "re-embed", "reindex", "backfill",
-            "backfill-knowledge-model-id"};
+            "backfill-knowledge-model-id", "backup"};
         armed = false;
         for (auto c : kMayWrite) if (command == c) armed = true;
     }
@@ -219,6 +219,11 @@ int main(int argc, char **argv) {
             ("yes,y", CLI_YES)
             ("json,j", "config get: format output as JSON")
             ("dry-run", "reindex/re-embed/housekeeping/backfill/import-conversations: report what the run would do, write nothing")
+            ("to", Diskerror::po::value<std::string>(),
+                "backup: explicit target .db path (default: memories-<UTC stamp>.db "
+                "beside memories.db; an existing target is refused)")
+            ("no-close", "backup: skip closing every open episode before the snapshot")
+            ("no-history", "backup: skip the history/ tarball")
             ("model", Diskerror::po::value<std::string>(),
                 "backfill turn-summary-regenerate: only rows whose turn or summary model has this name")
             ("ids", Diskerror::po::value<std::string>(),
@@ -1860,6 +1865,29 @@ int main(int argc, char **argv) {
             audit.done(std::format("{} candidate(s), {} updated, {} still-null{}",
                                    res.candidates, res.updated, res.still_null,
                                    dry_run ? " (dry-run)" : ""));
+        }
+        else if (command == "backup") {
+            // X75: the snapshot verb.
+            // Usage: ragger backup [--to <path>] [--no-close] [--no-history]
+            // Closes every open episode (unless
+            // --no-close), WAL-checkpoints, VACUUM INTO a sibling .db
+            // (--to picks the path; an existing target is refused), and
+            // tars up history/ (unless --no-history). The live DB keeps
+            // moving; an in-flight reply that lands after the copy takes
+            // the normal late-reply path. Shared body with POST /backup
+            // and the MCP backup tool (StorageBackend::backup).
+            ragger::BackupOptions bopts;
+            if (opts.count("to")) bopts.to = opts["to"].as<std::string>();
+            if (opts.count("no-close"))   bopts.close = false;
+            if (opts.count("no-history")) bopts.history = false;
+            AuditScope audit("backup", bopts.to.empty() ? "(default target)" : bopts.to);
+            ragger::RaggerMemory memory(db_path, /*skip_embedding_guard=*/true);
+            const auto r = memory.backend()->backup(bopts);
+            std::println("backup: wrote {} ({} bytes)", r.db_path, r.db_bytes);
+            std::println("backup: closed {} open session(s)", r.sessions_closed);
+            if (!r.history_path.empty())
+                std::println("backup: wrote {} ({} bytes)", r.history_path, r.history_bytes);
+            audit.done(r.db_path);
         }
         else if (command == "housekeeping") {
             // LR S90: --dry-run reports what one pass WOULD do (shared

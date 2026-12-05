@@ -60,6 +60,30 @@ struct TurnRecord {
     std::string session_guid;
 };
 
+/// X75: what StorageBackend::backup wrote. `db_path` is the absolute path of
+/// the VACUUM-compacted copy; `history_path` the absolute path of the
+/// history tarball, or "" when there was no history, opts.history was false,
+/// or the tar failed (a failed tarball never fails the backup).
+/// `sessions_closed` counts the sessions whose open episode got
+/// boundary-closed before the copy (0 with opts.close == false).
+struct BackupResult {
+    std::string db_path;        ///< absolute path of the .db written
+    std::string history_path;   ///< absolute path of the .tar.gz, "" if no history or --no-history
+    int64_t     db_bytes = 0;
+    int64_t     history_bytes = 0;
+    int         sessions_closed = 0;   ///< sessions whose open episode got boundary-closed
+};
+
+/// X75: options for StorageBackend::backup. `to` is an explicit target .db
+/// path ("" = default: a sibling of memories.db named memories-<iso_ts>.db);
+/// `close` skips the open-episode close loop when false; `history` skips the
+/// history/ tarball when false.
+struct BackupOptions {
+    std::string to;             ///< explicit target .db path; "" = default (sibling of memories.db)
+    bool        close = true;   ///< close every open episode first
+    bool        history = true; ///< also tar up the archive dir
+};
+
 /// X54: result of StorageBackend::store_message. `message_id` is the new
 /// `messages` row id, or 0 when no message row was written (empty
 /// session_guid → archive-only, or the after-close splice path).
@@ -198,6 +222,32 @@ public:
     /// (build_context) guards it so a failed close never fails the compaction
     /// (rule 11).
     virtual int close_session_group(const std::string& session_guid) = 0;
+
+    /// X75: snapshot the database (`ragger backup`, POST /backup, MCP
+    /// `backup`). Order is the contract:
+    ///  1. unless opts.close == false, close every open episode: for each
+    ///     session with an open episode (episodes.span_end IS NULL) run the
+    ///     X55 boundary verb's synchronous half (close_session_group — the
+    ///     hard close that assembles the staged group into its turn), then
+    ///     seal the open episode's span at the session's last activity
+    ///     (the summarizer's async episode-close needs inference and cannot
+    ///     be awaited here; derived text keeps flowing through the normal
+    ///     late-reply path, X22/X23). A per-session failure warns and the
+    ///     loop continues (rule 11).
+    ///  2. PRAGMA wal_checkpoint(FULL) on the source — a warning only if it
+    ///     does not drain (VACUUM INTO stays correct, just slightly larger).
+    ///  3. VACUUM INTO the target: opts.to (a leading ~ expanded) or the
+    ///     default memories-<iso_ts>.db beside the base dir. An existing
+    ///     target throws std::invalid_argument (the caller re-runs with an
+    ///     explicit --to); a failed VACUUM removes the partial file and
+    ///     throws std::runtime_error.
+    ///  4. when opts.history and <base>/history exists and is non-empty,
+    ///     tar it to <target-stem>.history.tar.gz; a non-zero tar rc warns,
+    ///     leaves history_path "" and history_bytes 0, and does NOT fail the
+    ///     backup (the db copy is the primary artifact).
+    /// The live DB keeps moving afterwards; an in-flight reply that lands
+    /// after the copy takes the normal late-reply path.
+    virtual BackupResult backup(const BackupOptions& opts) = 0;
 
     /// All raw turns belonging to a session GUID, oldest first. Empty if the
     /// session is unknown. Grouping primitive for context building.

@@ -106,7 +106,7 @@ static nlohmann::json tools_list(bool capture_turns, bool build_context) {
                              "memory_search", "document_search", "memory_get",
                              "memory_note", "memory_timeline",
                              "memory_update", "get_config", "status",
-                             "capture_message", "session_boundary"})
+                             "capture_message", "session_boundary", "backup"})
         tools.push_back(tool_json(name));
     if (capture_turns) tools.push_back(tool_json("capture_turn"));
     if (build_context) tools.push_back(tool_json("build_context"));
@@ -269,6 +269,32 @@ static nlohmann::json tool_call(RaggerMemory& memory,
                 "session_boundary rejected: {} (session_guid={})",
                 e.what(),
                 arguments.value("session_id", std::string("<unset>"))));
+            return error_result(e.what());
+        }
+
+    } else if (tool_name == "backup") {
+        // X75: shared body with HTTP POST /backup — one verb
+        // (StorageBackend::backup), both surfaces. Closes every open
+        // episode (unless close=false), WAL-checkpoints, VACUUM INTO a
+        // sibling .db, tars up history/. An existing target is an
+        // isError here and a 400 there; the rejection logs one warn line.
+        try {
+            BackupOptions bopts;
+            if (arguments.contains("to") && arguments["to"].is_string())
+                bopts.to = arguments["to"].get<std::string>();
+            bopts.close   = arguments.value("close", true);
+            bopts.history = arguments.value("history", true);
+            const auto r = memory.backend()->backup(bopts);
+            return text_result(json{
+                {"db_path", r.db_path},
+                {"history_path", r.history_path},
+                {"db_bytes", r.db_bytes},
+                {"history_bytes", r.history_bytes},
+                {"sessions_closed", r.sessions_closed}}.dump());
+        } catch (const std::invalid_argument& e) {
+            Diskerror::Logger::warn(std::format(
+                "backup rejected: {} (to={})", e.what(),
+                arguments.value("to", std::string("<default>"))));
             return error_result(e.what());
         }
 

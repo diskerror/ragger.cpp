@@ -739,6 +739,48 @@ struct Server::Impl {
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/session/boundary", "200"));
     }
 
+    // POST /backup (X75): the snapshot verb — close every open episode
+    // (unless the body says close=false), WAL-checkpoint, VACUUM INTO a
+    // sibling .db, tar up history/. Optional JSON body {to, close,
+    // history}; no body is equivalent to all defaults. Returns
+    // {db_path, history_path, db_bytes, history_bytes, sessions_closed}.
+    // invalid_argument (existing target) -> 400 via guarded(); a backend
+    // failure -> 500. Shared body with the MCP backup tool
+    // (StorageBackend::backup).
+    void handle_backup(const UserInfo& /*user*/, const httplib::Request& req,
+                       httplib::Response& res) {
+        BackupOptions bopts;
+        if (!req.body.empty()) {
+            json body;
+            try {
+                body = json::parse(req.body);
+            } catch (const json::exception&) {
+                Diskerror::Logger::warn("POST /backup rejected: malformed JSON body");
+                throw;   // guarded(): malformed body is a 400, never a 500
+            }
+            if (body.contains("to") && body["to"].is_string())
+                bopts.to = body["to"].get<std::string>();
+            if (body.contains("close") && body["close"].is_boolean())
+                bopts.close = body["close"].get<bool>();
+            if (body.contains("history") && body["history"].is_boolean())
+                bopts.history = body["history"].get<bool>();
+        }
+        try {
+            const auto r = memory.backend()->backup(bopts);
+            respond_json(res, json{
+                {"db_path", r.db_path},
+                {"history_path", r.history_path},
+                {"db_bytes", r.db_bytes},
+                {"history_bytes", r.history_bytes},
+                {"sessions_closed", r.sessions_closed}});
+        } catch (const std::invalid_argument& e) {
+            Diskerror::Logger::warn(std::format(
+                "POST /backup rejected: {} (to={})", e.what(), bopts.to));
+            throw;
+        }
+        Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/backup", "200"));
+    }
+
     // GET /session/<guid>[?recipe=name][&trigger=…][&keep_first=N]
     // [&keep_last=N][&budget=N]: assemble a recipe-shaped context payload.
     // LR S72 (R4): verb body moved to agent_build_context (agent_api.h);
@@ -857,6 +899,8 @@ struct Server::Impl {
         // X55: the boundary verb. `[^/]*` (not `+`) so /session//boundary
         // reaches the handler and 400s there instead of 404-ing.
         svr.Post(R"(/session/([^/]*)/boundary)", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_session_boundary(u, req, res); }));
+        // X75: the backup verb (see handle_backup).
+        svr.Post("/backup", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_backup(u, req, res); }));
         svr.Post("/search_by_metadata", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_search_by_metadata(u, req, res); }));
 
         // ---- Dashboard (embedded HTML/JS) --------------------------------

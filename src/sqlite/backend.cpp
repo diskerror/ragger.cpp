@@ -88,6 +88,12 @@ int Backend::close_session_group(const std::string& session_guid) {
     return pImpl->close_session_group(session_guid);
 }
 
+// X75: the backup verb (see storage_backend.h).
+BackupResult Backend::backup(const BackupOptions& opts) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->backup(opts);
+}
+
 std::vector<TurnRecord> Backend::turns_by_session(
         const std::string& session_guid) {
     std::lock_guard<std::mutex> lk(pImpl->mu);

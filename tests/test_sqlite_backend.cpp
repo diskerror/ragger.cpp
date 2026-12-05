@@ -12275,6 +12275,287 @@ void x74_document_source_path_snapshot_survives_delete(ragger::Embedder& emb) {
     db.close(); cleanup();
 }
 
+// ---------------------------------------------------------------------------
+// X75: `ragger backup` — close every open episode, WAL-checkpoint,
+// VACUUM INTO a sibling .db, optional history tarball.
+// ---------------------------------------------------------------------------
+
+// Pin (per the step): the WAL checkpoint before the vacuum. A WAL-heavy
+// source could leave the copy missing recent commits, but that is hard to
+// force reliably — so this pin is grep-level: write.cpp must carry the
+// wal_checkpoint(FULL) call and the VACUUM INTO statement. RED before X75
+// (`grep -c wal_checkpoint src/sqlite/write.cpp` == 0), GREEN after.
+void x75_backup_wal_checkpoint_before_vacuum(ragger::Embedder&) {
+    std::println("  x75_backup_wal_checkpoint_before_vacuum...");
+    const fs::path src =
+        fs::path(__FILE__).parent_path().parent_path() / "src/sqlite/write.cpp";
+    if (!fs::exists(src)) {
+        std::println(" SKIPPED (source tree not found at {})", src.string());
+        return;
+    }
+    const std::string text = ragger::read_file_to_string(src.string());
+    CHECK(text.find("wal_checkpoint(FULL)") != std::string::npos);
+    CHECK(text.find("VACUUM INTO") != std::string::npos);
+}
+
+// Seed one session carrying an OPEN episode (X74: the first user message
+// creates it on demand).
+static void x75_seed_open_session(ragger::sqlite::Backend& db,
+                                  const std::string& guid, int64_t t_ms) {
+    db.store_message("user", "x75 backup question " + guid, guid, "", "", "", t_ms);
+}
+
+// Portable-CI guard for the history tests (X75 §12): detect tar, skip with
+// a note — never silently pass.
+static bool x75_tar_available() {
+    return std::system("command -v tar >/dev/null 2>&1") == 0;
+}
+
+static void x75_seed_history_file() {
+    const fs::path hist = fs::path(ragger::ragger_base_dir()) / "history";
+    fs::create_directories(hist);
+    std::ofstream(hist / "messages-2026-12.jsonl") << "{\"x\":\"x75\"}\n";
+}
+
+static void x75_remove_history() {
+    std::error_code ec;
+    fs::remove_all(fs::path(ragger::ragger_base_dir()) / "history", ec);
+}
+
+void x75_backup_writes_sibling_vacuum_copy(ragger::Embedder& emb) {
+    std::println("  x75_backup_writes_sibling_vacuum_copy...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x75_seed_open_session(db, "x75-sib", 1780000000000);
+    ragger::BackupOptions o;
+    o.history = false;   // the tarball has its own tests
+    const auto r = db.backup(o);
+    CHECK(!r.db_path.empty());
+    CHECK(fs::exists(r.db_path));
+    // sibling of the source (both under the scratch base)
+    CHECK(fs::path(r.db_path).parent_path() == fs::path(TEMP_DB).parent_path());
+    CHECK(r.history_path.empty());
+    CHECK(r.sessions_closed == 1);   // the seeded session's open episode closed
+    sqlite3* t = nullptr;
+    CHECK(sqlite3_open(r.db_path.c_str(), &t) == SQLITE_OK);
+    CHECK(p1_scalar_text(t, "SELECT value FROM settings WHERE key='db_version'") == "0.17");
+    sqlite3* src = p1_open_raw();
+    for (const char* tbl : {"sessions", "turns", "episodes", "messages", "knowledge"}) {
+        const std::string q = std::string("SELECT COUNT(*) FROM ") + tbl;
+        CHECK(p1_scalar_int(t, q) == p1_scalar_int(src, q));
+    }
+    sqlite3_close(t);
+    sqlite3_close(src);
+    fs::remove(r.db_path);
+    db.close(); cleanup();
+}
+
+void x75_backup_refuses_existing_target(ragger::Embedder& emb) {
+    std::println("  x75_backup_refuses_existing_target...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    ragger::BackupOptions o;
+    o.history = false;
+    const auto r1 = db.backup(o);        // default target
+    bool threw = false;
+    try {
+        db.backup(o);                    // back-to-back: same second, same name
+    } catch (const std::invalid_argument& e) {
+        threw = true;
+        CHECK(std::string(e.what()).find("backup target exists:") != std::string::npos);
+    }
+    CHECK(threw);
+    // an explicit pre-created target throws too
+    const std::string pre = (fs::path(TEMP_DB).parent_path() / "x75-pre.db").string();
+    { std::ofstream f(pre); f << "x"; }
+    ragger::BackupOptions o2;
+    o2.to = pre;
+    o2.history = false;
+    threw = false;
+    try { db.backup(o2); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    fs::remove(pre);
+    fs::remove(r1.db_path);
+    db.close(); cleanup();
+}
+
+void x75_backup_no_close_skips_boundary(ragger::Embedder& emb) {
+    std::println("  x75_backup_no_close_skips_boundary...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x75_seed_open_session(db, "x75-nocl", 1780000000000);
+    ragger::BackupOptions o;
+    o.close = false;
+    o.history = false;
+    const auto r = db.backup(o);
+    CHECK(r.sessions_closed == 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 1);
+    sqlite3_close(raw);
+    fs::remove(r.db_path);
+    db.close(); cleanup();
+}
+
+void x75_backup_close_boundary_closes_open_episodes(ragger::Embedder& emb) {
+    std::println("  x75_backup_close_boundary_closes_open_episodes...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x75_seed_open_session(db, "x75-cl-a", 1780000000000);
+    x75_seed_open_session(db, "x75-cl-b", 1780000000000);
+    ragger::BackupOptions o;
+    o.history = false;
+    const auto r = db.backup(o);
+    CHECK(r.sessions_closed == 2);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 0);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NOT NULL") == 2);
+    sqlite3_close(raw);
+    fs::remove(r.db_path);
+    db.close(); cleanup();
+}
+
+void x75_backup_live_db_keeps_moving(ragger::Embedder& emb) {
+    std::println("  x75_backup_live_db_keeps_moving...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t t_ms = 1780000000000;
+    x75_seed_open_session(db, "x75-move", t_ms);
+    db.store_message("assistant", "x75 first reply", "x75-move", "", "", "", t_ms + 5000);
+    ragger::BackupOptions o;
+    o.history = false;
+    const auto r = db.backup(o);
+    const std::string snap_bytes = ragger::read_file_to_string(r.db_path);
+    CHECK(!snap_bytes.empty());
+    // a late assistant reply lands in the SOURCE — accepted, no residual
+    // lock. (The backup's hard close deleted the staged rows, so the late
+    // reply is the only message row left.)
+    db.store_message("assistant", "x75 late reply after backup", "x75-move",
+                     "", "", "", t_ms + 60000);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw,
+        "SELECT COUNT(*) FROM messages WHERE role = 'assistant' "
+        "AND text = 'x75 late reply after backup'") == 1);
+    sqlite3_close(raw);
+    // the target file is unchanged on disk (byte-identical to its post-vacuum state)
+    CHECK(ragger::read_file_to_string(r.db_path) == snap_bytes);
+    fs::remove(r.db_path);
+    db.close(); cleanup();
+}
+
+void x75_backup_removes_partial_on_failure(ragger::Embedder& emb) {
+    std::println("  x75_backup_removes_partial_on_failure...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    ragger::BackupOptions o;
+    o.to = "/dev/null/nope.db";   // the write must fail
+    o.history = false;
+    bool threw = false;
+    try {
+        db.backup(o);
+    } catch (const std::runtime_error&) {
+        threw = true;             // a backend failure, not a validation error
+    }
+    CHECK(threw);
+    CHECK(!fs::exists("/dev/null/nope.db"));   // no stray file left behind
+    db.close(); cleanup();
+}
+
+void x75_backup_writes_history_tarball(ragger::Embedder& emb) {
+    std::println("  x75_backup_writes_history_tarball...");
+    if (!x75_tar_available()) { std::println(" SKIPPED (tar not available)"); return; }
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x75_seed_history_file();
+    ragger::BackupOptions o;   // history defaults to true
+    const auto r = db.backup(o);
+    CHECK(!r.history_path.empty());
+    CHECK(r.history_bytes > 0);
+    CHECK(fs::exists(r.history_path));
+    // the month file is inside the tarball
+    FILE* p = popen(("tar -tzf '" + r.history_path + "' 2>/dev/null").c_str(), "r");
+    CHECK(p != nullptr);
+    std::string listing;
+    char buf[4096];
+    while (fgets(buf, sizeof(buf), p) != nullptr) listing += buf;
+    CHECK(pclose(p) == 0);
+    CHECK(listing.find("history/messages-2026-12.jsonl") != std::string::npos);
+    fs::remove(r.db_path);
+    fs::remove(r.history_path);
+    x75_remove_history();
+    db.close(); cleanup();
+}
+
+void x75_backup_no_history_skips_tarball(ragger::Embedder& emb) {
+    std::println("  x75_backup_no_history_skips_tarball...");
+    if (!x75_tar_available()) { std::println(" SKIPPED (tar not available)"); return; }
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x75_seed_history_file();
+    ragger::BackupOptions o;
+    o.history = false;
+    const auto r = db.backup(o);
+    CHECK(r.history_path.empty());
+    fs::path tar = fs::path(r.db_path);
+    tar.replace_extension(".history.tar.gz");
+    CHECK(!fs::exists(tar));
+    fs::remove(r.db_path);
+    x75_remove_history();
+    db.close(); cleanup();
+}
+
+void x75_backup_empty_history_skips_tarball(ragger::Embedder& emb) {
+    std::println("  x75_backup_empty_history_skips_tarball...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    x75_remove_history();   // no history/ dir at all
+    ragger::BackupOptions o;   // history defaults to true
+    const auto r = db.backup(o);
+    CHECK(r.history_path.empty());
+    CHECK(r.history_bytes == 0);
+    fs::path tar = fs::path(r.db_path);
+    tar.replace_extension(".history.tar.gz");
+    CHECK(!fs::exists(tar));
+    fs::remove(r.db_path);
+    db.close(); cleanup();
+}
+
+// CLI (x9 pattern): drive the freshly-built binary on the scratch base.
+void x75_cli_backup_runs(const std::string& base) {
+    std::println("  x75_cli_backup_runs...");
+    const std::string snap = base + "/x75-cli-snap.db";
+    fs::remove(snap);
+    const auto r = x9_invoke_cli(base, "backup --to " + snap);
+    CHECK(r.code == 0);
+    CHECK(fs::exists(snap));
+    CHECK(r.out.find("wrote") != std::string::npos);
+    fs::remove(snap);
+    fs::remove(base + "/x75-cli-snap.history.tar.gz");   // if history/ existed
+}
+
+void x75_cli_backup_no_close_flag(ragger::Embedder& emb, const std::string& base) {
+    std::println("  x75_cli_backup_no_close_flag...");
+    // Seed an open episode into the CLI's own DB (base/memories.db).
+    const std::string cli_db = base + "/memories.db";
+    {
+        ragger::sqlite::Backend db(emb, cli_db);
+        db.store_message("user", "x75 cli open episode", "x75-cli-open",
+                         "", "", "", 1780000000000);
+        db.close();
+    }
+    const std::string snap = base + "/x75-cli-snap2.db";
+    fs::remove(snap);
+    const auto r = x9_invoke_cli(base, "backup --to " + snap + " --no-close");
+    CHECK(r.code == 0);
+    CHECK(fs::exists(snap));
+    CHECK(r.out.find("closed 0 open session(s)") != std::string::npos);
+    // the open episode in the SOURCE is still open — --no-close honoured
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(cli_db.c_str(), &raw) == SQLITE_OK);
+    CHECK(x74_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 1);
+    sqlite3_close(raw);
+    fs::remove(snap);
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -12564,6 +12845,20 @@ int main() {
     x74_store_insight_episode_current_no_open_errors(emb);
     x74_insight_requires_at_least_one_evidence(emb);
     x74_document_source_path_snapshot_survives_delete(emb);
+
+    // X75: the backup verb.
+    x75_backup_wal_checkpoint_before_vacuum(emb);
+    x75_backup_writes_sibling_vacuum_copy(emb);
+    x75_backup_refuses_existing_target(emb);
+    x75_backup_no_close_skips_boundary(emb);
+    x75_backup_close_boundary_closes_open_episodes(emb);
+    x75_backup_live_db_keeps_moving(emb);
+    x75_backup_removes_partial_on_failure(emb);
+    x75_backup_writes_history_tarball(emb);
+    x75_backup_no_history_skips_tarball(emb);
+    x75_backup_empty_history_skips_tarball(emb);
+    x75_cli_backup_runs(env.base());
+    x75_cli_backup_no_close_flag(emb, env.base());
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

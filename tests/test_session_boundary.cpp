@@ -132,6 +132,28 @@ void x55_boundary_twice(HttpFixture& fx) {
 }
 
 // ---------------------------------------------------------------------------
+// X75: POST /backup with an empty body — all defaults. 200 with the five
+// result fields; the snapshot file exists under the fixture base.
+// ---------------------------------------------------------------------------
+
+void x75_http_post_backup(HttpFixture& fx) {
+    std::println("  x75_http_post_backup...");
+    const auto r = post_raw(fx, "/backup", "");
+    CHECK(r.status == 200);
+    CHECK(r.body.contains("db_path"));
+    CHECK(r.body.contains("history_path"));
+    CHECK(r.body.contains("db_bytes"));
+    CHECK(r.body.contains("history_bytes"));
+    CHECK(r.body.contains("sessions_closed"));
+    const auto db_path = r.body.value("db_path", std::string());
+    CHECK(!db_path.empty());
+    std::error_code ec;
+    CHECK(std::filesystem::exists(db_path, ec));
+    CHECK(r.body.value("db_bytes", int64_t(0)) > 0);
+    std::filesystem::remove(db_path, ec);   // keep the scratch base tidy
+}
+
+// ---------------------------------------------------------------------------
 // X55 item 3: empty guid -> 400 (never 500), and per X54 rule 3b the
 // rejection logs one warn line naming the route and the reason.
 // ---------------------------------------------------------------------------
@@ -185,6 +207,7 @@ int main() {
     x55_boundary_twice(fx);
     x55_empty_guid_400(fx);
     x55_no_duplicate_episode_job(fx);
+    x75_http_post_backup(fx);
 
     std::println("All X55 session-boundary tests passed");
     return 0;
