@@ -188,6 +188,7 @@ KnowledgeInput parse_decision_input(const json& a) {
     in.scope        = a.value("scope", "");
     in.status       = a.value("status", "current");
     in.session_guid = a.value("session", "");
+    in.model_name = a.value("model", "");
     in.tags         = tags_to_comma_string(a);
     if (a.contains("supersedes") && !a["supersedes"].is_null())
         in.supersedes = a["supersedes"].get<int>();
@@ -204,6 +205,7 @@ KnowledgeInput parse_note_insight(const json& a, const std::string& text) {
     in.tags         = tags_to_comma_string(a);
     in.trigger      = a.value("trigger", "");        // LR S59 (Q6)
     in.session_guid = a.value("session", "");
+    in.model_name = a.value("model", "");
     return in;
 }
 

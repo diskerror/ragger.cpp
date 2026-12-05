@@ -430,6 +430,31 @@ void x25_test_split_parsing() {
     std::println(" OK");
 }
 
+// X73: the `model` field is parsed into KnowledgeInput.model_name on the
+// decision and note-insight surfaces; absent -> empty (the server then applies
+// its session fallback). parse_note_input does not exist (plain notes route
+// through mem.store, not a KnowledgeInput parser).
+void x73_test_model_parsing() {
+    std::println("  x73_test_model_parsing...");
+
+    // decision reads model.
+    auto d = ragger::parse_decision_input(
+        json{{"text", "Always X."}, {"trigger", "when Y"}, {"model", "qwen/foo"}});
+    CHECK(d.model_name == "qwen/foo");
+
+    // note-insight reads model.
+    auto ni = ragger::parse_note_insight(
+        json{{"evidence", {1}}, {"model", "qwen/foo"}}, "note text");
+    CHECK(ni.model_name == "qwen/foo");
+
+    // missing model leaves it empty (both surfaces).
+    auto d0 = ragger::parse_decision_input(json{{"text", "t"}, {"trigger", "u"}});
+    CHECK(d0.model_name.empty());
+    auto ni0 = ragger::parse_note_insight(json{{"evidence", {1}}}, "note text");
+    CHECK(ni0.model_name.empty());
+    std::println(" OK");
+}
+
 int main() {
     TestEnv env("agent_parse");  // must be first: isolates from ~/.ragger
     std::println("Running agent-parse tests:");
@@ -443,6 +468,7 @@ int main() {
     test_search_and_timeline_parsing();
     x25_test_split_parsing();
     test_decision_input_parsing();
+    x73_test_model_parsing();
 
     {
         ragger::RaggerMemory mem(TEMP_DB);

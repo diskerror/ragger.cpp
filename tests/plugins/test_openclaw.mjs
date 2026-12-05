@@ -156,11 +156,12 @@ function stopFakes() {
 
 // --- fake plugin api ------------------------------------------------------
 const handlers = new Map();
+const registeredTools = new Map();
 let registeredService = null;
 const api = {
   pluginConfig: {},
   logger: { info() {}, warn() {}, error() {} },
-  registerTool() {},
+  registerTool(tool) { registeredTools.set(tool.name, tool); },
   registerService(svc) { registeredService = svc; },
   on(name, handler) { handlers.set(name, handler); },
 };
@@ -266,6 +267,30 @@ try {
   await new Promise((r) => setTimeout(r, 300));
   check("incognito (messages: []): no POSTs",
     readPosts(logPath).length === before);
+
+  // X73: memory_note / memory_decision carry the last-seen model. agent_end
+  // (event1) set lastModel = "some-model" (the assistant message's model);
+  // event2/incognito left it unchanged. Placed after the capture count checks
+  // so these two extra POSTs do not shift them.
+  const noteTool = registeredTools.get("memory_note");
+  const decTool = registeredTools.get("memory_decision");
+  check("memory_note + memory_decision tools registered",
+    !!noteTool && !!decTool, `tools=[${[...registeredTools.keys()]}]`);
+  if (noteTool) {
+    await noteTool.execute("tc-note", { text: "x73 note", session: "run-1" });
+    check("x73_memory_note_includes_model",
+      await waitFor(logPath, (ps) => ps.some(
+        (p) => p.path === "/memory/note" && p.body.model === "some-model")),
+      JSON.stringify(readPosts(logPath).filter((p) => p.path === "/memory/note")));
+  }
+  if (decTool) {
+    await decTool.execute("tc-dec",
+      { text: "x73 decision", trigger: "when x", session: "run-1" });
+    check("x73_memory_decision_includes_model",
+      await waitFor(logPath, (ps) => ps.some(
+        (p) => p.path === "/decision" && p.body.model === "some-model")),
+      JSON.stringify(readPosts(logPath).filter((p) => p.path === "/decision")));
+  }
 
   // X71: session_end boundary — only a genuine switch (new/reset) hard-closes.
   const sessionEnd = handlers.get("session_end");

@@ -180,6 +180,25 @@ try:
           "user created_ms is the on_turn_start arrival time (ms)")
     check(all(path != "/turn" for path, _ in got), "no /turn on the live path")
 
+    # --- 2b. X73: memory_note / memory_decision carry the active model ------
+    # p._model was set to "test-model" by on_turn_start above.
+    n = len(posts(LOG))
+    p.handle_tool_call("memory_note", {"text": "x73 note"})
+    new = posts(LOG, n)
+    check(len(new) == 1 and new[0][0] == "/memory/note",
+          f"memory_note posts one /memory/note, got {new}")
+    check(new[0][1].get("model") == "test-model",
+          f"x73_memory_note_includes_model: body={new[0][1]}")
+
+    n = len(posts(LOG))
+    p.handle_tool_call("memory_decision",
+                       {"text": "x73 decision", "trigger": "when x"})
+    new = posts(LOG, n)
+    check(len(new) == 1 and new[0][0] == "/decision",
+          f"memory_decision posts one /decision, got {new}")
+    check(new[0][1].get("model") == "test-model",
+          f"x73_memory_decision_includes_model: body={new[0][1]}")
+
     # --- 3. empty user text: no user POST ---------------------------------
     n = len(posts(LOG))
     p.sync_turn("", "only reply", session_id="sess-A")

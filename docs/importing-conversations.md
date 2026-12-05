@@ -265,3 +265,59 @@ get the list with `ls ~/.claude/projects/<slug>/`.
   `--jsonl=FILE` — bulk-load hand-authored notes directly, stored as knowledge notes (a
   simpler one-shot ingest path for notes you wrote yourself, as opposed to
   conversation exports).
+
+## Adding a new source
+
+A durable contract for wiring a seventh (eighth, …) conversation format. A
+reader who knows C++ and this file layout should be able to land one in a day.
+
+1. **`ConversationFormat` enum** — `include/import.h`. Add one new value
+   (e.g. `FooBar`). The value name is the `--format=<name>` CLI arg, lowercased
+   and underscored (`FooBar` → `foo_bar`). Keep `Unknown` last.
+
+2. **`detect_conversation_format(path)`** — `src/import.cpp`. Shape-probe
+   only: open the first file, look at the first object/line, decide. Never read
+   the whole payload to sniff. A new probe for an unambiguous shape runs
+   *before* the legacy Claude/Telegram sniffs so it wins on its own files.
+   Honour the X72 file rules: a directory shape (e.g. OpenClaw's
+   `sessions/*.jsonl`), a single-file shape, or a SQLite source opened by URI.
+
+3. **The parser** — one new translation unit `src/import_<name>.cpp`, returning
+   `std::vector<ImportTurn>`. Each `ImportTurn` (`include/import.h`) carries
+   `(timestamp, user_text, assistant_text, session_id, source, source_id,
+   assistant_source_id, agent, model)`. Fill what the source provides; leave the
+   rest `""`. `model` feeds `knowledge.model_id` downstream — populate it when
+   the source records which model produced a turn.
+
+4. **Shared filter chain** — call `apply_import_filters(out)` at the end of the
+   parser. It runs `is_bare_command` / `drop_bot_reply` / `strip_tool_preamble`
+   / empty-drop in order. Skip it only if the source's own rules genuinely
+   differ (the Claude parsers do).
+
+5. **Read-only** — SQLite sources open with `file:<path>?mode=ro&immutable=1`
+   and flags `SQLITE_OPEN_READONLY | SQLITE_OPEN_URI`; never a write handle.
+   File sources use a plain `std::ifstream`. Import must not mutate a host's
+   live store.
+
+6. **Rule 11 (resilience)** — a broken file logs once and the run continues.
+   Never let an exception escape a per-file loop.
+
+7. **Default path** — add one case to `default_import_path("<name>")` in
+   `src/import.cpp` returning an expanded absolute path (use
+   `expand_path("~/...")`). When no positional arg is given AND
+   `--format=<name>` is set, the CLI uses that path.
+
+8. **Dispatcher** — add one case to `parse_import_source` in `src/import.cpp`
+   (map the enum to your parser) and a branch in `src/main.cpp`'s
+   `import-conversations` handler if the format needs CLI-specific wiring.
+
+9. **Tests** — a fixture tree under `tests/fixtures/import/<name>/`. Fixtures
+   are **synthetic**, never a copy of a real transcript. Add a test binary
+   target in `tests/CMakeLists.txt` with the `x<step>_` prefix.
+
+10. **Docs** — add a row to the "Source formats — auto-detected" table at the
+    top of this file: format name, default path, dedup key
+    (`(session_guid, source_id)` by convention), read-only yes/no.
+
+11. **CHANGELOG** — one line under the next version header naming the new
+    source.

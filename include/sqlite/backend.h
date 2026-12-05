@@ -91,6 +91,7 @@ public:
                        bool defer_embedding = false) override;
 
     KnowledgeResult store_knowledge(const KnowledgeInput& in) override;
+    KnowledgeModelBackfillResult backfill_knowledge_model_id(bool dry_run) override;
     json find_document_source(const std::string& path) override;
     json list_document_sources() override;
     void invalidate_all_caches() override;

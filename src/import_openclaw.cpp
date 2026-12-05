@@ -9,8 +9,9 @@
  * skipped. The role lives inside the message object.
  *
  * Content is EITHER a string OR a list of parts; only {"type":"text"}
- * parts are kept, joined with a single "\n" (toolCall, thinking and every
- * other part type are dropped — they are agent plumbing, not reply text).
+ * parts are kept, joined with "\n\n" (X73: one reply, two paragraphs;
+ * toolCall, thinking and every other part type are dropped — they are
+ * agent plumbing, not reply text).
  *
  * Timestamp: prefer message.timestamp (milliseconds since epoch); fall
  * back to the outer ISO-8601 timestamp converted to ms. The canonical
@@ -44,8 +45,10 @@ std::string oc_trim(std::string s) {
     return s;
 }
 
-/// Keep only {"type":"text"} parts, joined with a single "\n"; a raw
-/// string content passes through trimmed. Empty result -> the row drops.
+/// Keep only {"type":"text"} parts, joined with "\n\n" (X73: one agent
+/// reply split across text parts is two logical paragraphs — the blank line
+/// is the standard paragraph separator); a raw string content passes through
+/// trimmed. Empty result -> the row drops.
 std::string openclaw_content_text(const json& content) {
     if (content.is_string()) return oc_trim(content.get<std::string>());
     if (!content.is_array()) return "";
@@ -58,7 +61,7 @@ std::string openclaw_content_text(const json& content) {
     }
     std::string joined;
     for (size_t i = 0; i < parts.size(); ++i) {
-        if (i) joined += "\n";
+        if (i) joined += "\n\n";
         joined += parts[i];
     }
     return joined;

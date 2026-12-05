@@ -484,6 +484,14 @@ KnowledgeResult Backend::store_knowledge(const KnowledgeInput& in) {
     return pImpl->store_knowledge(in);
 }
 
+KnowledgeModelBackfillResult Backend::backfill_knowledge_model_id(bool dry_run) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    auto res = pImpl->backfill_knowledge_model_id(dry_run);
+    if (!dry_run && res.updated > 0)
+        pImpl->invalidate_knowledge_cache();
+    return res;
+}
+
 void Backend::invalidate_all_caches() {
     std::lock_guard<std::mutex> lk(pImpl->mu);
     pImpl->invalidate_all_caches();

@@ -87,7 +87,8 @@ struct DbChangeNotifier {
     explicit DbChangeNotifier(const std::string& command) {
         static const char* const kMayWrite[] = {
             "store", "decision", "import-docs", "delete-doc",
-            "import-conversations", "import", "re-embed", "reindex", "backfill"};
+            "import-conversations", "import", "re-embed", "reindex", "backfill",
+            "backfill-knowledge-model-id"};
         armed = false;
         for (auto c : kMayWrite) if (command == c) armed = true;
     }
@@ -1840,6 +1841,25 @@ int main(int argc, char **argv) {
                          res.open_tail ? std::format(", {} left alone (open tail)", res.open_tail) : "");
             audit.done(std::format("{}: {} applied, {} failed", kind, res.applied, res.failed));
             return res.failed > 0 ? 1 : 0;
+        }
+        else if (command == "backfill-knowledge-model-id") {
+            // X73: one-shot filler for knowledge.model_id. Reid runs it (rule
+            // 3). Selects knowledge rows with model_id IS NULL and a session,
+            // resolves each from that session (mode of turns.model_id, tie
+            // newest; else newest messages.model_id), and writes only where a
+            // value is found. Rows already carrying a model_id are never
+            // touched. --dry-run reports the counts and writes nothing.
+            const bool dry_run = opts.count("dry-run") > 0;
+            AuditScope audit("backfill-knowledge-model-id",
+                             dry_run ? "(dry-run)" : "");
+            ragger::RaggerMemory memory(db_path, /*skip_embedding_guard=*/true);
+            const auto res = memory.backend()->backfill_knowledge_model_id(dry_run);
+            std::println("backfill-knowledge-model-id: {} candidate(s), {} updated, {} still-null{}",
+                         res.candidates, res.updated, res.still_null,
+                         dry_run ? " (dry run, nothing written)" : "");
+            audit.done(std::format("{} candidate(s), {} updated, {} still-null{}",
+                                   res.candidates, res.updated, res.still_null,
+                                   dry_run ? " (dry-run)" : ""));
         }
         else if (command == "housekeeping") {
             // LR S90: --dry-run reports what one pass WOULD do (shared

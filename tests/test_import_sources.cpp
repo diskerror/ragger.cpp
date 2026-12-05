@@ -147,12 +147,12 @@ static void x72_openclaw_user_assistant_ok() {
 }
 
 /// Assistant content [text, toolCall, thinking, text] -> the two text
-/// parts joined with "\n"; the rest dropped.
+/// parts joined with "\n\n" (X73: one reply, two paragraphs); the rest dropped.
 static void x72_openclaw_drops_tool_and_thinking_parts() {
     std::println("  x72_openclaw_drops_tool_and_thinking_parts...");
     const auto turns = parse_openclaw(x72_fixture("openclaw/s-b-parts.jsonl"));
     CHECK(turns.size() == 1);
-    CHECK(turns[0].assistant_text == "First part.\nSecond part.");
+    CHECK(turns[0].assistant_text == "First part.\n\nSecond part.");
     CHECK(turns[0].assistant_text.find("hidden reasoning") == std::string::npos);
     CHECK(turns[0].assistant_text.find("terminal") == std::string::npos);
 }

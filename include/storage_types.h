@@ -59,6 +59,15 @@ struct KnowledgeResult {
     std::vector<std::pair<int,float>> possible_supersedes;
 };
 
+/// Counters for `ragger backfill-knowledge-model-id` (X73): a one-shot filler
+/// that sets knowledge.model_id only on rows where it is NULL and the row has
+/// a session. Rows already carrying a model_id are never touched.
+struct KnowledgeModelBackfillResult {
+    int candidates = 0;   ///< knowledge rows with model_id NULL AND session_id NOT NULL
+    int updated    = 0;   ///< rows a model was resolved for and written (0 on dry-run)
+    int still_null = 0;   ///< candidates with no resolvable model (turns and messages both NULL)
+};
+
 /// A knowledge row read back for a context layer (X37,
 /// knowledge_for_context). No existing record fits: SummaryRecord has no
 /// `kind`, and KnowledgeResult describes a WRITE, not a read.

@@ -585,6 +585,12 @@ struct Backend::Impl {
     // episodes (LR S80). Throws std::invalid_argument on bad input.
     KnowledgeResult store_knowledge(const KnowledgeInput& in);
 
+    // X73: one-shot knowledge.model_id filler (see StorageBackend docs).
+    // Selects NULL-model_id rows that have a session, resolves each from the
+    // session's turns (mode, tie-break newest) then messages (newest), and
+    // UPDATEs only where found. dry_run counts without writing.
+    KnowledgeModelBackfillResult backfill_knowledge_model_id(bool dry_run);
+
     // Shared INSERT used by store_knowledge and the legacy store_decision
     // wrapper (PHASE7 B.3). No validation here — callers own the rules.
     // created_at is explicit (unixepoch() at the call site for "now").

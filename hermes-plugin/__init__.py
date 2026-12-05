@@ -1429,6 +1429,11 @@ class RaggerMemoryProvider(MemoryProvider):
             if not text or not trigger:
                 return json.dumps({"error": "memory_decision requires both text and trigger"})
             payload = {"text": text, "trigger": trigger, "session": self._session_id}
+            # X73: name the producing model when the plugin knows it (the same
+            # field the capture path posts); the server falls back to the
+            # session's own model when this is absent.
+            if self._model:
+                payload['model'] = self._model
             for key in ("rationale", "scope", "status"):
                 if args.get(key):
                     payload[key] = str(args[key])
@@ -1518,6 +1523,10 @@ class RaggerMemoryProvider(MemoryProvider):
             # LR S59: session provenance the way memory_decision sends it;
             # 'current' resolves to this Hermes session.
             payload = {"text": text, "session": self._session_id}
+            # X73: name the producing model when known (server falls back to
+            # the session's own model otherwise).
+            if self._model:
+                payload['model'] = self._model
             if args.get("tags"):
                 payload["tags"] = [str(t) for t in args["tags"]]
             if args.get("trigger"):

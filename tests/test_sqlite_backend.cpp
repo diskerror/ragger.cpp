@@ -11413,6 +11413,223 @@ void x70_timeline_session_derived_span(ragger::Embedder& emb) {
     cleanup();
 }
 
+// ============================================================================
+// X73: knowledge.model_id — store_knowledge session fallback + backfill.
+// ============================================================================
+
+// Read a knowledge row's resolved model name ("" when model_id IS NULL).
+static std::string x73_kmodel(sqlite3* raw, int kid) {
+    return p1_scalar_text(raw,
+        "SELECT COALESCE(m.name,'') FROM knowledge k "
+        "LEFT JOIN models m ON k.model_id = m.model_id "
+        "WHERE k.knowledge_id = " + std::to_string(kid));
+}
+static long long x73_session_id(sqlite3* raw, const std::string& guid) {
+    return p1_scalar_int(raw,
+        "SELECT session_id FROM sessions WHERE guid = '" + guid + "'");
+}
+static void x73_exec_raw(sqlite3* raw, const std::string& sql) {
+    char* err = nullptr;
+    if (sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, &err) != SQLITE_OK) {
+        std::println("  x73_exec_raw FAILED: {} ({})", sql, err ? err : "?");
+        sqlite3_free(err);
+        CHECK(false);
+    }
+}
+// Insert a knowledge row with model_id NULL and an explicit session (raw SQL:
+// store_knowledge's §4 fallback would otherwise auto-fill it). Returns the id.
+static int x73_insert_null_knowledge(sqlite3* raw, const std::string& text,
+                                     long long session_id) {
+    x73_exec_raw(raw,
+        "INSERT INTO knowledge (kind, text, session_id, model_id) "
+        "VALUES ('note', '" + text + "', " + std::to_string(session_id) + ", NULL)");
+    return static_cast<int>(p1_scalar_int(raw, "SELECT last_insert_rowid()"));
+}
+
+// Explicit model_name wins over the session's own model.
+void x73_store_knowledge_prefers_explicit_model(ragger::Embedder& emb) {
+    std::println("  x73_store_knowledge_prefers_explicit_model...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    db.store_turn("u", "a", "model-A", false, "s-pref");   // session model = model-A
+    ragger::KnowledgeInput in;
+    in.kind = "note"; in.text = "explicit wins";
+    in.session_guid = "s-pref"; in.model_name = "model-B";
+    const int kid = db.store_knowledge(in).id;
+    sqlite3* raw = p1_open_raw();
+    CHECK(x73_kmodel(raw, kid) == "model-B");
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// Empty model_name + a session with a modelled message -> that message's model.
+void x73_store_knowledge_falls_back_to_session_message_model(ragger::Embedder& emb) {
+    std::println("  x73_store_knowledge_falls_back_to_session_message_model...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    db.store_message("assistant", "reply", "s-msg", "model-M");   // message model
+    ragger::KnowledgeInput in;
+    in.kind = "note"; in.text = "fallback to message";
+    in.session_guid = "s-msg"; in.model_name = "";
+    const int kid = db.store_knowledge(in).id;
+    sqlite3* raw = p1_open_raw();
+    CHECK(x73_kmodel(raw, kid) == "model-M");
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// Empty model_name + a session with a modelled turn (no messages) -> turn model.
+void x73_store_knowledge_falls_back_to_session_turn_model(ragger::Embedder& emb) {
+    std::println("  x73_store_knowledge_falls_back_to_session_turn_model...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    db.store_turn("u", "a", "model-T", false, "s-turn");   // turn model, no messages
+    ragger::KnowledgeInput in;
+    in.kind = "note"; in.text = "fallback to turn";
+    in.session_guid = "s-turn"; in.model_name = "";
+    const int kid = db.store_knowledge(in).id;
+    sqlite3* raw = p1_open_raw();
+    CHECK(x73_kmodel(raw, kid) == "model-T");
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// No model, no session -> model_id stays NULL.
+void x73_store_knowledge_no_model_no_session_stays_null(ragger::Embedder& emb) {
+    std::println("  x73_store_knowledge_no_model_no_session_stays_null...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    ragger::KnowledgeInput in;
+    in.kind = "note"; in.text = "no provenance";
+    in.session_guid = ""; in.model_name = "";
+    const int kid = db.store_knowledge(in).id;
+    sqlite3* raw = p1_open_raw();
+    CHECK(x73_kmodel(raw, kid) == "");
+    CHECK(p1_scalar_int(raw, "SELECT model_id IS NULL FROM knowledge WHERE knowledge_id = "
+                             + std::to_string(kid)) == 1);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// No model, session whose turns AND messages are all NULL-model -> stays NULL.
+void x73_store_knowledge_no_model_session_with_null_models_stays_null(ragger::Embedder& emb) {
+    std::println("  x73_store_knowledge_no_model_session_with_null_models_stays_null...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    db.store_turn("u", "a", "", false, "s-null");          // turn, NULL model
+    db.store_message("user", "m", "s-null", "");           // message, NULL model
+    ragger::KnowledgeInput in;
+    in.kind = "note"; in.text = "session with no model";
+    in.session_guid = "s-null"; in.model_name = "";
+    const int kid = db.store_knowledge(in).id;
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT model_id IS NULL FROM knowledge WHERE knowledge_id = "
+                             + std::to_string(kid)) == 1);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// 5 NULL-model knowledge rows with sessions: 3 resolvable (turn mode, message
+// fallback, turn), 2 not (NULL-model sessions). After backfill the 3 fill, 2 stay.
+void x73_backfill_updates_null_rows(ragger::Embedder& emb) {
+    std::println("  x73_backfill_updates_null_rows...");
+    cleanup();
+    {
+        ragger::sqlite::Backend db(emb, TEMP_DB);
+        db.store_turn("u", "a", "m-alpha", false, "bf-turn");     // turn model
+        db.store_message("assistant", "r", "bf-msg", "m-beta");   // message model only
+        db.store_turn("u", "a", "m-gamma", false, "bf-turn2");    // turn model
+        db.store_turn("u", "a", "", false, "bf-nullturn");        // NULL-model session
+        db.store_message("user", "m", "bf-nullmsg", "");          // NULL-model session
+        db.close();
+    }
+    sqlite3* raw = p1_open_raw();
+    const int k1 = x73_insert_null_knowledge(raw, "k1", x73_session_id(raw, "bf-turn"));
+    const int k2 = x73_insert_null_knowledge(raw, "k2", x73_session_id(raw, "bf-msg"));
+    const int k3 = x73_insert_null_knowledge(raw, "k3", x73_session_id(raw, "bf-turn2"));
+    const int k4 = x73_insert_null_knowledge(raw, "k4", x73_session_id(raw, "bf-nullturn"));
+    const int k5 = x73_insert_null_knowledge(raw, "k5", x73_session_id(raw, "bf-nullmsg"));
+    sqlite3_close(raw);
+
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const auto res = db.backfill_knowledge_model_id(false);
+    CHECK(res.candidates == 5);
+    CHECK(res.updated == 3);
+    CHECK(res.still_null == 2);
+    raw = p1_open_raw();
+    CHECK(x73_kmodel(raw, k1) == "m-alpha");
+    CHECK(x73_kmodel(raw, k2) == "m-beta");
+    CHECK(x73_kmodel(raw, k3) == "m-gamma");
+    CHECK(p1_scalar_int(raw, "SELECT model_id IS NULL FROM knowledge WHERE knowledge_id = "
+                             + std::to_string(k4)) == 1);
+    CHECK(p1_scalar_int(raw, "SELECT model_id IS NULL FROM knowledge WHERE knowledge_id = "
+                             + std::to_string(k5)) == 1);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// A row that already carries a model_id is never in the candidate set.
+void x73_backfill_does_not_touch_non_null(ragger::Embedder& emb) {
+    std::println("  x73_backfill_does_not_touch_non_null...");
+    cleanup();
+    {
+        ragger::sqlite::Backend db(emb, TEMP_DB);
+        db.store_turn("u", "a", "m-newer", false, "bf-keep");   // session model m-newer
+        db.close();
+    }
+    sqlite3* raw = p1_open_raw();
+    // Pre-set the row to a DIFFERENT model (m-older) than the session's.
+    x73_exec_raw(raw, "INSERT INTO models (name) VALUES ('m-older')");
+    const long long older = p1_scalar_int(raw, "SELECT model_id FROM models WHERE name='m-older'");
+    x73_exec_raw(raw,
+        "INSERT INTO knowledge (kind, text, session_id, model_id) VALUES ('note','keep', "
+        + std::to_string(x73_session_id(raw, "bf-keep")) + ", " + std::to_string(older) + ")");
+    const int kid = static_cast<int>(p1_scalar_int(raw, "SELECT last_insert_rowid()"));
+    sqlite3_close(raw);
+
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const auto res = db.backfill_knowledge_model_id(false);
+    CHECK(res.candidates == 0);   // not a candidate: model_id already set
+    CHECK(res.updated == 0);
+    raw = p1_open_raw();
+    CHECK(x73_kmodel(raw, kid) == "m-older");   // untouched
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// --dry-run reports the counts but writes nothing (DB bytes unchanged).
+void x73_backfill_dry_run_writes_nothing(ragger::Embedder& emb) {
+    std::println("  x73_backfill_dry_run_writes_nothing...");
+    cleanup();
+    {
+        ragger::sqlite::Backend db(emb, TEMP_DB);
+        db.store_turn("u", "a", "m-alpha", false, "dr-turn");
+        db.store_message("assistant", "r", "dr-msg", "m-beta");
+        db.close();
+    }
+    sqlite3* raw = p1_open_raw();
+    x73_insert_null_knowledge(raw, "d1", x73_session_id(raw, "dr-turn"));
+    x73_insert_null_knowledge(raw, "d2", x73_session_id(raw, "dr-msg"));
+    sqlite3_close(raw);
+
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    auto slurp = []() {
+        std::ifstream f(TEMP_DB, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)),
+                            std::istreambuf_iterator<char>());
+    };
+    const std::string before = slurp();
+    const auto res = db.backfill_knowledge_model_id(true);
+    const std::string after = slurp();
+    CHECK(res.candidates == 2);
+    CHECK(res.updated == 2);     // dry-run counts what it WOULD write
+    CHECK(before == after);      // byte-identical
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM knowledge WHERE model_id IS NULL") == 2);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -11668,6 +11885,16 @@ int main() {
     x70_recent_titles_order_by_turns(emb);
     x70_session_guid_at_from_turns(emb);
     x70_timeline_session_derived_span(emb);
+
+    // X73: knowledge.model_id — store_knowledge session fallback + backfill.
+    x73_store_knowledge_prefers_explicit_model(emb);
+    x73_store_knowledge_falls_back_to_session_message_model(emb);
+    x73_store_knowledge_falls_back_to_session_turn_model(emb);
+    x73_store_knowledge_no_model_no_session_stays_null(emb);
+    x73_store_knowledge_no_model_session_with_null_models_stays_null(emb);
+    x73_backfill_updates_null_rows(emb);
+    x73_backfill_does_not_touch_non_null(emb);
+    x73_backfill_dry_run_writes_nothing(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

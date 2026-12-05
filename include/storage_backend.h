@@ -227,6 +227,14 @@ public:
     /// bad status, unknown or inactive supersedes target, unknown evidence id).
     virtual KnowledgeResult store_knowledge(const KnowledgeInput& in) = 0;
 
+    /// X73: one-shot filler for knowledge.model_id. Selects rows with
+    /// model_id IS NULL AND session_id IS NOT NULL, resolves each from its
+    /// session (mode of turns.model_id, tie-break newest; else newest
+    /// messages.model_id), and writes only where a value is found. Rows that
+    /// already carry a model_id are never touched. `dry_run` counts and
+    /// reports without writing. Returns the candidate/updated/still-null tally.
+    virtual KnowledgeModelBackfillResult backfill_knowledge_model_id(bool dry_run) = 0;
+
     /// Look up a document source by its (unique) path. Returns null when no
     /// document has that path, else {"id","title","imported_at"}. Used by the
     /// importer to refuse importing the same file twice.

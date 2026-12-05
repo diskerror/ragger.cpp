@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Knowledge: writes now carry the producing model (parsed from the request, or resolved from the session as a fallback). Earlier rows have NULL model_id; run 'ragger backfill-knowledge-model-id' to fill them.
+- Import: OpenClaw assistant text parts now join with a blank line (one reply, two paragraphs).
 - Import: OpenClaw JSONL, Hermes SQLite, and Gemini CLI JSON sources. --include-deleted flag for OpenClaw. Imported messages land in history/ (event log, no dedup); DB dedup is unchanged (find_turn_fuzzy + splice_turn_text).
 - Docs: added the agent-integration index — a per-host table (installer, what is captured per message, manual-compaction boundary support, known gaps, tested status), a not-supported list (Claude Desktop, ZeroClaw, grip-ai) with the reason per host, and a deferred list (Nanobot, NanoClaw, IronClaw). States that tool calls and reasoning are never captured and that the old `/turn` path remains for imports; marks every new integration stub-tested only, not run against a live host. `install-bin.sh` now prints closing hints for Claude Code, Gemini CLI, OpenCode and Codex CLI.
 - Removed the Claude Desktop integration. Claude Desktop (the chat app) has no hooks, so Ragger cannot capture its conversations and no integration is shipped; `scripts/install-claude-desktop.sh` is gone. The Claude Code desktop app uses the Claude Code integration.

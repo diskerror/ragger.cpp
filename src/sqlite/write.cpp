@@ -1425,6 +1425,41 @@ static std::string tags_from_metadata(const json& metadata) {
             trigger.empty() ? text : trigger + "\n" + text;
         auto emb = require_embedder().encode(embed_text);
 
+        // ---- 2b. resolve the producing model (X73) ----------------------
+        // Fallback source order for knowledge.model_id:
+        //   1. Request's explicit "model" (parsed in agent_parse).
+        //   2. Session's newest message with a non-NULL model_id.
+        //   3. Session's newest turn's model_id if (2) is NULL.
+        //   4. NULL — honest when nothing is known.
+        // `in` is a const-ref (many callers pass a temporary), so resolve
+        // into a local copy and never mutate the caller's KnowledgeInput.
+        KnowledgeInput in_resolved = in;
+        if (in_resolved.model_name.empty() && !in_resolved.session_guid.empty()) {
+            // (2) The session's newest message carrying a model_id.
+            Stmt q(db,
+                "SELECT m.name FROM messages me "
+                "JOIN sessions s ON me.session_id = s.session_id "
+                "LEFT JOIN models m ON me.model_id = m.model_id "
+                "WHERE s.guid = ? AND me.model_id IS NOT NULL "
+                "ORDER BY me.message_id DESC LIMIT 1");
+            q.bind(1, in_resolved.session_guid);
+            if (q.step() && !q.is_null(0))
+                in_resolved.model_name = q.column_text(0);
+            // (3) No message model — try the session's newest turn's model.
+            if (in_resolved.model_name.empty()) {
+                Stmt t(db,
+                    "SELECT m.name FROM turns t "
+                    "JOIN sessions s ON t.session_id = s.session_id "
+                    "LEFT JOIN models m ON t.model_id = m.model_id "
+                    "WHERE s.guid = ? AND t.model_id IS NOT NULL "
+                    "ORDER BY t.turn_id DESC LIMIT 1");
+                t.bind(1, in_resolved.session_guid);
+                if (t.step() && !t.is_null(0))
+                    in_resolved.model_name = t.column_text(0);
+            }
+            // (4) Still empty -> stay empty (NULL knowledge.model_id).
+        }
+
         // ---- 3. write ---------------------------------------------------
         KnowledgeResult out;
         out.kind = in.kind;
@@ -1433,8 +1468,8 @@ static std::string tags_from_metadata(const json& metadata) {
             out.id = insert_knowledge_row(
                 in.kind, text, status, in.tags, trigger, trim(in.rationale),
                 trim(in.scope), in.supersedes, session_id,
-                in.model_name.empty() ? std::optional<int>{}
-                                      : std::optional<int>(get_or_create_model(in.model_name)),
+                in_resolved.model_name.empty() ? std::optional<int>{}
+                                      : std::optional<int>(get_or_create_model(in_resolved.model_name)),
                 resolve_epoch(in.source_timestamp), emb);
 
             if (in.supersedes) {
@@ -1472,6 +1507,80 @@ static std::string tags_from_metadata(const json& metadata) {
                 emb, exclude, "kind IN ('decision','insight')");
         }
         return out;
+    }
+
+
+    // X73: one-shot knowledge.model_id filler. A candidate is a knowledge row
+    // with model_id IS NULL AND session_id IS NOT NULL. For each, resolve the
+    // producing model from the session: the MODE of its turns.model_id (ties
+    // broken by the newest turn), else the newest messages.model_id. Write
+    // only where a value is found; rows already carrying a model_id are never
+    // in the candidate set. Commits per 500 rows so an interrupt keeps prior
+    // progress. dry_run resolves and counts but writes nothing.
+    KnowledgeModelBackfillResult Backend::Impl::backfill_knowledge_model_id(bool dry_run) {
+        KnowledgeModelBackfillResult res;
+
+        // Snapshot candidates first: never iterate a cursor we also UPDATE.
+        std::vector<std::pair<int,int>> rows;   // (knowledge_id, session_id)
+        {
+            Stmt sel(db,
+                "SELECT knowledge_id, session_id FROM knowledge "
+                "WHERE model_id IS NULL AND session_id IS NOT NULL "
+                "ORDER BY knowledge_id");
+            while (sel.step())
+                rows.emplace_back(sel.column_int(0), sel.column_int(1));
+        }
+        res.candidates = static_cast<int>(rows.size());
+
+        // Resolve one session's model_id: mode of turns, else newest message.
+        auto resolve = [this](int session_id) -> std::optional<int> {
+            {
+                Stmt q(db,
+                    "SELECT model_id FROM turns "
+                    "WHERE session_id = ? AND model_id IS NOT NULL "
+                    "GROUP BY model_id "
+                    "ORDER BY COUNT(*) DESC, MAX(turn_id) DESC LIMIT 1");
+                q.bind(1, session_id);
+                if (q.step()) return q.column_int(0);
+            }
+            {
+                Stmt q(db,
+                    "SELECT model_id FROM messages "
+                    "WHERE session_id = ? AND model_id IS NOT NULL "
+                    "ORDER BY message_id DESC LIMIT 1");
+                q.bind(1, session_id);
+                if (q.step()) return q.column_int(0);
+            }
+            return std::nullopt;
+        };
+
+        const size_t BATCH = 500;
+        for (size_t start = 0; start < rows.size(); start += BATCH) {
+            size_t end = start + BATCH;
+            if (end > rows.size()) end = rows.size();
+            if (dry_run) {
+                for (size_t i = start; i < end; ++i) {
+                    if (resolve(rows[i].second)) ++res.updated;
+                    else ++res.still_null;
+                }
+                continue;
+            }
+            Transaction txn(db);
+            for (size_t i = start; i < end; ++i) {
+                const auto [kid, sid] = rows[i];
+                auto model_id = resolve(sid);
+                if (!model_id) { ++res.still_null; continue; }
+                Stmt upd(db,
+                    "UPDATE knowledge SET model_id = ? "
+                    "WHERE knowledge_id = ? AND model_id IS NULL");
+                upd.bind(1, *model_id);
+                upd.bind(2, kid);
+                if (upd.exec()) ++res.updated;
+                else ++res.still_null;   // lost a concurrent fill — leave it
+            }
+            txn.commit();
+        }
+        return res;
     }
 
 

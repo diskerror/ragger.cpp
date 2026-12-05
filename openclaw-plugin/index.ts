@@ -591,6 +591,11 @@ const raggerPlugin = {
     let activeTransport: "http" | "mcp" | null = null;
     let recentUser: string[] = [];
     let flagsChecked = false;
+    // X73: the most recent model this plugin observed on a completed run
+    // (agent_end). memory_note / memory_decision carry it as `model` so the
+    // row names its producer; the server falls back to the session's own
+    // model when it is still empty.
+    let lastModel = "";
 
     // Log once if the daemon is not capturing or not summarizing (status flags:
     // capture_turns bool; summarizer_model / summarizer_engine strings, "" = none).
@@ -634,7 +639,12 @@ const raggerPlugin = {
           parameters: tool.parameters,
           async execute(_toolCallId, params) {
             if (!transport) throw new Error("Ragger transport not initialized");
-            const data = await transport.call(tool.name, (params ?? {}) as Record<string, unknown>);
+            const args = { ...((params ?? {}) as Record<string, unknown>) };
+            // X73: name the producing model on note/decision when known.
+            if ((tool.name === "memory_note" || tool.name === "memory_decision") &&
+                lastModel && !args.model)
+              args['model'] = lastModel;
+            const data = await transport.call(tool.name, args);
             return {
               content: [{ type: "text", text: JSON.stringify(data) }],
               details: data as Record<string, unknown>,
@@ -781,6 +791,7 @@ const raggerPlugin = {
             (typeof ev.resolvedModel === "string" && ev.resolvedModel) ||
             (typeof ev.model === "string" && ev.model) ||
             "";
+          if (evModel) lastModel = evModel;   // X73: remember for note/decision
 
           let seen = postedKeys.get(String(session_id));
           if (!seen) {
@@ -793,6 +804,9 @@ const raggerPlugin = {
             if (!msg || typeof msg !== "object") return;
             const m = msg as Record<string, unknown>;
             if (m.role !== "user" && m.role !== "assistant") return; // tool results etc.
+            // X73: an assistant message's own model is the freshest signal.
+            if (m.role === "assistant" && typeof m.model === "string" && m.model)
+              lastModel = m.model;
             const key =
               (typeof m.id === "string" && m.id) ||
               `${index}:${String(m.role)}:${typeof m.timestamp === "number" ? m.timestamp : ""}`;
