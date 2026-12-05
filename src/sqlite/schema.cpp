@@ -518,7 +518,18 @@ std::string setting_or(Impl& self, const char* key, const char* fallback);
         // (appends; every query names its columns). Fresh DBs have it already.
         if (!column_exists("episodes", "locked"))
             exec("ALTER TABLE episodes ADD COLUMN locked INTEGER NOT NULL DEFAULT 0");
+        // X74: existing 0.17 DBs carry episodes.span_end NOT NULL; open
+        // episodes need it nullable. Idempotent in-place rebuild (PRAGMA
+        // table_info gated); fresh DBs are born nullable from ddl::episodes().
+        // db_version stays "0.17" — no migration leg (release 0.17.1).
+        relax_episodes_span_end_in_place();
         exec(ddl::if_not_exists(ddl::episodes_indexes()));
+
+        // X74: episode invariant guards (no overlap per session, span_start
+        // immutable, closed span_end may only grow). Installed after the
+        // table exists and after any relax rebuild (which drops them with the
+        // old table); IF NOT EXISTS makes this idempotent on every open.
+        exec(ddl::episodes_guard_triggers());
 
         // turn_summaries indexes + the orphan-protection trigger. An orphaned
         // Turn summary (its turn culled) is the only surviving record of that
@@ -916,6 +927,80 @@ std::string setting_or(Impl& self, const char* key, const char* fallback);
             exec("PRAGMA legacy_alter_table = OFF");
             if (fk_was_on) exec("PRAGMA foreign_keys = ON");
             Diskerror::Logger::info(std::format("  episodes rebuilt ({} rows)", moved));
+        } catch (...) {
+            try { exec("ROLLBACK"); } catch (...) {}
+            exec("PRAGMA legacy_alter_table = OFF");
+            if (fk_was_on) exec("PRAGMA foreign_keys = ON");
+            throw;
+        }
+    }
+
+    // X74: relax episodes.span_end's NOT NULL in place on existing 0.17 DBs
+    // (open episodes: span_end NULL = open). PRAGMA table_info gated: a
+    // second run sees notnull = 0 and exits immediately (idempotent). The
+    // rebuild follows reconcile_episodes_shape()'s rename/copy/drop pattern:
+    // pragma dance OUTSIDE the transaction (foreign_keys OFF — turn_summaries
+    // and knowledge_episode_evidence reference episodes; legacy_alter_table
+    // ON — the RENAME must not repoint their REFERENCES at the _rebuild
+    // name), every row's episode_id and values preserved, the AUTOINCREMENT
+    // high-water mark restored, indexes recreated (the guard triggers were
+    // dropped with the old table; create_schema() recreates them after this
+    // returns). db_version is NOT touched: this ships inside 0.17.
+    void Backend::Impl::relax_episodes_span_end_in_place() {
+        if (!table_exists("episodes")) return;
+        bool span_end_notnull = false;
+        {
+            Stmt s(db, "PRAGMA table_info(episodes)");
+            while (s.step())
+                if (s.column_text(1) == "span_end")
+                    span_end_notnull = s.column_int(3) != 0;   // col 3 = notnull
+        }
+        if (!span_end_notnull) return;   // fresh / already relaxed: no-op
+
+        Diskerror::Logger::info(
+            "Relaxing episodes.span_end NOT NULL in place (X74 open episodes)...");
+        const bool fk_was_on = pragma_bool(*this, "foreign_keys");
+        exec("PRAGMA foreign_keys = OFF");
+        exec("PRAGMA legacy_alter_table = ON");
+        try {
+            exec("BEGIN");
+            int64_t seq = 0;
+            {
+                Stmt q(db, "SELECT seq FROM sqlite_sequence WHERE name = 'episodes'");
+                if (q.step()) seq = q.column_int64(0);
+            }
+            exec("DROP VIEW IF EXISTS episodes_view");  // create_views() recreates it
+            // The guard triggers ride on the table; drop them before the swap
+            // (create_schema() recreates them right after this returns).
+            exec("DROP TRIGGER IF EXISTS episodes_guard_insert");
+            exec("DROP TRIGGER IF EXISTS episodes_guard_update");
+            std::string ddl_new = ddl::episodes();
+            ddl_new.replace(ddl_new.find("CREATE TABLE episodes"), 21,
+                            "CREATE TABLE episodes_rebuild");
+            exec(ddl_new);
+            // Explicit column list, never SELECT *: a DB whose `locked`
+            // column arrived via the guarded ALTER has a different physical
+            // order, and a positional copy would scramble values.
+            exec("INSERT INTO episodes_rebuild (episode_id, text, tags, session_id, model_id, "
+                 "span_start, span_end, modified_on, locked, unigram_count, bigram_count, "
+                 "embedding_version, embedding) "
+                 "SELECT episode_id, text, tags, session_id, model_id, span_start, span_end, "
+                 "modified_on, locked, unigram_count, bigram_count, embedding_version, "
+                 "embedding FROM episodes");
+            const int moved = sqlite3_changes(db);
+            exec("DROP TABLE episodes");
+            exec("ALTER TABLE episodes_rebuild RENAME TO episodes");
+            {
+                Stmt u(db, "UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'episodes'");
+                u.bind(1, seq);
+                u.step();
+            }
+            exec(ddl::episodes_indexes());
+            exec("COMMIT");
+            exec("PRAGMA legacy_alter_table = OFF");
+            if (fk_was_on) exec("PRAGMA foreign_keys = ON");
+            Diskerror::Logger::info(std::format(
+                "  episodes rebuilt with nullable span_end ({} rows)", moved));
         } catch (...) {
             try { exec("ROLLBACK"); } catch (...) {}
             exec("PRAGMA legacy_alter_table = OFF");

@@ -2527,9 +2527,12 @@ void x31_test_stranded_locked_episode_selection(const std::string& base) {
     const int r2 = static_cast<int>(scalar(
         "SELECT turn_summary_id FROM turn_summaries WHERE turn_id = " + std::to_string(t4)));
 
-    // Two extra episodes (raw SQL): A covers only r2; B covers r1 with a
-    // GREATER span_start than the unlocked episode, so the greatest-span_start
-    // rule would pick B whenever B is unlocked.
+    // X74 retarget (rule 12): same-session spans may no longer overlap —
+    // episodes_guard_insert aborts such writes — so the old "B covers r1
+    // with a GREATER span_start" overlap fixture is impossible. A (covering
+    // only r2, disjoint from ep_open) stays; the B insert becomes the
+    // assertion that an overlapping insert is rejected at the DB layer, and
+    // the locked-selection property is asserted through A alone.
     const long long dt3 = scalar("SELECT turn_datetime FROM turn_summaries WHERE turn_summary_id = "
                                  + std::to_string(r1));
     const long long dt4 = scalar("SELECT turn_datetime FROM turn_summaries WHERE turn_summary_id = "
@@ -2539,21 +2542,19 @@ void x31_test_stranded_locked_episode_selection(const std::string& base) {
          std::to_string(dt4 + 300) + ", unixepoch())");
     const int epA = static_cast<int>(scalar(
         "SELECT episode_id FROM episodes WHERE text = 'x31 lockstr A'"));
-    exec("INSERT INTO episodes (text, session_id, span_start, span_end, modified_on) VALUES "
+    CHECK(sqlite3_exec(db, ("INSERT INTO episodes (text, session_id, span_start, span_end, modified_on) VALUES "
          "('x31 lockstr B', " + std::to_string(sid) + ", " + std::to_string(dt3 - 120) + ", " +
-         std::to_string(dt3 + 180) + ", unixepoch())");
-    const int epB = static_cast<int>(scalar(
-        "SELECT episode_id FROM episodes WHERE text = 'x31 lockstr B'"));
-    CHECK(epA > 0 && epB > 0);
+         std::to_string(dt3 + 180) + ", unixepoch())").c_str(),
+         nullptr, nullptr, nullptr) != SQLITE_OK);   // X74: overlaps the unlocked episode
+    CHECK(epA > 0);
 
-    // Control (nothing locked): greatest span_start wins — r1 -> B, r2 -> A.
-    CHECK(best_of(r1) == epB);
+    // Control (nothing locked): each late row resolves to its covering episode.
+    CHECK(best_of(r1) == ep_open);
     CHECK(best_of(r2) == epA);
 
     // Locked: r2 (covered only by A) is no longer a candidate at all; r1
-    // falls back to the unlocked episode.
-    exec("UPDATE episodes SET locked = 1 WHERE episode_id IN (" +
-         std::to_string(epA) + ", " + std::to_string(epB) + ")");
+    // keeps its unlocked episode.
+    exec("UPDATE episodes SET locked = 1 WHERE episode_id = " + std::to_string(epA));
     CHECK(best_of(r2) == -1);
     CHECK(best_of(r1) == ep_open);
 

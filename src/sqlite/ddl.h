@@ -156,6 +156,10 @@ inline std::string knowledge_document_evidence_indexes() {
 // turn summaries were culled): it is never re-summarized and never receives
 // late rows. Nothing sets it yet (the cull feature comes later); the
 // summarizer/selection paths only enforce it.
+// X74: span_end is NULL = open episode (X74); the first user message of a
+// session creates a row with span_end NULL, and close UPDATEs it in place.
+// Existing 0.17 DBs (NOT NULL) are relaxed in place at open by
+// relax_episodes_span_end_in_place() — db_version stays "0.17".
 inline std::string episodes() {
     return R"(CREATE TABLE episodes (
                 episode_id  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,7 +168,7 @@ inline std::string episodes() {
                 session_id  INTEGER REFERENCES sessions(session_id) ON DELETE SET NULL,
                 model_id    INTEGER REFERENCES models(model_id),
                 span_start  INTEGER NOT NULL,
-                span_end    INTEGER NOT NULL,
+                span_end    INTEGER,
                 modified_on INTEGER NOT NULL DEFAULT (unixepoch()),
                 locked      INTEGER NOT NULL DEFAULT 0,
                 unigram_count INTEGER NOT NULL DEFAULT 0,
@@ -181,6 +185,54 @@ inline std::string episodes_indexes() {
         CREATE INDEX idx_episodes_embedding_version ON episodes(embedding_version);
         CREATE UNIQUE INDEX idx_episodes_session_span_uniq
             ON episodes(session_id, span_start);
+    )";
+}
+
+// X74: episode invariants as SQLite triggers — the belt-and-braces to the
+// store_episode_close code check: a stray UPDATE from a future call site
+// can't silently break them. Installed from create_schema() after the
+// episodes table exists (and after relax_episodes_span_end_in_place(), which
+// drops them with the old table); CREATE TRIGGER IF NOT EXISTS is idempotent.
+// NOTE: in a BEFORE INSERT trigger SQLite reports NEW.episode_id as -1 for
+// inserts that do not name the column (verified on 3.54.1), so the guard
+// fires for EVERY overlapping insert — autoincrement included. The
+// self-exclusion clause only matters for explicit-id inserts. The "already
+// closed" duplicate-span contract is preserved by the pre-check in
+// store_episode_close (the trigger aborts before the unique index would).
+inline std::string episodes_guard_triggers() {
+    return R"(
+CREATE TRIGGER IF NOT EXISTS episodes_guard_insert
+BEFORE INSERT ON episodes
+BEGIN
+  SELECT CASE
+    WHEN NEW.span_end IS NOT NULL
+     AND EXISTS (SELECT 1 FROM episodes
+                  WHERE session_id = NEW.session_id
+                    AND episode_id != NEW.episode_id
+                    AND span_start <= NEW.span_end
+                    AND (span_end IS NULL OR span_end >= NEW.span_start))
+    THEN RAISE(ABORT, 'episodes: insert would overlap another episode in this session')
+  END;
+END;
+
+CREATE TRIGGER IF NOT EXISTS episodes_guard_update
+BEFORE UPDATE OF span_start, span_end ON episodes
+BEGIN
+  SELECT CASE
+    WHEN NEW.span_start != OLD.span_start
+    THEN RAISE(ABORT, 'episodes: span_start is immutable')
+    WHEN OLD.span_end IS NOT NULL
+         AND (NEW.span_end IS NULL OR NEW.span_end < OLD.span_end)
+    THEN RAISE(ABORT, 'episodes: span_end on a closed row may only grow')
+    WHEN NEW.span_end IS NOT NULL
+         AND EXISTS (SELECT 1 FROM episodes
+                      WHERE session_id = NEW.session_id
+                        AND episode_id != NEW.episode_id
+                        AND span_start <= NEW.span_end
+                        AND (span_end IS NULL OR span_end >= NEW.span_start))
+    THEN RAISE(ABORT, 'episodes: update would overlap another episode in this session')
+  END;
+END;
     )";
 }
 

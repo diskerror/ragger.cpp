@@ -232,6 +232,13 @@ struct Backend::Impl {
     /// released shape. Shape-gated, one transaction, no-op when correct.
     void reconcile_episodes_shape();
 
+    /// X74: relax episodes.span_end's NOT NULL in place on existing 0.17 DBs
+    /// (open episodes: span_end NULL = open). PRAGMA table_info gated — a
+    /// second run sees notnull = 0 and exits immediately. Rebuilds the table
+    /// via the rename/copy/drop pattern preserving every row's episode_id
+    /// and values; db_version stays "0.17" (release 0.17.1, no migration leg).
+    void relax_episodes_span_end_in_place();
+
     /// PHASE9: the migration chain, declared after the leg methods it names.
     static constexpr Leg kLegs[] = {
         {"0.16", "0.17", &Impl::migrate_0_16_to_0_17},
@@ -744,7 +751,17 @@ struct Backend::Impl {
     // member (other session, already assigned, marker, missing) rolls the
     // whole close back. Unique-key collision on (session, span_start)
     // returns 0. See storage_backend.h for the full contract.
+    // X74: when the session has an OPEN episode (span_end NULL), the close
+    // UPDATEs that row in place (text/span_end/model/embedding; span_start
+    // never moves) instead of INSERTing; no open row falls through to the
+    // INSERT path (pre-X74 sessions keep working).
     int store_episode_close(const EpisodeClose& close);
+
+    // X74: the session's open episode (span_end IS NULL), created on demand.
+    // The first user message of a session calls this so `episode:current`
+    // evidence has a citation target before the episode closes. Returns the
+    // episode_id.
+    int get_or_create_open_episode(int session_id, int64_t user_ts);
 
     // Sessions whose open episode is ready to close: they have >=1 non-empty
     // Turn summary past the last episode's span_end, and their newest

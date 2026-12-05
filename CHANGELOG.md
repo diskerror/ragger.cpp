@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Episodes: open episodes (span_end NULL) created on the first user message per session; close is now an UPDATE; late replies grow span_end bounded by the no-overlap rule. db_version unchanged (0.17); existing episodes.span_end NOT NULL is relaxed in place at startup.
+- Evidence: memory_note / memory_decision accept 'episode:current' and 'document:<N>#<chunk>' handles. Document evidence now writes to knowledge_document_evidence; chunk presence is enforced by the write path (DDL unchanged).
 - Knowledge: writes now carry the producing model (parsed from the request, or resolved from the session as a fallback). Earlier rows have NULL model_id; run 'ragger backfill-knowledge-model-id' to fill them.
 - Import: OpenClaw assistant text parts now join with a blank line (one reply, two paragraphs).
 - Import: OpenClaw JSONL, Hermes SQLite, and Gemini CLI JSON sources. --include-deleted flag for OpenClaw. Imported messages land in history/ (event log, no dedup); DB dedup is unchanged (find_turn_fuzzy + splice_turn_text).

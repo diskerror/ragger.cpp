@@ -29,30 +29,67 @@ std::string tags_to_comma_string(const json& a, const char* key) {
 }
 
 namespace {
-// LR S80 (D2): evidence references EPISODES. Bare ints and "episode:N"
-// handles are accepted; "turn_summary:N" / "turn:N" handles (the old
-// evidence level) and anything else are client errors pointing at episode
-// ids. Shared by the decision and note-insight branches.
-std::vector<int> parse_evidence_ids(const json& v) {
+// All-digits parse for a handle part (no signs, no spaces, no overflow
+// games: values this large are not real ids). Returns false on empty/other.
+bool parse_uint_part(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    long long v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (c - '0');
+        if (v > 1000000000LL) return false;   // absurd id
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
+// LR S80 (D2) + X74: evidence references EPISODES and document chunks.
+// Accepted shapes: bare int and "episode:<N>" (episode refs);
+// "episode:current" (the session's open episode — recorded as the id-0
+// sentinel, resolved by store_knowledge against the request's session);
+// "document:<N>#<chunk>" (chunk_index required — bare "document:<N>" is a
+// client error). "turn_summary:N" / "turn:N" handles (the old evidence
+// level) and anything else are client errors pointing at episode ids.
+// Shared by the decision and note-insight branches.
+std::vector<EvidenceRef> parse_evidence_ids(const json& v) {
     if (!v.is_array())
         throw std::invalid_argument("evidence must be an array of episode ids");
-    std::vector<int> out;
+    std::vector<EvidenceRef> out;
     for (const auto& e : v) {
         if (e.is_number_integer()) {
-            out.push_back(e.get<int>());
+            out.push_back({EvidenceRef::Kind::Episode, e.get<int>(), -1});
             continue;
         }
         if (e.is_string()) {
             const std::string s = e.get<std::string>();
+            if (s == "episode:current") {
+                out.push_back({EvidenceRef::Kind::Episode, 0, -1});   // sentinel
+                continue;
+            }
             constexpr std::string_view pfx = "episode:";
             if (s.rfind(pfx, 0) == 0 && s.size() > pfx.size()) {
                 int id = 0;
-                bool ok = true;
-                for (char c : s.substr(pfx.size())) {
-                    if (c < '0' || c > '9') { ok = false; break; }
-                    id = id * 10 + (c - '0');
+                if (parse_uint_part(s.substr(pfx.size()), id) && id > 0) {
+                    out.push_back({EvidenceRef::Kind::Episode, id, -1});
+                    continue;
                 }
-                if (ok && id > 0) { out.push_back(id); continue; }
+            }
+            constexpr std::string_view dpfx = "document:";
+            if (s.rfind(dpfx, 0) == 0) {
+                const std::string rest = s.substr(dpfx.size());
+                const auto hash = rest.find('#');
+                if (hash == std::string::npos)
+                    throw std::invalid_argument(
+                        "document evidence requires a #<chunk> suffix");
+                int doc_id = 0, chunk = -1;
+                if (parse_uint_part(rest.substr(0, hash), doc_id) && doc_id > 0 &&
+                    parse_uint_part(rest.substr(hash + 1), chunk)) {
+                    out.push_back({EvidenceRef::Kind::Document, doc_id, chunk});
+                    continue;
+                }
+                throw std::invalid_argument(
+                    "document evidence handles are \"document:<id>#<chunk>\" "
+                    "with non-negative integer parts");
             }
             throw std::invalid_argument(std::string(
                 "evidence must reference episodes: pass episode ids or "

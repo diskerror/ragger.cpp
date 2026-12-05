@@ -17,6 +17,19 @@ namespace ragger {
 
 using json = nlohmann::json;
 
+/// X74: one evidence handle on a knowledge row. Episode refs point at an
+/// episodes row; id 0 is the "episode:current" sentinel — store_knowledge
+/// resolves it against the request's session's open episode (span_end NULL)
+/// and throws invalid_argument when there is none. Document refs point at a
+/// chunk: id is the documents.document_id anchor, chunk_index the cited
+/// chunk (required; the write path enforces presence, the DDL stays
+/// nullable).
+struct EvidenceRef {
+    enum class Kind { Episode, Document } kind;
+    int    id = 0;            ///< episode_id, or document_id
+    int    chunk_index = -1;  ///< required for Document, ignored for Episode
+};
+
 /// Input to store_knowledge (PHASE7): one row of knowledge(kind). Formerly
 /// DecisionInput for store_structured_decision/store_insight. `text` is
 /// required; the kind rules (status::kKinds): decision requires a trigger,
@@ -33,7 +46,7 @@ struct KnowledgeInput {
     std::string session_guid;         ///< source session GUID ("" = none)
     std::string model_name;           ///< producing model ("" = NULL model_id)
     std::string source_timestamp;     ///< historical created_at ("" = now)
-    std::vector<int> evidence;        ///< episode_ids backing the row (LR S80, D2)
+    std::vector<EvidenceRef> evidence; ///< episode/document refs backing the row (LR S80 D2; X74 adds documents + episode:current)
 };
 
 /// Input to store_episode_close (db 0.17, PHASE5 B.1): one closed episode —

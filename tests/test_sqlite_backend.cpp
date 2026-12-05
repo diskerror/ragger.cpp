@@ -73,6 +73,12 @@ static void cleanup() {
     // BM25 index table lives in same DB, no separate file
 }
 
+// X74: KnowledgeInput.evidence became std::vector<EvidenceRef>; this wraps a
+// bare episode id for the (unchanged) episode-evidence test sites.
+static ragger::EvidenceRef x74_ep(int id) {
+    return {ragger::EvidenceRef::Kind::Episode, id, -1};
+}
+
 // -----------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------
@@ -1666,7 +1672,7 @@ void test_structured_decision_validation(ragger::Embedder& emb) {
     CHECK(p1_throws_invalid(db, bad));
     bad = ok; bad.supersedes = 9999;
     CHECK(p1_throws_invalid(db, bad));
-    bad = ok; bad.evidence = {9999};
+    bad = ok; bad.evidence = {x74_ep(9999)};
     CHECK(p1_throws_invalid(db, bad));
 
     sqlite3* raw = p1_open_raw();
@@ -1738,7 +1744,7 @@ void test_structured_decision_evidence(ragger::Embedder& emb) {
     in.kind = "decision";
     in.text = "Link decisions to episodes.";
     in.trigger = "Use when recording why a decision was made";
-    in.evidence = {ep1, ep2, ep1};   // duplicate is ignored
+    in.evidence = {x74_ep(ep1), x74_ep(ep2), x74_ep(ep1)};   // duplicate is ignored
     int id = db.store_knowledge(in).id;
 
     sqlite3* raw = p1_open_raw();
@@ -2896,7 +2902,7 @@ void test_p5_insight_basic(ragger::Embedder& emb) {
     in.text      = "The embed-table lists must stay in sync by hand.";
     in.rationale = "Nothing enforces kAllTables vs count_embeddable_rows.";
     in.tags      = "maintenance";
-    in.evidence  = {ep1, ep2, ep1};   // duplicate is ignored
+    in.evidence  = {x74_ep(ep1), x74_ep(ep2), x74_ep(ep1)};   // duplicate is ignored
     int id = db.store_knowledge(in).id;
     CHECK(id > 0);
 
@@ -2942,13 +2948,13 @@ void test_p5_insight_validation(ragger::Embedder& emb) {
     ragger::KnowledgeInput ok;
     ok.kind = "insight";
     ok.text = "Insights always cite their sources.";
-    ok.evidence = {ts};
+    ok.evidence = {x74_ep(ts)};
 
     auto bad = ok; bad.text = "   ";
     CHECK(p5_throws_invalid_insight(db, bad));
     bad = ok; bad.evidence = {};               // a note, not an insight
     CHECK(p5_throws_invalid_insight(db, bad));
-    bad = ok; bad.evidence = {9999};
+    bad = ok; bad.evidence = {x74_ep(9999)};
     CHECK(p5_throws_invalid_insight(db, bad));
     bad = ok; bad.status = "superseded";
     CHECK(p5_throws_invalid_insight(db, bad));
@@ -3006,13 +3012,13 @@ void test_p5_insight_rebuild_is_stable(ragger::Embedder& emb) {
     a.kind = "insight";
     a.text = "Supersede rather than rewrite when the old wording mattered.";
     a.trigger = "Use when retiring an insight";
-    a.evidence = {ts};
+    a.evidence = {x74_ep(ts)};
     int a_id = db.store_knowledge(a).id;
 
     ragger::KnowledgeInput b;
     b.kind = "insight";
     b.text = "Migration legs are defensive CREATEs; no rebuild needed.";
-    b.evidence = {ts};                       // no trigger
+    b.evidence = {x74_ep(ts)};                       // no trigger
     int b_id = db.store_knowledge(b).id;
 
     sqlite3* raw = p1_open_raw();
@@ -3055,7 +3061,7 @@ void test_p5_insight_layer(ragger::Embedder& emb) {
     a.kind = "insight";
     a.text     = "P5gizmo flange insight: casting follows machining.";
     a.trigger  = "Use when inspecting gizmo flanges";
-    a.evidence = {ts};
+    a.evidence = {x74_ep(ts)};
     int a_id = db.store_knowledge(a).id;
 
     // ---- agent_search with layers=["insight"]
@@ -3110,7 +3116,7 @@ void test_p5_insight_layer(ragger::Embedder& emb) {
     ragger::KnowledgeInput p;
     p.kind = "insight";
     p.text = "P5 pending insight: torque to spec.";
-    p.evidence = {ts};
+    p.evidence = {x74_ep(ts)};
     p.status = "pending";
     int p_id = db.store_knowledge(p).id;
     auto listed = db.agent_review("list", {});
@@ -3127,7 +3133,7 @@ void test_p5_insight_layer(ragger::Embedder& emb) {
     ragger::KnowledgeInput rj;
     rj.kind = "insight";
     rj.text = "P5 pending insight to reject.";
-    rj.evidence = {ts};
+    rj.evidence = {x74_ep(ts)};
     rj.status = "pending";
     int rj_id = db.store_knowledge(rj).id;
     auto rej = db.agent_review("reject", {"knowledge:" + std::to_string(rj_id)});
@@ -3184,7 +3190,7 @@ void test_p7_knowledge_kinds(ragger::Embedder& emb) {
     i.kind = "insight";
     i.text = "P7 insight: slow practice transfers to tempo.";
     CHECK(throws_invalid(i));
-    i.evidence = {ts};
+    i.evidence = {x74_ep(ts)};
     int i_id = db.store_knowledge(i).id;
     CHECK(i_id > 0);
 
@@ -3217,7 +3223,7 @@ void test_p7_cross_kind_supersedes(ragger::Embedder& emb) {
     ragger::KnowledgeInput i;
     i.kind = "insight";
     i.text = "P7 insight before promotion: damp the reed first.";
-    i.evidence = {ts};
+    i.evidence = {x74_ep(ts)};
     int i_id = db.store_knowledge(i).id;
 
     ragger::KnowledgeInput d;
@@ -3578,7 +3584,7 @@ void test_p2_get_decision(ragger::Embedder& emb) {
     d.trigger = "Use when filing a bug report";
     d.rationale = "Reproducible failures need receipts.";
     d.scope = "Not needed for feature requests.";
-    d.evidence = {ts1, ts2};
+    d.evidence = {x74_ep(ts1), x74_ep(ts2)};
     int did = db.store_knowledge(d).id;
 
     ragger::AgentGetQuery q;
@@ -5601,7 +5607,7 @@ void p3_cache_pin(ragger::Embedder& emb) {
         ec.span_start = when;
         ec.span_end   = when;
         ec.member_turn_summary_ids = {ts};
-        in.evidence = {db.store_episode_close(ec)};
+        in.evidence = {x74_ep(db.store_episode_close(ec))};
     }
     db.store_knowledge(in);                                         // insights
 
@@ -7518,14 +7524,16 @@ void lr67_test_backfill_stranded(ragger::Embedder& emb) {
     // (open tail).
     auto late = p5_seed_members(db, g, {"2026-05-01 10:02:00", "2026-05-01 10:20:00"});
 
-    // A second, overlapping episode (earlier span_start) for the tie case.
+    // X74 retarget: same-session episode spans may no longer overlap (the
+    // episodes_guard triggers), so the old overlapping ep2 tie fixture is
+    // replaced by a disjoint earlier span — ties must now be 0.
     auto m2 = p5_seed_members(db, g, {"2026-05-01 09:55:00"});
     ragger::EpisodeClose ec2;
     ec2.text = "bf-strand ep2";
     ec2.model_name = "summarizer-model";
     ec2.session_guid = g;
     ec2.span_start = p5_epoch("2026-05-01 09:55:00");
-    ec2.span_end   = p5_epoch("2026-05-01 10:04:00");
+    ec2.span_end   = p5_epoch("2026-05-01 09:58:00");
     ec2.member_turn_summary_ids = {m2[0]};
     const int ep2 = db.store_episode_close(ec2);
     CHECK(ep2 > 0);
@@ -7541,9 +7549,9 @@ void lr67_test_backfill_stranded(ragger::Embedder& emb) {
     {
         const std::string before = bf_dump(raw);
         auto dry = ragger::backfill_stranded(db, none, true);
-        CHECK(dry.candidates == 1);            // late[0] (inside ep1/ep2)
+        CHECK(dry.candidates == 1);            // late[0] (inside ep1)
         CHECK(dry.episodes == 1);              // all candidates land on ep1
-        CHECK(dry.ties == 1);                  // covered by both spans
+        CHECK(dry.ties == 0);                  // X74: disjoint spans — no ties possible
         CHECK(dry.open_tail >= 1);             // late[1] after the last span (+ session b's row)
         CHECK(bf_dump(raw) == before);
     }
@@ -8796,7 +8804,7 @@ void lr80_test_episode_evidence(ragger::Embedder& emb) {
     ragger::KnowledgeInput in;
     in.kind = "insight";
     in.text = "lr80 insight backed by an episode";
-    in.evidence = {ep, ep};
+    in.evidence = {x74_ep(ep), x74_ep(ep)};
     const auto res = db.store_knowledge(in);
     sqlite3* raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, std::format(
@@ -8819,7 +8827,7 @@ void lr80_test_episode_evidence(ragger::Embedder& emb) {
     ragger::KnowledgeInput bad;
     bad.kind = "insight";
     bad.text = "lr80 bad insight";
-    bad.evidence = {9999};
+    bad.evidence = {x74_ep(9999)};
     bool threw = false;
     try { db.store_knowledge(bad); }
     catch (const std::invalid_argument& e) {
@@ -8837,7 +8845,7 @@ void lr80_test_episode_evidence(ragger::Embedder& emb) {
         empty_ep = static_cast<int>(p1_scalar_int(r2, "SELECT last_insert_rowid()"));
         sqlite3_close(r2);
     }
-    bad.evidence = {empty_ep};
+    bad.evidence = {x74_ep(empty_ep)};
     threw = false;
     try { db.store_knowledge(bad); }
     catch (const std::invalid_argument&) { threw = true; }
@@ -8857,7 +8865,7 @@ void lr80_test_episode_evidence(ragger::Embedder& emb) {
     ragger::KnowledgeInput ok2;
     ok2.kind = "insight";
     ok2.text = "lr80 insight for fetch";
-    ok2.evidence = {ep};
+    ok2.evidence = {x74_ep(ep)};
     const auto k2 = db.store_knowledge(ok2);
     ragger::AgentGetQuery g;
     g.ids = {std::format("knowledge:{}", k2.id)};
@@ -8888,7 +8896,7 @@ void lr80_test_episode_evidence(ragger::Embedder& emb) {
     d86.kind = "decision";
     d86.text = "lr80 decision citing two episodes";
     d86.trigger = "when probing s86";
-    d86.evidence = {ep, ep2};
+    d86.evidence = {x74_ep(ep), x74_ep(ep2)};
     const auto dres = db.store_knowledge(d86);
     g.ids = {std::format("knowledge:{}", dres.id)};
     g.expand = "sources";
@@ -10179,7 +10187,7 @@ void x48_test_rebuild_episode_touch(ragger::Embedder& emb) {
                            nullptr, nullptr, nullptr) == SQLITE_OK);
         ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on,"
                             " episode_id) VALUES (?, 'summary text charlie',"
-                            " (SELECT created_at FROM turns WHERE turn_id = ?), 1700000000, 1)");
+                            " (SELECT created_at FROM turns WHERE turn_id = ?), 1700000000, 2)");
         s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
         CHECK(s.exec());
     }
@@ -10187,9 +10195,13 @@ void x48_test_rebuild_episode_touch(ragger::Embedder& emb) {
     x47_stage(db, "assistant", "a2", "guid-x48-ep", x47_T - 100000, x47_T - 610000);
     CHECK(db.soft_close_idle_groups(x47_T) == 1);
     raw = p1_open_raw();
-    CHECK(p1_scalar_int(raw, "SELECT modified_on > 1000000000 FROM episodes") == 1);
-    CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes") == 1000);
-    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes") == 2000);
+    // X74 retarget: the user message now leaves an OPEN episode behind, so
+    // the bare `FROM episodes` reads were ambiguous — scope everything to
+    // the fixture episode.
+    CHECK(p1_scalar_int(raw, "SELECT modified_on > 1000000000 FROM episodes "
+                             "WHERE episode_id = 2") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes WHERE episode_id = 2") == 1000);
+    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = 2") == 2000);
     sqlite3_close(raw);
     cleanup();
 }
@@ -10232,7 +10244,7 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
                            nullptr, nullptr, nullptr) == SQLITE_OK);
         ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on,"
                             " episode_id) VALUES (?, 'summary text delta',"
-                            " (SELECT created_at FROM turns WHERE turn_id = ?), 1700000000, 1)");
+                            " (SELECT created_at FROM turns WHERE turn_id = ?), 1700000000, 2)");
         s.bind(1, static_cast<int>(turn_id)).bind(2, static_cast<int>(turn_id));
         CHECK(s.exec());
     }
@@ -10241,7 +10253,9 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
     CHECK(db.soft_close_idle_groups(x47_T) == 1);   // rebuild: stale 1, episode touched
     raw = p1_open_raw();
     const long long stale1 = p1_scalar_int(raw, "SELECT stale FROM turn_summaries");
-    const long long mod1 = p1_scalar_int(raw, "SELECT modified_on FROM episodes");
+    // X74 retarget: scope to the fixture episode (the user message now also
+    // leaves an OPEN episode at id 1).
+    const long long mod1 = p1_scalar_int(raw, "SELECT modified_on FROM episodes WHERE episode_id = 2");
     const std::string snap = p1_scalar_text(raw,
         "SELECT user_text || '|' || IFNULL(assistant_text,'') || '|' || created_at "
         "|| '|' || IFNULL(started_on,-1) FROM turns");
@@ -10251,7 +10265,7 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
     CHECK(db.soft_close_idle_groups(x47_T) == 0);   // identical rebuild: writes nothing
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == stale1);
-    CHECK(p1_scalar_int(raw, "SELECT modified_on FROM episodes") == mod1);
+    CHECK(p1_scalar_int(raw, "SELECT modified_on FROM episodes WHERE episode_id = 2") == mod1);
     CHECK(p1_scalar_text(raw,
         "SELECT user_text || '|' || IFNULL(assistant_text,'') || '|' || created_at "
         "|| '|' || IFNULL(started_on,-1) FROM turns") == snap);
@@ -11028,7 +11042,7 @@ void x37_test_knowledge_for_context(ragger::Embedder& emb) {
     }
 
     in.trigger.clear();
-    in.evidence = {ep};
+    in.evidence = {x74_ep(ep)};
     in.kind = "insight";
     in.session_guid = A;
     in.source_timestamp = "2026-08-01 13:00:00";
@@ -11630,6 +11644,637 @@ void x73_backfill_dry_run_writes_nothing(ragger::Embedder& emb) {
     db.close(); cleanup();
 }
 
+// =====================================================================
+// X74: open episodes (span_end NULL = open) + document evidence.
+// =====================================================================
+
+// PRAGMA table_info `col` notnull flag for `table` (-1 = column absent).
+static long long x74_pragma_notnull(sqlite3* raw, const char* table, const char* col) {
+    sqlite3_stmt* st = nullptr;
+    const std::string sql = std::format("PRAGMA table_info({})", table);
+    CHECK(sqlite3_prepare_v2(raw, sql.c_str(), -1, &st, nullptr) == SQLITE_OK);
+    long long out = -1;
+    while (sqlite3_step(st) == SQLITE_ROW)
+        if (std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 1))) == col)
+            out = sqlite3_column_int64(st, 3);   // col 3 = notnull
+    sqlite3_finalize(st);
+    return out;
+}
+
+// scalar int / text on an arbitrary handle (p1_* are TEMP_DB-bound).
+static long long x74_scalar_int(sqlite3* raw, const std::string& sql) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(raw, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) {
+        std::println("  x74_scalar_int PREPARE FAILED: {} ({})", sql, sqlite3_errmsg(raw));
+        CHECK(false);
+    }
+    CHECK(sqlite3_step(st) == SQLITE_ROW);
+    const long long v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return v;
+}
+static std::string x74_scalar_text(sqlite3* raw, const std::string& sql) {
+    sqlite3_stmt* st = nullptr;
+    CHECK(sqlite3_prepare_v2(raw, sql.c_str(), -1, &st, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(st) == SQLITE_ROW);
+    const auto* s = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    std::string out = s ? s : "";
+    sqlite3_finalize(st);
+    return out;
+}
+
+// The pre-X74 episodes CREATE (span_end NOT NULL) — the exact ddl.h text
+// before the change, used to seed scratch DBs for the relax tests.
+static const char* kX74OldEpisodesDdl = R"(
+CREATE TABLE episodes (
+                episode_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+                text        TEXT NOT NULL,
+                tags        TEXT NOT NULL DEFAULT '',
+                session_id  INTEGER REFERENCES sessions(session_id) ON DELETE SET NULL,
+                model_id    INTEGER REFERENCES models(model_id),
+                span_start  INTEGER NOT NULL,
+                span_end    INTEGER NOT NULL,
+                modified_on INTEGER NOT NULL DEFAULT (unixepoch()),
+                locked      INTEGER NOT NULL DEFAULT 0,
+                unigram_count INTEGER NOT NULL DEFAULT 0,
+                bigram_count  INTEGER NOT NULL DEFAULT 0,
+                embedding_version INTEGER,
+                embedding   BLOB
+            );)";
+
+// Seed a scratch DB stamped 0.17 with the OLD (NOT NULL) episodes shape and
+// two rows; returns the path.
+static std::string x74_seed_old_shape_scratch() {
+    const std::string scratch = TEMP_DB + "_x74old";
+    fs::remove(scratch);
+    fs::remove(scratch + "-wal");
+    fs::remove(scratch + "-shm");
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(scratch.c_str(), &raw) == SQLITE_OK);
+    auto run = [&](const char* sql) {
+        CHECK(sqlite3_exec(raw, sql, nullptr, nullptr, nullptr) == SQLITE_OK);
+    };
+    CHECK(sqlite3_exec(raw, "PRAGMA foreign_keys = OFF", nullptr, nullptr, nullptr) == SQLITE_OK);
+    run("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)");
+    run("INSERT INTO settings (key, value) VALUES ('db_version', '0.17')");
+    run("CREATE TABLE turns (turn_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "user_text TEXT NOT NULL, created_at INTEGER NOT NULL)");
+    run(kX74OldEpisodesDdl);
+    run("INSERT INTO episodes (episode_id, text, session_id, span_start, span_end, unigram_count) "
+        "VALUES (7, 'x74 old ep seven', NULL, 100, 200, 3)");
+    run("INSERT INTO episodes (episode_id, text, session_id, span_start, span_end, unigram_count) "
+        "VALUES (9, 'x74 old ep nine', NULL, 300, 400, 5)");
+    sqlite3_close(raw);
+    return scratch;
+}
+
+// A freshly built DB keeps settings.db_version = '0.17' (no bump: 0.17.1).
+void x74_db_version_unchanged(ragger::Embedder& emb) {
+    std::println("  x74_db_version_unchanged...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    CHECK(x74_scalar_text(raw, "SELECT value FROM settings WHERE key = 'db_version'") == "0.17");
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// Fresh DBs are born with span_end nullable (ddl.h change).
+void x74_episodes_span_end_is_nullable_on_fresh(ragger::Embedder& emb) {
+    std::println("  x74_episodes_span_end_is_nullable_on_fresh...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    CHECK(x74_pragma_notnull(raw, "episodes", "span_end") == 0);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// Existing 0.17 DBs (span_end NOT NULL) are rebuilt in place at open:
+// notnull = 0 afterwards, every row and episode_id survived, db_version
+// still '0.17', no leftover *_rebuild object.
+void x74_relax_rebuilds_notnull_in_place(ragger::Embedder& emb) {
+    std::println("  x74_relax_rebuilds_notnull_in_place...");
+    const std::string scratch = x74_seed_old_shape_scratch();
+    { ragger::sqlite::Backend db(emb, scratch); db.close(); }
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(scratch.c_str(), &raw) == SQLITE_OK);
+    CHECK(x74_pragma_notnull(raw, "episodes", "span_end") == 0);
+    CHECK(x74_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 2);
+    CHECK(x74_scalar_text(raw, "SELECT episode_id || '|' || text || '|' || span_start || '-' "
+                                "|| span_end || '|' || unigram_count FROM episodes "
+                                "WHERE episode_id = 7") == "7|x74 old ep seven|100-200|3");
+    CHECK(x74_scalar_text(raw, "SELECT episode_id || '|' || text || '|' || span_start || '-' "
+                                "|| span_end || '|' || unigram_count FROM episodes "
+                                "WHERE episode_id = 9") == "9|x74 old ep nine|300-400|5");
+    CHECK(x74_scalar_text(raw, "SELECT value FROM settings WHERE key = 'db_version'") == "0.17");
+    CHECK(x74_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%_rebuild%'") == 0);
+    CHECK(x74_scalar_int(raw, "SELECT seq FROM sqlite_sequence WHERE name = 'episodes'") >= 9);
+    sqlite3_close(raw);
+    fs::remove(scratch); fs::remove(scratch + "-wal"); fs::remove(scratch + "-shm");
+}
+
+// A second ensure pass sees notnull = 0 and changes nothing.
+void x74_relax_is_idempotent(ragger::Embedder& emb) {
+    std::println("  x74_relax_is_idempotent...");
+    const std::string scratch = x74_seed_old_shape_scratch();
+    { ragger::sqlite::Backend db(emb, scratch); db.close(); }
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(scratch.c_str(), &raw) == SQLITE_OK);
+    const std::string ep_sql_1 =
+        x74_scalar_text(raw, "SELECT sql FROM sqlite_master WHERE type='table' AND name='episodes'");
+    const long long rows_1 = x74_scalar_int(raw, "SELECT COUNT(*) FROM episodes");
+    sqlite3_close(raw);
+    { ragger::sqlite::Backend db(emb, scratch); db.close(); }   // second pass
+    CHECK(sqlite3_open(scratch.c_str(), &raw) == SQLITE_OK);
+    CHECK(x74_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == rows_1);
+    CHECK(x74_pragma_notnull(raw, "episodes", "span_end") == 0);
+    CHECK(x74_scalar_text(raw, "SELECT sql FROM sqlite_master WHERE type='table' AND name='episodes'")
+          == ep_sql_1);
+    sqlite3_close(raw);
+    fs::remove(scratch); fs::remove(scratch + "-wal"); fs::remove(scratch + "-shm");
+}
+
+// knowledge_document_evidence.chunk_index stays nullable at the DDL level —
+// the write path enforces presence, not the schema.
+void x74_kde_chunk_index_still_nullable(ragger::Embedder& emb) {
+    std::println("  x74_kde_chunk_index_still_nullable...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    CHECK(x74_pragma_notnull(raw, "knowledge_document_evidence", "chunk_index") == 0);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+// ---- guard triggers ------------------------------------------------------
+
+static int x74_seed_session(sqlite3* raw, const char* guid) {
+    CHECK(sqlite3_exec(raw,
+        std::format("INSERT INTO sessions (guid) VALUES ('{}')", guid).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    return static_cast<int>(p1_scalar_int(raw, "SELECT last_insert_rowid()"));
+}
+
+void x74_trigger_rejects_overlapping_insert(ragger::Embedder& emb) {
+    std::println("  x74_trigger_rejects_overlapping_insert...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    const int sid = x74_seed_session(raw, "x74-trig-ov");
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (1, 'x74 t e1', {}, 10, 20)", sid).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    // E2 (15,18) overlaps E1 (10,20) in the same session -> SQLite ABORT.
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (2, 'x74 t e2', {}, 15, 18)", sid).c_str(),
+        nullptr, nullptr, nullptr) != SQLITE_OK);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 1);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_trigger_rejects_span_start_change(ragger::Embedder& emb) {
+    std::println("  x74_trigger_rejects_span_start_change...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    const int sid = x74_seed_session(raw, "x74-trig-ss");
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (1, 'x74 t e1', {}, 10, 20)", sid).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "UPDATE episodes SET span_start = 11 WHERE episode_id = 1",
+        nullptr, nullptr, nullptr) != SQLITE_OK);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_trigger_rejects_span_end_shrink(ragger::Embedder& emb) {
+    std::println("  x74_trigger_rejects_span_end_shrink...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    const int sid = x74_seed_session(raw, "x74-trig-sh");
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (1, 'x74 t e1', {}, 10, 20)", sid).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "UPDATE episodes SET span_end = 15 WHERE episode_id = 1",
+        nullptr, nullptr, nullptr) != SQLITE_OK);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_trigger_rejects_span_end_null_after_close(ragger::Embedder& emb) {
+    std::println("  x74_trigger_rejects_span_end_null_after_close...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    const int sid = x74_seed_session(raw, "x74-trig-nul");
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (1, 'x74 t e1', {}, 10, 20)", sid).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "UPDATE episodes SET span_end = NULL WHERE episode_id = 1",
+        nullptr, nullptr, nullptr) != SQLITE_OK);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_trigger_allows_span_end_grow(ragger::Embedder& emb) {
+    std::println("  x74_trigger_allows_span_end_grow...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+    const int sid = x74_seed_session(raw, "x74-trig-grow");
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (1, 'x74 t e1', {}, 10, 20)", sid).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw, "UPDATE episodes SET span_end = 25 WHERE episode_id = 1",
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = 1") == 25);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_trigger_survives_relax_rebuild(ragger::Embedder& emb) {
+    std::println("  x74_trigger_survives_relax_rebuild...");
+    const std::string scratch = x74_seed_old_shape_scratch();
+    { ragger::sqlite::Backend db(emb, scratch); db.close(); }   // relax rebuild ran
+    sqlite3* raw = nullptr;
+    CHECK(sqlite3_open(scratch.c_str(), &raw) == SQLITE_OK);
+    CHECK(x74_scalar_int(raw, "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+                               "AND name IN ('episodes_guard_insert','episodes_guard_update')") == 2);
+    // ...and they still fire on the rebuilt table.
+    CHECK(sqlite3_exec(raw, "UPDATE episodes SET span_start = 101 WHERE episode_id = 7",
+        nullptr, nullptr, nullptr) != SQLITE_OK);
+    sqlite3_close(raw);
+    fs::remove(scratch); fs::remove(scratch + "-wal"); fs::remove(scratch + "-shm");
+}
+
+// ---- open episode lifecycle ------------------------------------------------
+
+void x74_first_user_message_creates_open_episode(ragger::Embedder& emb) {
+    std::println("  x74_first_user_message_creates_open_episode...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t t_ms = 1780000000000;   // fixed ms, no clock dependence
+    db.store_message("user", "x74 open episode question", "x74-open-a", "", "", "", t_ms);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes") == ragger::epoch_seconds_from_ms(t_ms));
+    CHECK(p1_scalar_text(raw, "SELECT text FROM episodes") == "");
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_second_user_message_same_episode_reuses_open_row(ragger::Embedder& emb) {
+    std::println("  x74_second_user_message_same_episode_reuses_open_row...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int64_t t_ms = 1780000000000;
+    db.store_message("user", "x74 reuse first", "x74-open-b", "", "", "", t_ms);
+    db.store_message("user", "x74 reuse second", "x74-open-b", "", "", "", t_ms + 5000);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes") == ragger::epoch_seconds_from_ms(t_ms));
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_close_updates_open_row_in_place(ragger::Embedder& emb) {
+    std::println("  x74_close_updates_open_row_in_place...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string g = "x74-close-upd";
+    const int64_t t_ms = p5_epoch("2026-06-20 09:55:00") * 1000;   // before member stamps
+    db.store_message("user", "x74 close in place q", g, "", "", "", t_ms);
+    sqlite3* raw = p1_open_raw();
+    const int open_id = static_cast<int>(
+        p1_scalar_int(raw, "SELECT episode_id FROM episodes WHERE span_end IS NULL"));
+    CHECK(open_id > 0);
+    const long long open_span_start =
+        p1_scalar_int(raw, "SELECT span_start FROM episodes WHERE episode_id = " + std::to_string(open_id));
+    sqlite3_close(raw);
+
+    auto m = p5_seed_members(db, g, {"2026-06-20 10:00:00", "2026-06-20 10:05:00"});
+    ragger::EpisodeClose ec;
+    ec.text = "x74 closed in place episode";
+    ec.model_name = "summarizer-model";
+    ec.session_guid = g;
+    ec.span_start = open_span_start;
+    ec.span_end   = p5_epoch("2026-06-20 10:05:00");
+    ec.member_turn_summary_ids = m;
+    const int ep = db.store_episode_close(ec);
+    CHECK(ep == open_id);   // the SAME row, not a new one
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = "
+                             + std::to_string(ep)) == ec.span_end);
+    CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes WHERE episode_id = "
+                             + std::to_string(ep)) == open_span_start);
+    CHECK(p1_scalar_text(raw, "SELECT text FROM episodes WHERE episode_id = " + std::to_string(ep))
+          == "x74 closed in place episode");
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turn_summaries WHERE episode_id = "
+                             + std::to_string(ep)) == 2);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_close_fallback_to_insert_when_no_open_row(ragger::Embedder& emb) {
+    std::println("  x74_close_fallback_to_insert_when_no_open_row...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string g = "x74-close-fb";
+    auto m = p5_seed_members(db, g, {"2026-06-21 10:00:00", "2026-06-21 10:05:00"});
+    ragger::EpisodeClose ec;
+    ec.text = "x74 fallback insert episode";
+    ec.model_name = "summarizer-model";
+    ec.session_guid = g;
+    ec.span_start = p5_epoch("2026-06-21 10:00:00");
+    ec.span_end   = p5_epoch("2026-06-21 10:05:00");
+    ec.member_turn_summary_ids = m;
+    const int ep = db.store_episode_close(ec);   // no open row -> INSERT, as before
+    CHECK(ep > 0);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = "
+                             + std::to_string(ep)) == ec.span_end);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_close_rejects_overlap(ragger::Embedder& emb) {
+    std::println("  x74_close_rejects_overlap...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string g = "x74-close-ov";
+    // Open episode E2 at (10:30, NULL) via the first user message.
+    db.store_message("user", "x74 overlap q", g, "", "", "",
+                     p5_epoch("2026-06-22 10:30:00") * 1000);
+    sqlite3* raw = p1_open_raw();
+    const int sid = static_cast<int>(
+        p1_scalar_int(raw, "SELECT session_id FROM episodes WHERE span_end IS NULL"));
+    const long long e2_start = p5_epoch("2026-06-22 10:30:00");
+    // Closed E1 (10:00, 10:20) in the same session.
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (901, 'x74 ov e1', {}, {}, {})",
+        sid, p5_epoch("2026-06-22 10:00:00"), p5_epoch("2026-06-22 10:20:00")).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+
+    auto m = p5_seed_members(db, g, {"2026-06-22 10:35:00"});
+    ragger::EpisodeClose ec;
+    ec.text = "x74 overlap close";
+    ec.model_name = "summarizer-model";
+    ec.session_guid = g;
+    ec.member_turn_summary_ids = m;
+    // Bogus close of E2 with span_end = 10:15 -> rejected.
+    ec.span_start = e2_start;
+    ec.span_end   = p5_epoch("2026-06-22 10:15:00");
+    bool threw = false;
+    try { db.store_episode_close(ec); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    // The valid span_end = 10:40 passes and updates E2 in place.
+    ec.text = "x74 overlap close valid";
+    ec.span_end = p5_epoch("2026-06-22 10:40:00");
+    const int ep = db.store_episode_close(ec);
+    CHECK(ep > 0);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes") == 2);
+    CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = "
+                             + std::to_string(ep)) == ec.span_end);
+    // A second open row E3 at (10:05, NULL); closing it with span_end = 10:35
+    // would reach past E2's span_start (10:30) -> overlap rejection.
+    CHECK(sqlite3_exec(raw, std::format("INSERT INTO episodes (episode_id, text, session_id, "
+        "span_start, span_end) VALUES (903, 'x74 ov e3', {}, {}, NULL)",
+        sid, p5_epoch("2026-06-22 10:05:00")).c_str(),
+        nullptr, nullptr, nullptr) == SQLITE_OK);
+    sqlite3_close(raw);
+    ragger::EpisodeClose ec3;
+    ec3.text = "x74 overlap close e3";
+    ec3.model_name = "summarizer-model";
+    ec3.session_guid = g;
+    ec3.span_start = p5_epoch("2026-06-22 10:05:00");
+    ec3.span_end   = p5_epoch("2026-06-22 10:35:00");
+    ec3.member_turn_summary_ids = m;
+    threw = false;
+    std::string msg;
+    try { db.store_episode_close(ec3); }
+    catch (const std::invalid_argument& e) { threw = true; msg = e.what(); }
+    CHECK(threw);
+    CHECK(msg.find("overlap the next episode") != std::string::npos);
+    db.close(); cleanup();
+}
+
+void x74_late_reply_grows_span_end_bounded(ragger::Embedder& emb) {
+    std::println("  x74_late_reply_grows_span_end_bounded...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string g = "x74-grow";
+    auto m = p5_seed_members(db, g, {"2026-06-23 10:00:00", "2026-06-23 10:05:00"});
+    ragger::EpisodeClose ec;
+    ec.text = "x74 grow episode one";
+    ec.model_name = "summarizer-model";
+    ec.session_guid = g;
+    ec.span_start = p5_epoch("2026-06-23 10:00:00");
+    ec.span_end   = p5_epoch("2026-06-23 10:05:00");
+    ec.member_turn_summary_ids = m;
+    const int ep1 = db.store_episode_close(ec);
+    auto n = p5_seed_members(db, g, {"2026-06-23 11:00:00"});
+    ragger::EpisodeClose ec2;
+    ec2.text = "x74 grow episode two";
+    ec2.model_name = "summarizer-model";
+    ec2.session_guid = g;
+    ec2.span_start = p5_epoch("2026-06-23 11:00:00");
+    ec2.span_end   = p5_epoch("2026-06-23 11:05:00");
+    ec2.member_turn_summary_ids = n;
+    const int ep2 = db.store_episode_close(ec2);
+    CHECK(ep1 > 0 && ep2 > 0);
+
+    // Late tack-on at 10:30 attached to ep1: regeneration pushes span_end to
+    // 10:30 (below ep2's span_start).
+    auto late1 = p5_seed_members(db, g, {"2026-06-23 10:30:00"});
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, std::format("UPDATE turn_summaries SET episode_id = {} "
+            "WHERE turn_summary_id = {}", ep1, late1[0]).c_str(),
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    CHECK(db.replace_episode_text(ep1, "x74 grow regenerated one", "stub-model", {}, {}));
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = "
+                                 + std::to_string(ep1)) == p5_epoch("2026-06-23 10:30:00"));
+        sqlite3_close(raw);
+    }
+    // A second late row at 11:30: the push would overlap ep2 -> span update
+    // skipped, text still refreshed.
+    auto late2 = p5_seed_members(db, g, {"2026-06-23 11:30:00"});
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(sqlite3_exec(raw, std::format("UPDATE turn_summaries SET episode_id = {} "
+            "WHERE turn_summary_id = {}", ep1, late2[0]).c_str(),
+            nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(raw);
+    }
+    CHECK(db.replace_episode_text(ep1, "x74 grow regenerated two", "stub-model", {}, {}));
+    {
+        sqlite3* raw = p1_open_raw();
+        CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = "
+                                 + std::to_string(ep1)) == p5_epoch("2026-06-23 10:30:00"));
+        CHECK(p1_scalar_text(raw, "SELECT text FROM episodes WHERE episode_id = "
+                                  + std::to_string(ep1)) == "x74 grow regenerated two");
+        sqlite3_close(raw);
+    }
+    db.close(); cleanup();
+}
+
+// ---- evidence write path ---------------------------------------------------
+
+static ragger::EvidenceRef x74_doc(int id, int chunk) {
+    return {ragger::EvidenceRef::Kind::Document, id, chunk};
+}
+
+static int x74_store_chunk(ragger::sqlite::Backend& db, const std::string& path,
+                           int chunk_index, const std::string& text) {
+    ragger::DocumentChunk doc;
+    doc.text        = text;
+    doc.path        = path;
+    doc.title       = "x74 doc";
+    doc.tags        = "x74";
+    doc.year        = 2026;
+    doc.chunk_index = chunk_index;
+    return db.store_document(doc);
+}
+
+void x74_store_insight_with_document_evidence(ragger::Embedder& emb) {
+    std::println("  x74_store_insight_with_document_evidence...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int doc_id = x74_store_chunk(db, "/tmp/x74-evidence.md", 3,
+                                       "x74 evidence chunk three body text");
+    CHECK(doc_id > 0);
+    ragger::KnowledgeInput in;
+    in.kind = "insight";
+    in.text = "x74 insight citing one document chunk";
+    in.evidence = {x74_doc(doc_id, 3)};
+    const auto res = db.store_knowledge(in);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, std::format("SELECT COUNT(*) FROM knowledge_document_evidence "
+                                         "WHERE knowledge_id = {}", res.id)) == 1);
+    CHECK(x74_scalar_text(raw, std::format(
+        "SELECT document_id || '|' || document_source_path || '|' || chunk_index "
+        "FROM knowledge_document_evidence WHERE knowledge_id = {}", res.id))
+        == std::format("{}|/tmp/x74-evidence.md|3", doc_id));
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_store_insight_with_multi_chunk_document_evidence(ragger::Embedder& emb) {
+    std::println("  x74_store_insight_with_multi_chunk_document_evidence...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int c3 = x74_store_chunk(db, "/tmp/x74-multi.md", 3, "x74 multi chunk three body text");
+    const int c4 = x74_store_chunk(db, "/tmp/x74-multi.md", 4, "x74 multi chunk four body text");
+    CHECK(c3 > 0 && c4 > 0);
+    ragger::KnowledgeInput in;
+    in.kind = "insight";
+    in.text = "x74 insight citing two chunks of one document";
+    in.evidence = {x74_doc(c3, 3), x74_doc(c3, 4)};   // same document, two chunks
+    const auto res = db.store_knowledge(in);
+    sqlite3* raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, std::format("SELECT COUNT(*) FROM knowledge_document_evidence "
+                                         "WHERE knowledge_id = {}", res.id)) == 2);
+    CHECK(x74_scalar_text(raw, std::format(
+        "SELECT group_concat(document_id || '#' || chunk_index, ',' ORDER BY chunk_index) "
+        "FROM knowledge_document_evidence WHERE knowledge_id = {}", res.id))
+        == std::format("{}#3,{}#4", c3, c4));
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_store_insight_episode_current_resolves(ragger::Embedder& emb) {
+    std::println("  x74_store_insight_episode_current_resolves...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string g = "x74-current";
+    db.store_message("user", "x74 current episode q", g, "", "", "", 1780000200000);
+    sqlite3* raw = p1_open_raw();
+    const int open_id = static_cast<int>(
+        p1_scalar_int(raw, "SELECT episode_id FROM episodes WHERE span_end IS NULL"));
+    sqlite3_close(raw);
+    CHECK(open_id > 0);
+    ragger::KnowledgeInput in;
+    in.kind = "insight";
+    in.text = "x74 insight citing episode:current";
+    in.session_guid = g;
+    in.evidence = {x74_ep(0)};   // the episode:current sentinel
+    const auto res = db.store_knowledge(in);
+    raw = p1_open_raw();
+    CHECK(p1_scalar_int(raw, std::format("SELECT episode_id FROM knowledge_episode_evidence "
+                                         "WHERE knowledge_id = {}", res.id)) == open_id);
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
+void x74_store_insight_episode_current_no_open_errors(ragger::Embedder& emb) {
+    std::println("  x74_store_insight_episode_current_no_open_errors...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const std::string g = "x74-noopen";
+    db.store_turn("x74 noopen u", "x74 noopen a", "m", false, g);   // session, no open row
+    ragger::KnowledgeInput in;
+    in.kind = "insight";
+    in.text = "x74 insight citing episode:current without one";
+    in.session_guid = g;
+    in.evidence = {x74_ep(0)};
+    bool threw = false;
+    try { db.store_knowledge(in); }
+    catch (const std::invalid_argument& e) {
+        threw = std::string(e.what()).find("no open episode") != std::string::npos;
+    }
+    CHECK(threw);
+    db.close(); cleanup();
+}
+
+void x74_insight_requires_at_least_one_evidence(ragger::Embedder& emb) {
+    std::println("  x74_insight_requires_at_least_one_evidence...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    ragger::KnowledgeInput in;
+    in.kind = "insight";
+    in.text = "x74 insight with zero evidence";
+    bool threw = false;
+    try { db.store_knowledge(in); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    db.close(); cleanup();
+}
+
+void x74_document_source_path_snapshot_survives_delete(ragger::Embedder& emb) {
+    std::println("  x74_document_source_path_snapshot_survives_delete...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    const int doc_id = x74_store_chunk(db, "/tmp/x74-snapshot.md", 2,
+                                       "x74 snapshot chunk two body text");
+    ragger::KnowledgeInput in;
+    in.kind = "insight";
+    in.text = "x74 insight whose document vanishes";
+    in.evidence = {x74_doc(doc_id, 2)};
+    const auto res = db.store_knowledge(in);
+    sqlite3* raw = p1_open_raw();
+    CHECK(sqlite3_exec(raw, std::format("DELETE FROM documents WHERE document_id = {}",
+                                        doc_id).c_str(),
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    CHECK(x74_scalar_text(raw, std::format(
+        "SELECT ifnull(CAST(document_id AS TEXT),'NULL') || '|' || document_source_path "
+        "|| '|' || chunk_index FROM knowledge_document_evidence WHERE knowledge_id = {}",
+        res.id)) == std::format("|NULL|/tmp/x74-snapshot.md|2").substr(1));
+    sqlite3_close(raw);
+    db.close(); cleanup();
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -11895,6 +12540,30 @@ int main() {
     x73_backfill_updates_null_rows(emb);
     x73_backfill_does_not_touch_non_null(emb);
     x73_backfill_dry_run_writes_nothing(emb);
+
+    x74_db_version_unchanged(emb);
+    x74_episodes_span_end_is_nullable_on_fresh(emb);
+    x74_relax_rebuilds_notnull_in_place(emb);
+    x74_relax_is_idempotent(emb);
+    x74_kde_chunk_index_still_nullable(emb);
+    x74_trigger_rejects_overlapping_insert(emb);
+    x74_trigger_rejects_span_start_change(emb);
+    x74_trigger_rejects_span_end_shrink(emb);
+    x74_trigger_rejects_span_end_null_after_close(emb);
+    x74_trigger_allows_span_end_grow(emb);
+    x74_trigger_survives_relax_rebuild(emb);
+    x74_first_user_message_creates_open_episode(emb);
+    x74_second_user_message_same_episode_reuses_open_row(emb);
+    x74_close_updates_open_row_in_place(emb);
+    x74_close_fallback_to_insert_when_no_open_row(emb);
+    x74_close_rejects_overlap(emb);
+    x74_late_reply_grows_span_end_bounded(emb);
+    x74_store_insight_with_document_evidence(emb);
+    x74_store_insight_with_multi_chunk_document_evidence(emb);
+    x74_store_insight_episode_current_resolves(emb);
+    x74_store_insight_episode_current_no_open_errors(emb);
+    x74_insight_requires_at_least_one_evidence(emb);
+    x74_document_source_path_snapshot_survives_delete(emb);
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

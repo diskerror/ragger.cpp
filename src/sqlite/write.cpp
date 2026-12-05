@@ -839,6 +839,13 @@ static std::string tags_from_metadata(const json& metadata) {
         Transaction tx(db);
         int model_id = get_or_create_model(model_name);
         int session_id = get_or_create_session(session_guid, session_name, name_source);
+        // X74: the session's OPEN episode (span_end NULL) exists from the
+        // first user message on, so `episode:current` evidence has a citation
+        // target before the episode closes (ORDER: the open row is created
+        // here, before any evidence write could name it). Reuses the existing
+        // open row; created inside the staging transaction.
+        if (role == "user")
+            get_or_create_open_episode(session_id, epoch_seconds_from_ms(created));
         Stmt s(db,
             "INSERT INTO messages (session_id, role, text, created_at, model_id, "
             "agent, source_id, received_at) VALUES (?,?,?,?,?,?,?,?)");
@@ -1399,21 +1406,71 @@ static std::string tags_from_metadata(const json& metadata) {
                     "supersedes: knowledge {} is already {}", *in.supersedes, old_status));
         }
 
-        // LR S80 (D2): evidence references EPISODES (knowledge_episode_evidence).
-        for (int ep_id : in.evidence) {
-            Stmt st(db, "SELECT 1 FROM episodes "
-                        "WHERE episode_id = ? AND text != ''");
-            st.bind(1, ep_id);
-            if (!st.step())
-                throw std::invalid_argument(std::format(
-                    "evidence: episode {} does not exist or is empty", ep_id));
-        }
-
+        // LR S80 (D2) + X74: evidence references EPISODES and (X74) document
+        // chunks. Episode refs must name an existing episode with non-empty
+        // text, OR an OPEN episode (span_end NULL — created by the first user
+        // message; citing "what we are discussing now" is the point). The
+        // id-0 sentinel ("episode:current") resolves against the request's
+        // session first; no session / no open episode is a client error.
+        // Document refs must name an existing documents row whose document
+        // (source) carries the cited chunk_index; the resolved ref points at
+        // the chunk row so one KDE row lands per cited chunk.
         std::optional<int> session_id;
         if (!in.session_guid.empty()) {
             // Look up only -- never create a session from here. An unknown
             // GUID just means no provenance link (NULL), not an error.
             session_id = find_session(in.session_guid);
+        }
+
+        std::vector<EvidenceRef> evidence;
+        evidence.reserve(in.evidence.size());
+        for (const auto& ev : in.evidence) {
+            if (ev.kind == EvidenceRef::Kind::Episode) {
+                if (ev.id == 0) {
+                    int open_id = 0;
+                    if (session_id) {
+                        Stmt q(db, "SELECT episode_id FROM episodes "
+                                   "WHERE session_id = ? AND span_end IS NULL LIMIT 1");
+                        q.bind(1, *session_id);
+                        if (q.step()) open_id = q.column_int(0);
+                    }
+                    if (!open_id)
+                        throw std::invalid_argument(
+                            "episode:current: no open episode for this session");
+                    evidence.push_back({EvidenceRef::Kind::Episode, open_id, -1});
+                    continue;
+                }
+                Stmt st(db, "SELECT 1 FROM episodes "
+                            "WHERE episode_id = ? AND (text != '' OR span_end IS NULL)");
+                st.bind(1, ev.id);
+                if (!st.step())
+                    throw std::invalid_argument(std::format(
+                        "evidence: episode {} does not exist or is empty", ev.id));
+                evidence.push_back(ev);
+            } else {
+                if (ev.chunk_index < 0)
+                    throw std::invalid_argument(
+                        "document evidence requires a non-negative chunk_index");
+                // The chunks table is `documents` (one row per chunk; the
+                // document identity is its document_source_id). The anchor
+                // row ev.id must exist and the cited chunk must exist in the
+                // same document; the ref is rewritten to the chunk row so
+                // each cited chunk gets its own KDE row.
+                Stmt st(db,
+                    "SELECT c.document_id, COALESCE(s.path, '') "
+                    "FROM documents a "
+                    "JOIN documents c ON c.document_source_id = a.document_source_id "
+                    "LEFT JOIN document_sources s ON s.document_source_id = c.document_source_id "
+                    "WHERE a.document_id = ? AND c.chunk_index = ?");
+                st.bind(1, ev.id);
+                st.bind(2, ev.chunk_index);
+                if (!st.step())
+                    throw std::invalid_argument(std::format(
+                        "evidence: document {} has no chunk {}", ev.id, ev.chunk_index));
+                EvidenceRef resolved = ev;
+                resolved.id = st.column_int(0);
+                evidence.push_back(resolved);
+            }
         }
 
         // ---- 2. embed (outside the transaction) ------------------------
@@ -1480,14 +1537,37 @@ static std::string tags_from_metadata(const json& metadata) {
                 out.superseded = *in.supersedes;
             }
 
-            for (int ep_id : in.evidence) {
-                // OR IGNORE: a caller listing the same id twice is harmless.
-                Stmt ev(db, "INSERT OR IGNORE INTO knowledge_episode_evidence "
-                            "(knowledge_id, episode_id) VALUES (?,?)");
-                ev.bind(1, out.id);
-                ev.bind(2, ep_id);
-                if (!ev.exec())
-                    throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
+            for (const auto& ev : evidence) {
+                if (ev.kind == EvidenceRef::Kind::Episode) {
+                    // OR IGNORE: a caller listing the same id twice is harmless.
+                    Stmt evs(db, "INSERT OR IGNORE INTO knowledge_episode_evidence "
+                                 "(knowledge_id, episode_id) VALUES (?,?)");
+                    evs.bind(1, out.id);
+                    evs.bind(2, ev.id);
+                    if (!evs.exec())
+                        throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
+                } else {
+                    // X74: one row per cited chunk. document_source_path is
+                    // snapshotted from the documents row inside the write so
+                    // the citation survives delete-doc (document_id goes NULL
+                    // via the FK; the path and chunk_index breadcrumbs stay).
+                    Stmt evs(db,
+                        "INSERT OR IGNORE INTO knowledge_document_evidence "
+                        "(knowledge_id, document_id, document_source_path, chunk_index) "
+                        "VALUES (?,?,?,?)");
+                    evs.bind(1, out.id);
+                    evs.bind(2, ev.id);
+                    Stmt p(db, "SELECT COALESCE(s.path, '') FROM documents d "
+                               "LEFT JOIN document_sources s "
+                               "  ON s.document_source_id = d.document_source_id "
+                               "WHERE d.document_id = ?");
+                    p.bind(1, ev.id);
+                    p.step();   // validation above guarantees the row
+                    evs.bind(3, p.column_text(0));
+                    evs.bind(4, ev.chunk_index);
+                    if (!evs.exec())
+                        throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
+                }
             }
 
             text_index_->index_record("knowledge", out.id, embed_text);
@@ -2105,15 +2185,62 @@ static std::string tags_from_metadata(const json& metadata) {
         // Encode outside the transaction (model call must not hold the lock).
         auto emb = require_embedder().encode(t);
 
+        // X74: late-reply span growth. The X22/X23 stale cascade regenerates
+        // episode text here; extend the UPDATE to also push span_end to the
+        // max member turn_datetime — bounded by the same no-overlap rule as
+        // store_episode_close (if the push would reach the next-forward closed
+        // episode's span_start, skip the span update but still refresh text),
+        // and never below the existing span_end (no-shrink). 0 = no growth.
+        int64_t grow_to = 0;
+        {
+            int64_t span_start = 0;
+            bool has_end = false, has_session = false;
+            int64_t span_end = 0;
+            int row_session = 0;
+            Stmt r(db, "SELECT span_start, span_end, session_id FROM episodes "
+                       "WHERE episode_id = ?");
+            r.bind(1, episode_id);
+            if (r.step()) {
+                span_start  = r.column_int64(0);
+                has_end     = !r.is_null(1);
+                span_end    = has_end ? r.column_int64(1) : 0;
+                has_session = !r.is_null(2);
+                row_session = has_session ? r.column_int(2) : 0;
+            }
+            Stmt mx(db, "SELECT MAX(turn_datetime) FROM turn_summaries "
+                        "WHERE episode_id = ? AND text != ''");
+            mx.bind(1, episode_id);
+            if (mx.step() && !mx.is_null(0)) {
+                const int64_t max_member = mx.column_int64(0);
+                if ((!has_end || max_member > span_end) && has_session) {
+                    Stmt nx(db, "SELECT MIN(span_start) FROM episodes "
+                                "WHERE session_id = ? AND episode_id != ? "
+                                "  AND span_end IS NOT NULL AND span_start > ?");
+                    nx.bind(1, row_session);
+                    nx.bind(2, episode_id);
+                    nx.bind(3, span_start);
+                    if (!(nx.step() && !nx.is_null(0) && max_member >= nx.column_int64(0)))
+                        grow_to = max_member;
+                }
+            }
+        }
+
         Transaction tx(db);
-        Stmt u(db,
-            "UPDATE episodes SET text = ?, model_id = ?, embedding_version = ?, "
-            "embedding = ?, modified_on = unixepoch() WHERE episode_id = ?");
+        // span_end = COALESCE(MAX(span_end, ?), ?): MAX() is NULL-propagating
+        // in SQLite, so the COALESCE keeps an open row's growth working while
+        // the MAX keeps a closed row's no-shrink rule at the SQL level.
+        Stmt u(db, grow_to
+            ? "UPDATE episodes SET text = ?, model_id = ?, embedding_version = ?, "
+              "embedding = ?, modified_on = unixepoch(), "
+              "span_end = COALESCE(MAX(span_end, ?), ?) WHERE episode_id = ?"
+            : "UPDATE episodes SET text = ?, model_id = ?, embedding_version = ?, "
+              "embedding = ?, modified_on = unixepoch() WHERE episode_id = ?");
         u.bind(1, t);
         if (model_id) u.bind(2, model_id); else u.bind_null(2);
         bind_embedding_version(u.raw(), 3, emb);
         bind_embedding(u.raw(), 4, emb);
-        u.bind(5, episode_id);
+        if (grow_to) { u.bind(5, grow_to); u.bind(6, grow_to); u.bind(7, episode_id); }
+        else           u.bind(5, episode_id);
         if (!u.exec())
             throw std::runtime_error(std::format("replace_episode_text UPDATE: {}",
                                                  sqlite3_errmsg(db)));
@@ -2443,10 +2570,39 @@ static std::string tags_from_metadata(const json& metadata) {
     }
 
 
+    // X74: the session's open episode (span_end IS NULL), created on demand.
+    // The first user message of a session calls this (store_message) so
+    // `episode:current` evidence has a citation target while the episode is
+    // still open; the close UPDATEs this row in place (store_episode_close).
+    int Backend::Impl::get_or_create_open_episode(int session_id, int64_t user_ts) {
+        {
+            Stmt q(db, "SELECT episode_id FROM episodes "
+                       "WHERE session_id = ? AND span_end IS NULL LIMIT 1");
+            q.bind(1, session_id);
+            if (q.step()) return q.column_int(0);
+        }
+        Stmt ins(db,
+            "INSERT INTO episodes (session_id, span_start, span_end, text, tags, "
+            "modified_on, locked, unigram_count, bigram_count) "
+            "VALUES (?, ?, NULL, '', '', unixepoch(), 0, 0, 0)");
+        ins.bind(1, session_id);
+        ins.bind(2, user_ts);
+        if (!ins.exec())
+            throw std::runtime_error(std::format("get_or_create_open_episode: {}",
+                                                 sqlite3_errmsg(db)));
+        return static_cast<int>(sqlite3_last_insert_rowid(db));
+    }
+
+
     // Close an episode (PHASE5 B.1): one atomic episode + membership record.
     // The contract ORDER is the point: validate -> embed (outside the txn) ->
     // INSERT -> per-member UPDATE (all-or-nothing) -> index -> commit ->
     // invalidate. See storage_backend.h for the full contract.
+    // X74: when the session has an OPEN episode (span_end NULL — created by
+    // the first user message), the close UPDATEs that row in place instead of
+    // INSERTing: text/span_end/model/embedding are written, span_start never
+    // moves (the DB trigger rejects any UPDATE naming it). No open row falls
+    // through to the INSERT path (existing sessions and the pre-X74 world).
     int Backend::Impl::store_episode_close(const EpisodeClose& close) {
         if (close.text.empty())
             throw std::invalid_argument("store_episode_close: empty text");
@@ -2462,6 +2618,40 @@ static std::string tags_from_metadata(const json& metadata) {
                                         close.session_guid + "'");
         const int session_id = *found;
 
+        // X74: the session's open episode, if any (at most one by design).
+        int open_episode_id = 0;
+        int64_t open_span_start = 0, open_span_end = 0;
+        bool open_has_end = false;
+        {
+            Stmt q(db, "SELECT episode_id, span_start, span_end FROM episodes "
+                       "WHERE session_id = ? AND span_end IS NULL LIMIT 1");
+            q.bind(1, session_id);
+            if (q.step()) {
+                open_episode_id = q.column_int(0);
+                open_span_start = q.column_int64(1);
+                open_has_end    = !q.is_null(2);
+                if (open_has_end) open_span_end = q.column_int64(2);
+            }
+        }
+        if (open_episode_id) {
+            // No-shrink guard: the new span_end must be >= the existing one
+            // on the SAME row (open rows have NULL, which passes).
+            if (open_has_end && close.span_end < open_span_end)
+                throw std::invalid_argument(
+                    "episode close would shrink the open episode's span_end");
+            // No-overlap guard: the new span_end must stay below the smallest
+            // span_start of any OTHER closed episode forward of this row.
+            Stmt nx(db, "SELECT MIN(span_start) FROM episodes "
+                        "WHERE session_id = ? AND episode_id != ? "
+                        "  AND span_end IS NOT NULL AND span_start > ?");
+            nx.bind(1, session_id);
+            nx.bind(2, open_episode_id);
+            nx.bind(3, open_span_start);
+            if (nx.step() && !nx.is_null(0) && close.span_end >= nx.column_int64(0))
+                throw std::invalid_argument(
+                    "episode close would overlap the next episode in this session");
+        }
+
         const std::string t = normalize_path(close.text);
         const int model_id = get_or_create_model(close.model_name);
 
@@ -2475,26 +2665,64 @@ static std::string tags_from_metadata(const json& metadata) {
         // column DEFAULT unixepoch(). The old LR S56 rule (created_at =
         // span_end) is gone: an episode's span says when its turns happened;
         // modified_on says when its derived text last changed.
-        Stmt ins(db,
-            "INSERT INTO episodes (text, tags, session_id, model_id, "
-            "span_start, span_end, embedding_version, embedding) "
-            "VALUES (?,?,?,?,?,?,?,?)");
-        ins.bind(1, t).bind(2, std::string(""));
-        ins.bind(3, session_id);
-        if (model_id) ins.bind(4, model_id); else ins.bind_null(4);
-        ins.bind(5, close.span_start).bind(6, close.span_end);
-        bind_embedding_version(ins.raw(), 7, emb);
-        bind_embedding(ins.raw(), 8, emb);
-        if (!ins.exec()) {
-            if (sqlite3_extended_errcode(db) == SQLITE_CONSTRAINT_UNIQUE) {
-                // Someone already closed this (session, span_start): not an
-                // error. The Transaction destructor rolls back; the caller
-                // logs "already closed" and does not retry.
+        if (open_episode_id) {
+            // UPDATE the open row in place. span_start is deliberately NOT in
+            // the SET list: it is immutable (the episodes_guard_update trigger
+            // rejects any UPDATE that names it), and the open row's
+            // span_start — the first user message's timestamp — is the value
+            // evidence rows were written against. unigram_count/bigram_count
+            // follow from index_record below, same as the INSERT path.
+            Stmt up(db,
+                "UPDATE episodes SET text = ?, span_end = ?, model_id = ?, "
+                "embedding_version = ?, embedding = ?, modified_on = unixepoch() "
+                "WHERE episode_id = ?");
+            up.bind(1, t).bind(2, close.span_end);
+            if (model_id) up.bind(3, model_id); else up.bind_null(3);
+            bind_embedding_version(up.raw(), 4, emb);
+            bind_embedding(up.raw(), 5, emb);
+            up.bind(6, open_episode_id);
+            if (!up.exec())
+                throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
+            if (sqlite3_changes(db) != 1)
+                throw std::runtime_error(std::format(
+                    "store_episode_close: open episode {} vanished mid-close; rolled back",
+                    open_episode_id));
+        } else {
+            // X74: the episodes_guard_insert trigger now aborts overlapping
+            // inserts BEFORE the (session_id, span_start) unique index can
+            // answer the "already closed" case (a duplicate span always
+            // overlaps its own row's successor). Pre-check the key so the
+            // documented return-0 contract survives the guard; the
+            // SQLITE_CONSTRAINT_UNIQUE handling below stays as the race
+            // fallback.
+            Stmt dup(db, "SELECT 1 FROM episodes WHERE session_id = ? AND span_start = ?");
+            dup.bind(1, session_id);
+            dup.bind(2, close.span_start);
+            if (dup.step())
                 return 0;
+            Stmt ins(db,
+                "INSERT INTO episodes (text, tags, session_id, model_id, "
+                "span_start, span_end, embedding_version, embedding) "
+                "VALUES (?,?,?,?,?,?,?,?)");
+            ins.bind(1, t).bind(2, std::string(""));
+            ins.bind(3, session_id);
+            if (model_id) ins.bind(4, model_id); else ins.bind_null(4);
+            ins.bind(5, close.span_start).bind(6, close.span_end);
+            bind_embedding_version(ins.raw(), 7, emb);
+            bind_embedding(ins.raw(), 8, emb);
+            if (!ins.exec()) {
+                if (sqlite3_extended_errcode(db) == SQLITE_CONSTRAINT_UNIQUE) {
+                    // Someone already closed this (session, span_start): not an
+                    // error. The Transaction destructor rolls back; the caller
+                    // logs "already closed" and does not retry.
+                    return 0;
+                }
+                throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
             }
-            throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
         }
-        const int episode_id = static_cast<int>(sqlite3_last_insert_rowid(db));
+        const int episode_id = open_episode_id
+            ? open_episode_id
+            : static_cast<int>(sqlite3_last_insert_rowid(db));
 
         // Membership: each member must exist in THIS session, be unassigned,
         // and not be a marker row. Any straggler (foreign session, already
