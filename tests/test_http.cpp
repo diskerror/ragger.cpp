@@ -1089,6 +1089,15 @@ static void t_dashboard_maintenance_s92(HttpFixture& fx) {
     CHECK(html.find("maint-btn-embed") == std::string::npos);
 }
 
+/// X76: the Maintenance card carries the 'Backup now' button — the
+/// data-job="backup" attribute routes through startMaintJob -> POST
+/// /jobs/backup (the JobRunner branch pinned in test_jobs).
+static void x76_dashboard_has_backup_button(HttpFixture& fx) {
+    const auto r = fx.client.get(fx.url("/dashboard"), fx.auth());
+    CHECK(r.status == 200);
+    CHECK(r.body.find("data-job=\"backup\"") != std::string::npos);
+}
+
 /// LR S95 (P12): GET /tools is the MCP tools/list array over HTTP — same
 /// embedded tools/*.json, same gates. Equality is exact (same json values),
 /// and flipping build_context adds exactly that tool on both surfaces.
@@ -1318,6 +1327,7 @@ int main() {
     t_memory_note_trigger_session(fx);
     t_document_search_parity_s76(fx);
     t_dashboard_maintenance_s92(fx);
+    x76_dashboard_has_backup_button(fx);
     t_tools_parity_s95(fx);
     x22_test_turn_merge_enqueues_whole_reply(fx);
     x32_pin_turn_default_started_on_null(fx);

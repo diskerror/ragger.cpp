@@ -12556,6 +12556,25 @@ void x75_cli_backup_no_close_flag(ragger::Embedder& emb, const std::string& base
     fs::remove(snap);
 }
 
+// X76: `ragger help` lists the backup command and its flags (discoverability
+// for the X75 verb). x9 pattern: drive the freshly-built binary on the scratch
+// base; help needs no daemon and writes nothing.
+void x76_help_lists_backup(const std::string& base) {
+    std::println("  x76_help_lists_backup...");
+    const auto r = x9_invoke_cli(base, "help");
+    CHECK(r.code == 0);
+    CHECK(r.out.find("  backup             Write a VACUUM-compacted snapshot") != std::string::npos);
+}
+
+void x76_help_lists_backup_flags(const std::string& base) {
+    std::println("  x76_help_lists_backup_flags...");
+    const auto r = x9_invoke_cli(base, "help");
+    CHECK(r.code == 0);
+    CHECK(r.out.find("--to <path>") != std::string::npos);
+    CHECK(r.out.find("--no-close") != std::string::npos);
+    CHECK(r.out.find("--no-history") != std::string::npos);
+}
+
 int main() {
     TestEnv env("sqlite_backend");  // must be first: isolates from ~/.ragger
     TEMP_DB = env.base() + "/ragger_test_backend.db";  // X14: under the scratch base
@@ -12859,6 +12878,10 @@ int main() {
     x75_backup_empty_history_skips_tarball(emb);
     x75_cli_backup_runs(env.base());
     x75_cli_backup_no_close_flag(emb, env.base());
+
+    // X76: help-screen discoverability for the backup verb.
+    x76_help_lists_backup(env.base());
+    x76_help_lists_backup_flags(env.base());
 
     cleanup();  // X14: remove the DB and its -wal/-shm siblings on the way out
 

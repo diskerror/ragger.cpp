@@ -20,11 +20,14 @@
 #include "harness/http_fixture.h"
 
 #include "inference.h"
+#include "jobs.h"
 #include "nlohmann_json.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <mutex>
 #include <print>
 #include <sqlite3.h>
@@ -429,6 +432,64 @@ void t_jobs_failed(HttpFixture& fx, job_stub& stub) {
     CHECK(last_message(fx).find("1 failed") != std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// X76: the `backup` job (daemon verb behind the Dashboard 'Backup now' button)
+// ---------------------------------------------------------------------------
+
+void x76_known_job_includes_backup() {
+    CHECK(ragger::JobRunner::known_job("backup"));
+}
+
+// Negative route check: only the exact name is a known job.
+void x76_jobs_backup_unknown_route_rejected() {
+    CHECK(!ragger::JobRunner::known_job("backup-now"));
+}
+
+/// Wait for the backup job to finish: `current` cleared (start() sets it
+/// synchronously, so a running job is never mistaken for the previous
+/// finished one — the x6 pattern) and `last` = backup/done.
+bool x76_wait_backup_done(HttpFixture& fx, int timeout_ms = 15000) {
+    return poll_until([&] {
+        auto j = get_jobs(fx);
+        return j["current"].is_null() && !j["last"].is_null() &&
+               j["last"]["name"] == "backup" && j["last"]["state"] == "done";
+    }, timeout_ms);
+}
+
+void x76_jobs_backup_runs_to_done(HttpFixture& fx) {
+    CHECK(post_job(fx, "backup") == 202);
+    if (!x76_wait_backup_done(fx)) {
+        std::println(stderr, "DIAG x76 backup jobs state: {}", get_jobs(fx).dump());
+        CHECK(false);
+    }
+    const auto msg = last_message(fx);
+    CHECK(msg.rfind("wrote ", 0) == 0);
+    // "wrote <db_path> (<bytes> bytes), closed N session(s)[, history: ...]"
+    const auto sp = msg.find(' ', 6);
+    CHECK(sp != std::string::npos);
+    const std::string db_path = msg.substr(6, sp - 6);
+    CHECK(!db_path.empty());
+    CHECK(std::filesystem::exists(db_path));
+    std::error_code ec;
+    std::filesystem::remove(db_path, ec);
+    std::filesystem::path tar(db_path);
+    tar.replace_extension(".history.tar.gz");   // if the tarball ran
+    std::filesystem::remove(tar, ec);
+}
+
+void x76_jobs_backup_dry_run_noop(HttpFixture& fx) {
+    // Snapshot the scratch base: the dry run must create no new file.
+    std::vector<std::string> before;
+    for (const auto& e : std::filesystem::directory_iterator(fx.env.base()))
+        before.push_back(e.path().filename().string());
+    CHECK(post_job(fx, "backup", true) == 202);
+    CHECK(x76_wait_backup_done(fx));
+    CHECK(last_message(fx).find("does nothing") != std::string::npos);
+    for (const auto& e : std::filesystem::directory_iterator(fx.env.base()))
+        CHECK(std::find(before.begin(), before.end(),
+                        e.path().filename().string()) != before.end());
+}
+
 } // namespace
 
 int main() {
@@ -474,6 +535,11 @@ int main() {
     t_jobs_unknown(*fx);
     t_jobs_body_validation(*fx);
     t_jobs_dry_runs(*fx);
+    // X76: the backup job.
+    x76_known_job_includes_backup();
+    x76_jobs_backup_unknown_route_rejected();
+    x76_jobs_backup_runs_to_done(*fx);
+    x76_jobs_backup_dry_run_noop(*fx);
     t_jobs_cancel_and_rerun(*fx, stub, db, sse);
     t_jobs_failed(*fx, stub);
 

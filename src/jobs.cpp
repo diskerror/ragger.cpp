@@ -45,7 +45,7 @@ JobRunner::~JobRunner() {
 }
 
 bool JobRunner::known_job(const std::string& name) {
-    if (name == "reindex" || name == "housekeeping") return true;
+    if (name == "reindex" || name == "housekeeping" || name == "backup") return true;
     const std::string prefix = "backfill:";
     if (name.rfind(prefix, 0) != 0) return false;
     const auto& kinds = backfill_kinds();
@@ -175,6 +175,25 @@ void JobRunner::run(const std::string& name, bool dry_run) {
             }
             housekeeping_pass_();
             finish("done", "housekeeping pass complete");
+            return;
+        }
+
+        if (name == "backup") {
+            if (dry_run) {
+                finish("done", "backup is a one-shot; --dry-run does nothing");
+                return;
+            }
+            BackupOptions bopts;   // defaults: close=true, history=true, to=""
+            // VACUUM INTO is one SQLite call with no incremental progress to
+            // report; one tick is enough for the "job running" UI state.
+            progress("backup", 1, 1);
+            const auto r = backend->backup(bopts);
+            std::string msg = std::format("wrote {} ({} bytes), closed {} session(s)",
+                                          r.db_path, r.db_bytes, r.sessions_closed);
+            if (!r.history_path.empty())
+                msg += std::format(", history: {} ({} bytes)",
+                                   r.history_path, r.history_bytes);
+            finish("done", msg);
             return;
         }
 
