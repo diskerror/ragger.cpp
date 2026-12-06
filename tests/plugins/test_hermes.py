@@ -176,7 +176,7 @@ try:
     check(isinstance(user["created_ms"], int) and isinstance(asst["created_ms"], int)
           and user["created_ms"] <= asst["created_ms"],
           f"created_ms must be non-decreasing ints: {user['created_ms']}, {asst['created_ms']}")
-    check(user["created_ms"] == p._turn_started * 1000,
+    check(user["created_ms"] == p._turn_started,
           "user created_ms is the on_turn_start arrival time (ms)")
     check(all(path != "/turn" for path, _ in got), "no /turn on the live path")
 

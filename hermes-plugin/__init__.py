@@ -869,7 +869,7 @@ class RaggerMemoryProvider(MemoryProvider):
         query derived from the user text, not the user's message, and it
         receives no session id (X57 item 1).
         """
-        self._turn_started = int(self._time.time())
+        self._turn_started = int(self._time.time() * 1000)
         model = kwargs.get("model")
         if model:
             self._model = model
@@ -1206,9 +1206,9 @@ class RaggerMemoryProvider(MemoryProvider):
         """
         now_ms = int(self._time.time() * 1000)
         # The user message keeps its arrival time (on_turn_start, epoch
-        # seconds) so a spooled copy replays in the original order.
-        user_ms = (self._turn_started * 1000
-                   if 0 < self._turn_started <= now_ms // 1000 else now_ms)
+        # milliseconds) so a spooled copy replays in the original order.
+        user_ms = (self._turn_started
+                   if 0 < self._turn_started <= now_ms else now_ms)
         title = self._get_session_title(session_id)
 
         def build(role: str, text: str, created_ms: int) -> dict:
