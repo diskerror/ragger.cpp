@@ -1178,8 +1178,9 @@ static std::string tags_from_metadata(const json& metadata) {
         return assemble_one_group(*sid, /*close_group=*/true);
     }
 
-    // X75: single-quote a path for the shell (the tar call below).
-    static std::string x75_shell_quote(const std::string& s) {
+    // X77: single-quote a path for the shell (the gzip call below).
+    // (X75's x75_shell_quote, renamed with the tar call it served removed.)
+    static std::string x77_shell_quote(const std::string& s) {
         std::string out = "'";
         for (const char c : s) {
             if (c == '\'') out += "'\\''";
@@ -1188,11 +1189,16 @@ static std::string tags_from_metadata(const json& metadata) {
         return out + "'";
     }
 
-    // X75: the backup verb — see StorageBackend::backup in storage_backend.h
-    // for the full contract. One connection, no transaction spans the call
-    // (VACUUM INTO forbids running inside one). The live DB keeps moving
-    // afterwards: the copy is standalone, and a late reply that lands after
-    // it takes the normal late-reply path (X22/X23).
+    // X75/X77: the backup verb — see StorageBackend::backup in
+    // storage_backend.h for the full contract. Snapshot first, then
+    // reorganize: close open episodes, WAL-truncate checkpoint, online
+    // backup API copy to a raw .db, gzip -9 it in place, VACUUM the live
+    // DB. The snapshot is the safety copy that exists so the VACUUM reorg
+    // (atomic in SQLite, but this is defense in depth) can be retried
+    // against a pre-reorg state on disk. One connection, no transaction
+    // spans the call (VACUUM forbids running inside one). The live DB keeps
+    // moving afterwards: the snapshot is standalone, and a late reply that
+    // lands after it takes the normal late-reply path (X22/X23).
     BackupResult Backend::Impl::backup(const BackupOptions& opts) {
         BackupResult out;
 
@@ -1241,25 +1247,31 @@ static std::string tags_from_metadata(const json& metadata) {
             if (out.sessions_closed > 0) invalidate_episode_cache();
         }
 
-        // 2. Checkpoint the WAL before the vacuum. A warning only: VACUUM
-        // INTO is still correct without a drained WAL, just slightly larger.
+        // 2. WAL -> main, empty the WAL file. A warning only: the online
+        // backup API reads through the source connection and is correct
+        // even with a WAL that refuses to drain (a reader holds it open).
         {
-            Stmt ck(db, "PRAGMA wal_checkpoint(FULL)");
+            Stmt ck(db, "PRAGMA wal_checkpoint(TRUNCATE)");
             bool drained = false;
             if (ck.step()) drained = ck.column_int(0) == 0;
             if (!drained)
                 Diskerror::Logger::warn(
-                    "backup: wal_checkpoint(FULL) did not drain; the "
-                    "VACUUM INTO copy is still correct, just slightly larger");
+                    "backup: wal_checkpoint(TRUNCATE) did not drain; the "
+                    "snapshot is still correct");
         }
 
-        // 3. Resolve the target. Explicit --to wins (a leading ~ expands);
+        // 3. Resolve the target. Explicit --to wins (a leading ~ expands;
+        // a .gz suffix is rejected — the command gzips the target itself);
         // the default is a sibling of memories.db under the base dir, named
-        // with an ISO-like UTC stamp (no colons): memories-2026-12-05T14-03-22Z.db.
-        // An existing target is refused — the user re-runs with --to.
+        // with an ISO-like UTC stamp (no colons): memories-2026-12-06T14-18-33Z.db.
+        // An existing target — the raw .db or its .db.gz — is refused; the
+        // user re-runs with --to.
         std::string target;
         if (!opts.to.empty()) {
             target = expand_path(opts.to);
+            if (target.size() >= 3 && target.compare(target.size() - 3, 3, ".gz") == 0)
+                throw std::invalid_argument(
+                    "backup target must not end in .gz; the command gzips it");
         } else {
             char ts[32] = {0};
             const std::time_t now = std::time(nullptr);
@@ -1272,42 +1284,67 @@ static std::string tags_from_metadata(const json& metadata) {
         if (auto abs = fs::absolute(target, ec); !ec) target = abs.string();
         if (fs::exists(target))
             throw std::invalid_argument("backup target exists: " + target);
+        if (fs::exists(target + ".gz"))
+            throw std::invalid_argument("backup target exists: " + target + ".gz");
 
-        // 4. VACUUM INTO — one statement; SQLite writes the compacted copy
-        // atomically. On any failure no partial target is left behind.
-        std::string quoted;
-        quoted.reserve(target.size() + 2);
-        for (const char c : target)
-            quoted += (c == '\'') ? "''" : std::string(1, c);
-        Stmt vac(db, "VACUUM INTO '" + quoted + "'");
-        if (!vac.exec()) {
-            const std::string err = sqlite3_errmsg(db);
-            fs::remove(target, ec);   // best effort: no partial file survives
-            throw std::runtime_error("backup: VACUUM INTO failed: " + err);
-        }
-        out.db_path = target;
-        if (auto sz = fs::file_size(target, ec); !ec) out.db_bytes = static_cast<int64_t>(sz);
-
-        // 5. Optional history tarball: same stem as the db, .history.tar.gz.
-        // A non-zero tar rc warns and leaves history_path "" — the db copy
-        // is the primary artifact, the backup does not fail over it.
-        const fs::path hist_dir = fs::path(ragger_base_dir()) / "history";
-        std::error_code hec;
-        if (opts.history && fs::exists(hist_dir, hec) && !fs::is_empty(hist_dir, hec)) {
-            fs::path tar_target = fs::path(target);
-            tar_target.replace_extension(".history.tar.gz");
-            const std::string cmd = "tar -czf " + x75_shell_quote(tar_target.string()) +
-                                    " -C " + x75_shell_quote(ragger_base_dir()) + " history";
-            const int rc = std::system(cmd.c_str());
-            if (rc == 0 && fs::exists(tar_target)) {
-                out.history_path = tar_target.string();
-                if (auto sz = fs::file_size(tar_target, ec); !ec)
-                    out.history_bytes = static_cast<int64_t>(sz);
-            } else {
-                fs::remove(tar_target, ec);   // drop a partial tarball
-                Diskerror::Logger::warn(std::format(
-                    "backup: history tarball failed (rc={}); the db copy is unaffected", rc));
+        // 4. Online backup API -> raw .db copy.
+        {
+            sqlite3* dst = nullptr;
+            if (sqlite3_open(target.c_str(), &dst) != SQLITE_OK) {
+                const std::string err = dst ? sqlite3_errmsg(dst) : "open failed";
+                sqlite3_close(dst);
+                fs::remove(target, ec);   // best effort: no partial file survives
+                throw std::runtime_error("backup: open target: " + err);
             }
+            sqlite3_backup* bk = sqlite3_backup_init(dst, "main", db, "main");
+            if (!bk) {
+                const std::string err = sqlite3_errmsg(dst);
+                sqlite3_close(dst);
+                fs::remove(target, ec);
+                throw std::runtime_error("backup: backup_init: " + err);
+            }
+            // Copy in one shot (-1 = all pages). For very large DBs we could
+            // step, but backup pauses writers per page block; one call is
+            // fine for a desktop-size DB and the simplest code path.
+            const int rc = sqlite3_backup_step(bk, -1);
+            sqlite3_backup_finish(bk);
+            if (rc != SQLITE_DONE) {
+                const std::string err = sqlite3_errmsg(dst);
+                sqlite3_close(dst);
+                fs::remove(target, ec);
+                throw std::runtime_error("backup: backup_step: " + err);
+            }
+            sqlite3_close(dst);
+        }
+
+        // 5. gzip -9 in place: <target>.db becomes <target>.db.gz.
+        {
+            const std::string cmd = "gzip -9 " + x77_shell_quote(target);
+            const int rc = std::system(cmd.c_str());
+            if (rc != 0) {
+                fs::remove(target, ec);           // raw .db
+                fs::remove(target + ".gz", ec);   // partial .gz
+                throw std::runtime_error("backup: gzip -9 failed (rc=" +
+                                         std::to_string(rc) + ")");
+            }
+        }
+        out.db_path = target + ".gz";
+        if (auto sz = fs::file_size(out.db_path, ec); !ec)
+            out.db_bytes = static_cast<int64_t>(sz);
+
+        // 6. VACUUM live. Status is reported, never thrown: the gzipped
+        // snapshot is already on disk, so a failed reorg must not fail the
+        // backup (rule 11) — it can simply be retried.
+        try {
+            if (!Stmt(db, "VACUUM").exec())
+                throw std::runtime_error(sqlite3_errmsg(db));
+            out.vacuum_ok = true;
+        } catch (const std::exception& e) {
+            out.vacuum_ok = false;
+            out.vacuum_error = e.what();
+            Diskerror::Logger::warn(std::format(
+                "backup: VACUUM on live DB failed ({}); snapshot {} is safe",
+                e.what(), out.db_path));
         }
         return out;
     }

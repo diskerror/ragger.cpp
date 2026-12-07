@@ -260,7 +260,7 @@ function renderSection(section) {
         '<button class="btn" id="maint-btn-triggers" data-job="backfill:triggers">Back-fill triggers</button>' +
         '<button class="btn" id="maint-btn-stranded" data-job="backfill:stranded">Re-attach stranded</button>' +
         '<button class="btn" id="maint-btn-sessions" data-job="backfill:session-names">Name sessions</button>' +
-        '<button class="btn" id="maint-btn-backup" data-job="backup" title="Compacted snapshot of memories.db to a timestamped sibling file; archive directory tarred alongside.">Backup now</button>' +
+        '<button class="btn" id="maint-btn-backup" data-job="backup" title="Safety snapshot (gzipped) of memories.db, then VACUUM the live DB.">Backup now</button>' +
         '<label style="margin-left:8px"><input type="checkbox" id="maint-dryrun"> Dry run</label>' +
       '</div>' +
       '<div class="embed-row">' +

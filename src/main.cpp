@@ -220,10 +220,9 @@ int main(int argc, char **argv) {
             ("json,j", "config get: format output as JSON")
             ("dry-run", "reindex/re-embed/housekeeping/backfill/import-conversations: report what the run would do, write nothing")
             ("to", Diskerror::po::value<std::string>(),
-                "backup: explicit target .db path (default: memories-<UTC stamp>.db "
+                "backup: explicit target path, no .gz suffix (default: memories-<UTC stamp>.db "
                 "beside memories.db; an existing target is refused)")
             ("no-close", "backup: skip closing every open episode before the snapshot")
-            ("no-history", "backup: skip the history/ tarball")
             ("model", Diskerror::po::value<std::string>(),
                 "backfill turn-summary-regenerate: only rows whose turn or summary model has this name")
             ("ids", Diskerror::po::value<std::string>(),
@@ -1867,26 +1866,28 @@ int main(int argc, char **argv) {
                                    dry_run ? " (dry-run)" : ""));
         }
         else if (command == "backup") {
-            // X75: the snapshot verb.
-            // Usage: ragger backup [--to <path>] [--no-close] [--no-history]
+            // X75/X77: the snapshot verb.
+            // Usage: ragger backup [--to <path>] [--no-close]
             // Closes every open episode (unless
-            // --no-close), WAL-checkpoints, VACUUM INTO a sibling .db
-            // (--to picks the path; an existing target is refused), and
-            // tars up history/ (unless --no-history). The live DB keeps
+            // --no-close), WAL-truncate checkpoints, copies via the sqlite3
+            // online backup API to a sibling .db (--to picks the path, no
+            // .gz suffix; an existing target is refused), gzips it -9 in
+            // place, then VACUUMs the live DB. The live DB keeps
             // moving; an in-flight reply that lands after the copy takes
             // the normal late-reply path. Shared body with POST /backup
             // and the MCP backup tool (StorageBackend::backup).
             ragger::BackupOptions bopts;
             if (opts.count("to")) bopts.to = opts["to"].as<std::string>();
             if (opts.count("no-close"))   bopts.close = false;
-            if (opts.count("no-history")) bopts.history = false;
             AuditScope audit("backup", bopts.to.empty() ? "(default target)" : bopts.to);
             ragger::RaggerMemory memory(db_path, /*skip_embedding_guard=*/true);
             const auto r = memory.backend()->backup(bopts);
             std::println("backup: wrote {} ({} bytes)", r.db_path, r.db_bytes);
             std::println("backup: closed {} open session(s)", r.sessions_closed);
-            if (!r.history_path.empty())
-                std::println("backup: wrote {} ({} bytes)", r.history_path, r.history_bytes);
+            std::println("backup: VACUUM on live DB: {}",
+                         r.vacuum_ok ? "ok" : ("failed: " + r.vacuum_error));
+            // Exit 0 even when vacuum_ok == false: the gzipped snapshot is
+            // the primary artifact and a failed VACUUM can be retried.
             audit.done(r.db_path);
         }
         else if (command == "housekeeping") {

@@ -739,14 +739,15 @@ struct Server::Impl {
         Diskerror::Logger::debug(std::format(lang::DBG_HTTP, "POST", "/session/boundary", "200"));
     }
 
-    // POST /backup (X75): the snapshot verb — close every open episode
-    // (unless the body says close=false), WAL-checkpoint, VACUUM INTO a
-    // sibling .db, tar up history/. Optional JSON body {to, close,
-    // history}; no body is equivalent to all defaults. Returns
-    // {db_path, history_path, db_bytes, history_bytes, sessions_closed}.
-    // invalid_argument (existing target) -> 400 via guarded(); a backend
-    // failure -> 500. Shared body with the MCP backup tool
-    // (StorageBackend::backup).
+    // POST /backup (X75/X77): the snapshot verb — close every open episode
+    // (unless the body says close=false), WAL-truncate checkpoint, sqlite3
+    // online backup copy to a sibling .db, gzip -9 it, then VACUUM the live
+    // DB. Optional JSON body {to, close}; no body is equivalent to all
+    // defaults. Returns {db_path, db_bytes, sessions_closed, vacuum_ok,
+    // vacuum_error}. invalid_argument (existing target, .gz suffix) -> 400
+    // via guarded(); a true backup failure (the snapshot did not write) ->
+    // 500. A VACUUM failure stays 200 — the payload tells the whole story.
+    // Shared body with the MCP backup tool (StorageBackend::backup).
     void handle_backup(const UserInfo& /*user*/, const httplib::Request& req,
                        httplib::Response& res) {
         BackupOptions bopts;
@@ -762,17 +763,15 @@ struct Server::Impl {
                 bopts.to = body["to"].get<std::string>();
             if (body.contains("close") && body["close"].is_boolean())
                 bopts.close = body["close"].get<bool>();
-            if (body.contains("history") && body["history"].is_boolean())
-                bopts.history = body["history"].get<bool>();
         }
         try {
             const auto r = memory.backend()->backup(bopts);
             respond_json(res, json{
                 {"db_path", r.db_path},
-                {"history_path", r.history_path},
                 {"db_bytes", r.db_bytes},
-                {"history_bytes", r.history_bytes},
-                {"sessions_closed", r.sessions_closed}});
+                {"sessions_closed", r.sessions_closed},
+                {"vacuum_ok", r.vacuum_ok},
+                {"vacuum_error", r.vacuum_error}});
         } catch (const std::invalid_argument& e) {
             Diskerror::Logger::warn(std::format(
                 "POST /backup rejected: {} (to={})", e.what(), bopts.to));

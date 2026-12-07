@@ -132,19 +132,23 @@ void x55_boundary_twice(HttpFixture& fx) {
 }
 
 // ---------------------------------------------------------------------------
-// X75: POST /backup with an empty body — all defaults. 200 with the five
-// result fields; the snapshot file exists under the fixture base.
+// X75/X77: POST /backup with an empty body — all defaults. 200 with the
+// result fields of the v2 shape (X77: no history_*; vacuum_ok/vacuum_error
+// instead); the gzipped snapshot exists under the fixture base.
 // ---------------------------------------------------------------------------
 
-void x75_http_post_backup(HttpFixture& fx) {
-    std::println("  x75_http_post_backup...");
+void x77_http_post_backup(HttpFixture& fx) {
+    std::println("  x77_http_post_backup...");
     const auto r = post_raw(fx, "/backup", "");
     CHECK(r.status == 200);
     CHECK(r.body.contains("db_path"));
-    CHECK(r.body.contains("history_path"));
     CHECK(r.body.contains("db_bytes"));
-    CHECK(r.body.contains("history_bytes"));
     CHECK(r.body.contains("sessions_closed"));
+    CHECK(r.body.contains("vacuum_ok"));
+    CHECK(r.body.contains("vacuum_error"));
+    // X75's history fields are gone from the payload
+    CHECK(!r.body.contains("history_path"));
+    CHECK(!r.body.contains("history_bytes"));
     const auto db_path = r.body.value("db_path", std::string());
     CHECK(!db_path.empty());
     std::error_code ec;
@@ -207,7 +211,7 @@ int main() {
     x55_boundary_twice(fx);
     x55_empty_guid_400(fx);
     x55_no_duplicate_episode_job(fx);
-    x75_http_post_backup(fx);
+    x77_http_post_backup(fx);
 
     std::println("All X55 session-boundary tests passed");
     return 0;

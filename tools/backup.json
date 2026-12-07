@@ -1,17 +1,13 @@
 {
-  "description": "Write a VACUUM-compacted snapshot of the database to a sibling file, first closing every open episode (unless close=false). Returns the path and size. The live database keeps moving; any in-flight reply takes the late-reply path.",
+  "description": "Write a safety snapshot (sqlite3 online backup + gzip -9) of the database to a sibling .db.gz, then VACUUM the live DB in place. Closes every open episode first unless close=false. Returns the snapshot path, the sessions-closed count, and the VACUUM status (ok | failure text). A VACUUM failure does NOT fail the backup; the snapshot is still safe.",
   "inputSchema": {
     "properties": {
       "close": {
         "description": "Close every open episode before the snapshot (default true).",
         "type": "boolean"
       },
-      "history": {
-        "description": "Also tar up the history/ archive directory next to the snapshot (default true).",
-        "type": "boolean"
-      },
       "to": {
-        "description": "Explicit target .db path (a leading ~ expands). Default: memories-<UTC stamp>.db beside memories.db. An existing target is refused.",
+        "description": "Explicit target path WITHOUT the .gz suffix (a leading ~ expands). Default: memories-<UTC stamp>.db beside memories.db (written, then gzipped to .db.gz). An existing target is refused.",
         "type": "string"
       }
     },

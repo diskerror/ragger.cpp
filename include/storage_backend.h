@@ -60,28 +60,28 @@ struct TurnRecord {
     std::string session_guid;
 };
 
-/// X75: what StorageBackend::backup wrote. `db_path` is the absolute path of
-/// the VACUUM-compacted copy; `history_path` the absolute path of the
-/// history tarball, or "" when there was no history, opts.history was false,
-/// or the tar failed (a failed tarball never fails the backup).
-/// `sessions_closed` counts the sessions whose open episode got
-/// boundary-closed before the copy (0 with opts.close == false).
+/// X75/X77: what StorageBackend::backup wrote. `db_path` is the absolute
+/// path of the gzipped safety snapshot (the .db.gz); `db_bytes` its size
+/// post-compression. `sessions_closed` counts the sessions whose open
+/// episode got boundary-closed before the copy (0 with opts.close == false).
+/// `vacuum_ok` / `vacuum_error` report the live-DB VACUUM that follows the
+/// snapshot: a VACUUM failure never fails the backup, it is only reported.
 struct BackupResult {
-    std::string db_path;        ///< absolute path of the .db written
-    std::string history_path;   ///< absolute path of the .tar.gz, "" if no history or --no-history
-    int64_t     db_bytes = 0;
-    int64_t     history_bytes = 0;
+    std::string db_path;           ///< absolute path of the written .db.gz
+    int64_t     db_bytes = 0;      ///< size of the .db.gz (post-compression)
     int         sessions_closed = 0;   ///< sessions whose open episode got boundary-closed
+    bool        vacuum_ok = false;
+    std::string vacuum_error;      ///< empty when vacuum_ok == true
 };
 
-/// X75: options for StorageBackend::backup. `to` is an explicit target .db
-/// path ("" = default: a sibling of memories.db named memories-<iso_ts>.db);
-/// `close` skips the open-episode close loop when false; `history` skips the
-/// history/ tarball when false.
+/// X75/X77: options for StorageBackend::backup. `to` is an explicit target
+/// path WITHOUT the .gz suffix ("" = default: a sibling of memories.db named
+/// memories-<iso_ts>.db); `close` skips the open-episode close loop when
+/// false. (X75's `history` field is removed — the history/ tarball is gone.)
 struct BackupOptions {
-    std::string to;             ///< explicit target .db path; "" = default (sibling of memories.db)
+    std::string to;             ///< explicit target path WITHOUT the .gz suffix;
+                                ///< "" = default (sibling of memories.db)
     bool        close = true;   ///< close every open episode first
-    bool        history = true; ///< also tar up the archive dir
 };
 
 /// X54: result of StorageBackend::store_message. `message_id` is the new
@@ -223,8 +223,8 @@ public:
     /// (rule 11).
     virtual int close_session_group(const std::string& session_guid) = 0;
 
-    /// X75: snapshot the database (`ragger backup`, POST /backup, MCP
-    /// `backup`). Order is the contract:
+    /// X75/X77: snapshot the database (`ragger backup`, POST /backup, MCP
+    /// `backup`) then reorganize the live DB. Order is the contract:
     ///  1. unless opts.close == false, close every open episode: for each
     ///     session with an open episode (episodes.span_end IS NULL) run the
     ///     X55 boundary verb's synchronous half (close_session_group — the
@@ -234,17 +234,23 @@ public:
     ///     be awaited here; derived text keeps flowing through the normal
     ///     late-reply path, X22/X23). A per-session failure warns and the
     ///     loop continues (rule 11).
-    ///  2. PRAGMA wal_checkpoint(FULL) on the source — a warning only if it
-    ///     does not drain (VACUUM INTO stays correct, just slightly larger).
-    ///  3. VACUUM INTO the target: opts.to (a leading ~ expanded) or the
-    ///     default memories-<iso_ts>.db beside the base dir. An existing
-    ///     target throws std::invalid_argument (the caller re-runs with an
-    ///     explicit --to); a failed VACUUM removes the partial file and
-    ///     throws std::runtime_error.
-    ///  4. when opts.history and <base>/history exists and is non-empty,
-    ///     tar it to <target-stem>.history.tar.gz; a non-zero tar rc warns,
-    ///     leaves history_path "" and history_bytes 0, and does NOT fail the
-    ///     backup (the db copy is the primary artifact).
+    ///  2. PRAGMA wal_checkpoint(TRUNCATE) on the source — merges the WAL
+    ///     into the main DB and empties it; a warning only if it does not
+    ///     drain (the online-backup copy is still correct).
+    ///  3. sqlite3_backup_init/step/finish (the online backup API) writes
+    ///     the raw copy to the target: opts.to (a leading ~ expanded, a .gz
+    ///     suffix rejected) or the default memories-<iso_ts>.db beside the
+    ///     base dir. An existing target (.db or .db.gz) throws
+    ///     std::invalid_argument (the caller re-runs with an explicit
+    ///     --to); a failed copy removes any partial file and throws
+    ///     std::runtime_error.
+    ///  4. gzip -9 the copy in place: <target>.db becomes <target>.db.gz;
+    ///     db_path/db_bytes describe the .gz. A failed gzip removes the
+    ///     partials and throws std::runtime_error.
+    ///  5. VACUUM the live DB in place. Its outcome is REPORTED in
+    ///     BackupResult (vacuum_ok / vacuum_error) and never thrown: once
+    ///     the gzipped snapshot is on disk, a VACUUM failure does not fail
+    ///     the backup — it can be retried.
     /// The live DB keeps moving afterwards; an in-flight reply that lands
     /// after the copy takes the normal late-reply path.
     virtual BackupResult backup(const BackupOptions& opts) = 0;

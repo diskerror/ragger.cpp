@@ -273,24 +273,25 @@ static nlohmann::json tool_call(RaggerMemory& memory,
         }
 
     } else if (tool_name == "backup") {
-        // X75: shared body with HTTP POST /backup — one verb
+        // X75/X77: shared body with HTTP POST /backup — one verb
         // (StorageBackend::backup), both surfaces. Closes every open
-        // episode (unless close=false), WAL-checkpoints, VACUUM INTO a
-        // sibling .db, tars up history/. An existing target is an
-        // isError here and a 400 there; the rejection logs one warn line.
+        // episode (unless close=false), WAL-truncate checkpoints, copies
+        // via the sqlite3 online backup API to a sibling .db, gzips it -9,
+        // then VACUUMs the live DB (status reported, never an error). An
+        // existing target or a .gz suffix is an isError here and a 400
+        // there; the rejection logs one warn line.
         try {
             BackupOptions bopts;
             if (arguments.contains("to") && arguments["to"].is_string())
                 bopts.to = arguments["to"].get<std::string>();
             bopts.close   = arguments.value("close", true);
-            bopts.history = arguments.value("history", true);
             const auto r = memory.backend()->backup(bopts);
             return text_result(json{
                 {"db_path", r.db_path},
-                {"history_path", r.history_path},
                 {"db_bytes", r.db_bytes},
-                {"history_bytes", r.history_bytes},
-                {"sessions_closed", r.sessions_closed}}.dump());
+                {"sessions_closed", r.sessions_closed},
+                {"vacuum_ok", r.vacuum_ok},
+                {"vacuum_error", r.vacuum_error}}.dump());
         } catch (const std::invalid_argument& e) {
             Diskerror::Logger::warn(std::format(
                 "backup rejected: {} (to={})", e.what(),

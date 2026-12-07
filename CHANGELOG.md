@@ -2,7 +2,7 @@
 
 ## Unreleased
 - Dashboard: 'Backup now' button added under Server > Maintenance jobs. CLI 'ragger help' now lists the backup command with its flags.
-- CLI/HTTP/MCP: 'backup' writes a VACUUM-compacted snapshot to a sibling .db and tars up history/. Closes every open episode first (unless --no-close). The live DB keeps moving.
+- Backup v2: `ragger backup` now writes a safety snapshot (sqlite3 online backup + gzip -9) then VACUUMs the live DB in place. VACUUM status is reported; a VACUUM failure does not fail the backup. The history/ tarball is dropped — those files are append-only plain text and belong to the user's system backup.
 - Episodes: open episodes (span_end NULL) created on the first user message per session; close is now an UPDATE; late replies grow span_end bounded by the no-overlap rule. db_version unchanged (0.17); existing episodes.span_end NOT NULL is relaxed in place at startup.
 - Evidence: memory_note / memory_decision accept 'episode:current' and 'document:<N>#<chunk>' handles. Document evidence now writes to knowledge_document_evidence; chunk presence is enforced by the write path (DDL unchanged).
 - Knowledge: writes now carry the producing model (parsed from the request, or resolved from the session as a fallback). Earlier rows have NULL model_id; run 'ragger backfill-knowledge-model-id' to fill them.

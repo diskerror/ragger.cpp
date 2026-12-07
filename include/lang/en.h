@@ -441,14 +441,13 @@ Commands:
                      triggers       draft missing decision/insight triggers
                      stranded       attach turn-summary rows lying inside a closed episode span
                      session-names  draft titles for unnamed sessions
-  backup             Write a VACUUM-compacted snapshot of the database to a
-                     sibling .db (default: memories-<UTC-stamp>.db). Closes
-                     every open episode first (unless --no-close) and tars
-                     up history/ (unless --no-history). The live DB keeps
-                     moving; any in-flight reply takes the late-reply path.
-                       --to <path>     Explicit target .db path
+  backup             Safety snapshot of the database (sqlite3 online backup,
+                     gzip -9) to a sibling memories-<UTC-stamp>.db.gz, then
+                     VACUUM the live DB in place. Closes every open episode
+                     first (unless --no-close). The VACUUM status is reported;
+                     a VACUUM failure does not fail the backup.
+                       --to <path>     Explicit target path (no .gz suffix)
                        --no-close      Skip the open-episode close loop
-                       --no-history    Skip the history/ tarball
   show-embedding-model  Show current embedding model info
   embed               Embed text from stdin, write JSON array to stdout
   help               Show this help

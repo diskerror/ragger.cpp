@@ -183,16 +183,15 @@ void JobRunner::run(const std::string& name, bool dry_run) {
                 finish("done", "backup is a one-shot; --dry-run does nothing");
                 return;
             }
-            BackupOptions bopts;   // defaults: close=true, history=true, to=""
-            // VACUUM INTO is one SQLite call with no incremental progress to
-            // report; one tick is enough for the "job running" UI state.
+            BackupOptions bopts;   // defaults: close=true, to=""
+            // The snapshot + VACUUM are single SQLite calls with no
+            // incremental progress to report; one tick is enough for the
+            // "job running" UI state.
             progress("backup", 1, 1);
             const auto r = backend->backup(bopts);
-            std::string msg = std::format("wrote {} ({} bytes), closed {} session(s)",
-                                          r.db_path, r.db_bytes, r.sessions_closed);
-            if (!r.history_path.empty())
-                msg += std::format(", history: {} ({} bytes)",
-                                   r.history_path, r.history_bytes);
+            std::string msg = std::format("wrote {} ({} bytes), closed {} session(s), VACUUM {}",
+                                          r.db_path, r.db_bytes, r.sessions_closed,
+                                          r.vacuum_ok ? "ok" : ("failed: " + r.vacuum_error));
             finish("done", msg);
             return;
         }
