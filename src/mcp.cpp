@@ -284,7 +284,6 @@ static nlohmann::json tool_call(RaggerMemory& memory,
             BackupOptions bopts;
             if (arguments.contains("to") && arguments["to"].is_string())
                 bopts.to = arguments["to"].get<std::string>();
-            bopts.close   = arguments.value("close", true);
             const auto r = memory.backend()->backup(bopts);
             return text_result(json{
                 {"db_path", r.db_path},

@@ -220,9 +220,8 @@ int main(int argc, char **argv) {
             ("json,j", "config get: format output as JSON")
             ("dry-run", "reindex/re-embed/housekeeping/backfill/import-conversations: report what the run would do, write nothing")
             ("to", Diskerror::po::value<std::string>(),
-                "backup: explicit target path, no .gz suffix (default: memories-<UTC stamp>.db "
+                "backup: explicit target path, no .gz suffix (default: memories_<local-ISO stamp>.db "
                 "beside memories.db; an existing target is refused)")
-            ("no-close", "backup: skip closing every open episode before the snapshot")
             ("model", Diskerror::po::value<std::string>(),
                 "backfill turn-summary-regenerate: only rows whose turn or summary model has this name")
             ("ids", Diskerror::po::value<std::string>(),
@@ -1866,19 +1865,21 @@ int main(int argc, char **argv) {
                                    dry_run ? " (dry-run)" : ""));
         }
         else if (command == "backup") {
-            // X75/X77: the snapshot verb.
-            // Usage: ragger backup [--to <path>] [--no-close]
-            // Closes every open episode (unless
-            // --no-close), WAL-truncate checkpoints, copies via the sqlite3
-            // online backup API to a sibling .db (--to picks the path, no
-            // .gz suffix; an existing target is refused), gzips it -9 in
-            // place, then VACUUMs the live DB. The live DB keeps
+            // X75/X77/X78: the snapshot verb.
+            // Usage: ragger backup [--to <path>]
+            // Always closes every open turn and episode (sessions stay open),
+            // WAL-truncate checkpoints, copies via the sqlite3 online backup
+            // API to a sibling .db (--to picks the path, no .gz suffix;
+            // an existing target is refused), gzips it -9 in place, then
+            // VACUUMs the live DB. The live DB keeps
             // moving; an in-flight reply that lands after the copy takes
             // the normal late-reply path. Shared body with POST /backup
             // and the MCP backup tool (StorageBackend::backup).
             ragger::BackupOptions bopts;
             if (opts.count("to")) bopts.to = opts["to"].as<std::string>();
-            if (opts.count("no-close"))   bopts.close = false;
+            bopts.progress = [](const std::string& phase) {
+                std::println(stderr, "backup: {}...", phase);
+            };
             AuditScope audit("backup", bopts.to.empty() ? "(default target)" : bopts.to);
             ragger::RaggerMemory memory(db_path, /*skip_embedding_guard=*/true);
             const auto r = memory.backend()->backup(bopts);

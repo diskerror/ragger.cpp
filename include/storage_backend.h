@@ -60,10 +60,11 @@ struct TurnRecord {
     std::string session_guid;
 };
 
-/// X75/X77: what StorageBackend::backup wrote. `db_path` is the absolute
+/// X75/X77/X78: what StorageBackend::backup wrote. `db_path` is the absolute
 /// path of the gzipped safety snapshot (the .db.gz); `db_bytes` its size
 /// post-compression. `sessions_closed` counts the sessions whose open
-/// episode got boundary-closed before the copy (0 with opts.close == false).
+/// episode got boundary-closed before the copy (always runs; X78 dropped
+/// the opt-out).
 /// `vacuum_ok` / `vacuum_error` report the live-DB VACUUM that follows the
 /// snapshot: a VACUUM failure never fails the backup, it is only reported.
 struct BackupResult {
@@ -81,7 +82,11 @@ struct BackupResult {
 struct BackupOptions {
     std::string to;             ///< explicit target path WITHOUT the .gz suffix;
                                 ///< "" = default (sibling of memories.db)
-    bool        close = true;   ///< close every open episode first
+    /// Per-phase progress callback (CLI prints to stderr; HTTP/MCP leave empty).
+    /// Phase strings are short, e.g. "closing open episodes",
+    /// "flushing WAL", "copying database", "compressing",
+    /// "compacting live database", "flushing WAL after VACUUM".
+    std::function<void(const std::string& phase)> progress;
 };
 
 /// X54: result of StorageBackend::store_message. `message_id` is the new
@@ -223,13 +228,13 @@ public:
     /// (rule 11).
     virtual int close_session_group(const std::string& session_guid) = 0;
 
-    /// X75/X77: snapshot the database (`ragger backup`, POST /backup, MCP
+    /// X75/X77/X78: snapshot the database (`ragger backup`, POST /backup, MCP
     /// `backup`) then reorganize the live DB. Order is the contract:
-    ///  1. unless opts.close == false, close every open episode: for each
-    ///     session with an open episode (episodes.span_end IS NULL) run the
-    ///     X55 boundary verb's synchronous half (close_session_group — the
-    ///     hard close that assembles the staged group into its turn), then
-    ///     seal the open episode's span at the session's last activity
+    ///  1. close every open episode (always — X78 dropped the opt-out):
+    ///     for each session with an open episode (episodes.span_end IS NULL)
+    ///     run the X55 boundary verb's synchronous half (close_session_group
+    ///     — the hard close that assembles the staged group into its turn),
+    ///     then seal the open episode's span at the session's last activity
     ///     (the summarizer's async episode-close needs inference and cannot
     ///     be awaited here; derived text keeps flowing through the normal
     ///     late-reply path, X22/X23). A per-session failure warns and the

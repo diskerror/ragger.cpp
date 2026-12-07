@@ -442,12 +442,12 @@ Commands:
                      stranded       attach turn-summary rows lying inside a closed episode span
                      session-names  draft titles for unnamed sessions
   backup             Safety snapshot of the database (sqlite3 online backup,
-                     gzip -9) to a sibling memories-<UTC-stamp>.db.gz, then
-                     VACUUM the live DB in place. Closes every open episode
-                     first (unless --no-close). The VACUUM status is reported;
-                     a VACUUM failure does not fail the backup.
+                     gzip -9) to a sibling memories_<local-ISO stamp>.db.gz, then
+                     VACUUM the live DB in place. Always closes every open
+                     turn and episode first (sessions stay open). The VACUUM
+                     status is reported; a VACUUM failure does not fail the
+                     backup.
                        --to <path>     Explicit target path (no .gz suffix)
-                       --no-close      Skip the open-episode close loop
   show-embedding-model  Show current embedding model info
   embed               Embed text from stdin, write JSON array to stdout
   help               Show this help

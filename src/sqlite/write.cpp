@@ -1201,8 +1201,11 @@ static std::string tags_from_metadata(const json& metadata) {
     // lands after it takes the normal late-reply path (X22/X23).
     BackupResult Backend::Impl::backup(const BackupOptions& opts) {
         BackupResult out;
+        auto notify = [&](const std::string& phase) {
+            if (opts.progress) opts.progress(phase);
+        };
 
-        // 1. Close every open episode (unless --no-close). For each session
+        // 1. Close every open episode. For each session
         // with an open episode, run the X55 boundary verb's synchronous
         // half — close_session_group, the hard close that assembles the
         // staged group into its turn (do NOT re-implement it) — then seal
@@ -1212,7 +1215,8 @@ static std::string tags_from_metadata(const json& metadata) {
         // inference and cannot be awaited here; the sealed row keeps its
         // derived text flowing through the late-reply machinery. A
         // per-session failure warns and the loop continues (rule 11).
-        if (opts.close) {
+        notify("closing open episodes");
+        {
             std::vector<std::string> guids;
             {
                 Stmt s(db, "SELECT DISTINCT s.guid FROM sessions s "
@@ -1248,8 +1252,9 @@ static std::string tags_from_metadata(const json& metadata) {
         }
 
         // 2. WAL -> main, empty the WAL file. A warning only: the online
-        // backup API reads through the source connection and is correct
-        // even with a WAL that refuses to drain (a reader holds it open).
+        //    backup API reads through the source connection and is correct
+        //    even with a WAL that refuses to drain (a reader holds it open).
+        notify("flushing WAL");
         {
             Stmt ck(db, "PRAGMA wal_checkpoint(TRUNCATE)");
             bool drained = false;
@@ -1273,12 +1278,19 @@ static std::string tags_from_metadata(const json& metadata) {
                 throw std::invalid_argument(
                     "backup target must not end in .gz; the command gzips it");
         } else {
-            char ts[32] = {0};
+            // Local time with ISO offset, colons preserved (macOS/Unix FS accept them):
+            //   memories_2026-12-05T14:29:37-08:00.db
+            char stamp[32] = {0};
+            char off[8]    = {0};
             const std::time_t now = std::time(nullptr);
-            std::tm utc{};
-            gmtime_r(&now, &utc);
-            std::strftime(ts, sizeof(ts), "%Y-%m-%dT%H-%M-%SZ", &utc);
-            target = ragger_base_dir() + "/memories-" + ts + ".db";
+            std::tm local{};
+            localtime_r(&now, &local);
+            std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &local);
+            std::strftime(off,   sizeof(off),   "%z",                &local);
+            // %z yields "-0800"; splice the colon -> "-08:00".
+            std::string offset = off;
+            if (offset.size() == 5) offset.insert(3, ":");
+            target = ragger_base_dir() + "/memories_" + stamp + offset + ".db";
         }
         std::error_code ec;
         if (auto abs = fs::absolute(target, ec); !ec) target = abs.string();
@@ -1288,6 +1300,7 @@ static std::string tags_from_metadata(const json& metadata) {
             throw std::invalid_argument("backup target exists: " + target + ".gz");
 
         // 4. Online backup API -> raw .db copy.
+        notify("copying database");
         {
             sqlite3* dst = nullptr;
             if (sqlite3_open(target.c_str(), &dst) != SQLITE_OK) {
@@ -1318,6 +1331,7 @@ static std::string tags_from_metadata(const json& metadata) {
         }
 
         // 5. gzip -9 in place: <target>.db becomes <target>.db.gz.
+        notify("compressing");
         {
             const std::string cmd = "gzip -9 " + x77_shell_quote(target);
             const int rc = std::system(cmd.c_str());
@@ -1335,6 +1349,7 @@ static std::string tags_from_metadata(const json& metadata) {
         // 6. VACUUM live. Status is reported, never thrown: the gzipped
         // snapshot is already on disk, so a failed reorg must not fail the
         // backup (rule 11) — it can simply be retried.
+        notify("compacting live database");
         try {
             if (!Stmt(db, "VACUUM").exec())
                 throw std::runtime_error(sqlite3_errmsg(db));
@@ -1345,6 +1360,20 @@ static std::string tags_from_metadata(const json& metadata) {
             Diskerror::Logger::warn(std::format(
                 "backup: VACUUM on live DB failed ({}); snapshot {} is safe",
                 e.what(), out.db_path));
+        }
+
+        // 7. Flush WAL again: VACUUM in WAL mode rewrites every page through
+        //    the WAL, so without a checkpoint here the WAL balloons to roughly
+        //    the DB's size until the next auto-checkpoint. Drain it now.
+        if (out.vacuum_ok) {
+            notify("flushing WAL after VACUUM");
+            Stmt ck(db, "PRAGMA wal_checkpoint(TRUNCATE)");
+            bool drained = false;
+            if (ck.step()) drained = ck.column_int(0) == 0;
+            if (!drained)
+                Diskerror::Logger::warn(
+                    "backup: post-VACUUM wal_checkpoint(TRUNCATE) did not "
+                    "drain; the WAL will shrink on the next auto-checkpoint");
         }
         return out;
     }

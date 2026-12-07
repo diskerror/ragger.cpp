@@ -761,8 +761,6 @@ struct Server::Impl {
             }
             if (body.contains("to") && body["to"].is_string())
                 bopts.to = body["to"].get<std::string>();
-            if (body.contains("close") && body["close"].is_boolean())
-                bopts.close = body["close"].get<bool>();
         }
         try {
             const auto r = memory.backend()->backup(bopts);

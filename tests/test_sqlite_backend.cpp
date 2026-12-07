@@ -12410,22 +12410,8 @@ void x77_backup_refuses_existing_target(ragger::Embedder& emb) {
     db.close(); cleanup();
 }
 
-// X77 retarget of x75_backup_no_close_skips_boundary: unchanged intent.
-void x77_backup_no_close_skips_boundary(ragger::Embedder& emb) {
-    std::println("  x77_backup_no_close_skips_boundary...");
-    cleanup();
-    ragger::sqlite::Backend db(emb, TEMP_DB);
-    x75_seed_open_session(db, "x77-nocl", 1780000000000);
-    ragger::BackupOptions o;
-    o.close = false;
-    const auto r = db.backup(o);
-    CHECK(r.sessions_closed == 0);
-    sqlite3* raw = p1_open_raw();
-    CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 1);
-    sqlite3_close(raw);
-    fs::remove(r.db_path);
-    db.close(); cleanup();
-}
+// X78: x77_backup_no_close_skips_boundary deleted — the opt-out is gone;
+// a backup always closes open turns + episodes.
 
 // X77 retarget of x75_backup_close_boundary_closes_open_episodes: unchanged intent.
 void x77_backup_close_boundary_closes_open_episodes(ragger::Embedder& emb) {
@@ -12617,31 +12603,7 @@ void x77_cli_backup_runs(const std::string& base) {
     fs::remove(snap + ".gz");
 }
 
-// X77 retarget of x75_cli_backup_no_close_flag.
-void x77_cli_backup_no_close_flag(ragger::Embedder& emb, const std::string& base) {
-    std::println("  x77_cli_backup_no_close_flag...");
-    // Seed an open episode into the CLI's own DB (base/memories.db).
-    const std::string cli_db = base + "/memories.db";
-    {
-        ragger::sqlite::Backend db(emb, cli_db);
-        db.store_message("user", "x77 cli open episode", "x77-cli-open",
-                         "", "", "", 1780000000000);
-        db.close();
-    }
-    const std::string snap = base + "/x77-cli-snap2.db";
-    fs::remove(snap);
-    fs::remove(snap + ".gz");
-    const auto r = x9_invoke_cli(base, "backup --to " + snap + " --no-close");
-    CHECK(r.code == 0);
-    CHECK(fs::exists(snap + ".gz"));
-    CHECK(r.out.find("closed 0 open session(s)") != std::string::npos);
-    // the open episode in the SOURCE is still open — --no-close honoured
-    sqlite3* raw = nullptr;
-    CHECK(sqlite3_open(cli_db.c_str(), &raw) == SQLITE_OK);
-    CHECK(x74_scalar_int(raw, "SELECT COUNT(*) FROM episodes WHERE span_end IS NULL") == 1);
-    sqlite3_close(raw);
-    fs::remove(snap + ".gz");
-}
+// X78: x77_cli_backup_no_close_flag deleted — see x77_backup_no_close_skips_boundary above.
 
 // X76: `ragger help` lists the backup command and its flags (discoverability
 // for the X75 verb). x9 pattern: drive the freshly-built binary on the scratch
@@ -12658,7 +12620,8 @@ void x76_help_lists_backup_flags(const std::string& base) {
     const auto r = x9_invoke_cli(base, "help");
     CHECK(r.code == 0);
     CHECK(r.out.find("--to <path>") != std::string::npos);
-    CHECK(r.out.find("--no-close") != std::string::npos);
+    // X78: --no-close is gone; a backup always closes open turns + episodes.
+    CHECK(r.out.find("--no-close") == std::string::npos);
     // X77: --no-history is gone with the history tarball
     CHECK(r.out.find("--no-history") == std::string::npos);
 }
@@ -12958,7 +12921,7 @@ int main() {
     x77_gz_is_level_9(emb);
     x77_backup_writes_sibling_gz_snapshot(emb);
     x77_backup_refuses_existing_target(emb);
-    x77_backup_no_close_skips_boundary(emb);
+    // X78: x77_backup_no_close_skips_boundary removed (opt-out gone).
     x77_backup_close_boundary_closes_open_episodes(emb);
     x77_backup_live_db_keeps_moving(emb);
     x77_backup_removes_partial_on_failure(emb);
@@ -12967,7 +12930,7 @@ int main() {
     x77_backup_has_no_history_sibling(emb);
     x77_backup_rejects_gz_suffix_in_to(emb);
     x77_cli_backup_runs(env.base());
-    x77_cli_backup_no_close_flag(emb, env.base());
+    // X78: x77_cli_backup_no_close_flag removed (opt-out gone).
 
     // X76: help-screen discoverability for the backup verb.
     x76_help_lists_backup(env.base());
