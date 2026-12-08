@@ -331,21 +331,41 @@ anchor = "    # Background memory/skill review runs AFTER delivery"
 patch = '''    # Plugin hook: post_turn_finalized (local patch from Ragger's install-hermes.sh;
     # not an upstream hook, see hermes-agent#108808). Fires for EVERY turn,
     # including interrupted ones, so a memory plugin can capture them.
+    # Use logging.getLogger directly and derive turn_id from the agent —
+    # the anchor may land inside a helper function where `logger` and
+    # `turn_id` are not in local scope (hermes-agent#108808).
     _invoke_hook_safely(
-        "post_turn_finalized", logger,
+        "post_turn_finalized", logging.getLogger(__name__),
         turn_data={
             "user": _summarize_user_message_for_log(original_user_message, sep="\\n") if original_user_message else "",
             "assistant": final_response if isinstance(final_response, str) else "",
             "model": getattr(agent, "model", "") or "",
             "session_id": agent.session_id or "",
             "interrupted": bool(interrupted),
-            "turn_id": turn_id,
+            "turn_id": getattr(agent, "_current_turn_id", "") or "",
         },
     )
 
 '''
 
-if marker in src:
+# Heal any previously-applied patch that references bare `logger` or `turn_id`
+# in a scope that no longer defines them (Hermes extracted _mirror_turn_to_memory
+# around our anchor). Idempotent.
+heals = [
+    ('"post_turn_finalized", logger,',
+     '"post_turn_finalized", logging.getLogger(__name__),'),
+    ('"turn_id": turn_id,',
+     '"turn_id": getattr(agent, "_current_turn_id", "") or "",'),
+]
+healed_any = False
+for old, new in heals:
+    if old in src and new not in src:
+        src = src.replace(old, new)
+        healed_any = True
+if healed_any:
+    path.write_text(src, encoding="utf-8")
+    print(f"[+]   healed existing post_turn_finalized patch in {path} (scope-safe refs)")
+elif marker in src:
     print("[+]   post_turn_finalized patch already present — no change needed")
 elif src.count(anchor) == 1 and "_invoke_hook_safely" in src and "_summarize_user_message_for_log" in src:
     path.write_text(src.replace(anchor, patch + anchor, 1), encoding="utf-8")
