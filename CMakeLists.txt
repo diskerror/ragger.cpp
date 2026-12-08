@@ -291,9 +291,6 @@ add_library(ragger_core STATIC
     src/sqlite/maintenance.cpp
     src/user_store.cpp
     src/import.cpp
-    src/import_openclaw.cpp
-    src/import_hermes.cpp
-    src/import_gemini_cli.cpp
     src/user_commands.cpp
     src/export.cpp
     src/memory.cpp

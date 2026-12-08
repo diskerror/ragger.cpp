@@ -36,7 +36,6 @@
 #include "config_access.h"
 #include "export.h"
 #include "import.h"
-#include "import_sources.h"
 #include "user_commands.h"
 #include "inference.h"
 #include "lang.h"
@@ -193,11 +192,9 @@ int main(int argc, char **argv) {
                 "filter list by (any stored status)")
             // `import conversations` filters & inputs
             ("format", Diskerror::po::value<std::string>()->default_value(""),
-                "Conversation source format: code | web | telegram | openclaw | hermes | gemini_cli")
+                "Conversation source format: code | web | telegram")
             ("self", Diskerror::po::value<std::string>()->default_value(""),
                 "Telegram format only: your display name, to split user/assistant turns")
-            ("include-deleted",
-                "import-conversations (openclaw only): include *.jsonl.deleted.* files; default: skip them")
             ("all,a", "import-conversations: treat a directory, or a file with sibling export "
                 "files (memories.json, projects/), as one multi-file import unit; "
                 "config get: show all settings")
@@ -820,24 +817,8 @@ int main(int argc, char **argv) {
         else if (command == "import-conversations") {
             auto args = opts.getParams("args");
             if (args.empty()) {
-                // X72: `--format=<openclaw|hermes|gemini_cli>` with no
-                // positional arg imports that source's default location.
-                // No --format AND no path is an error; we never auto-scan
-                // every default path at once (that would touch three live
-                // installs per invocation and surprise the user).
-                const std::string fmt_arg = opts["format"].as<std::string>();
-                const std::string def = ragger::default_import_path(fmt_arg);
-                if (!def.empty()) {
-                    args.push_back(def);
-                } else if (fmt_arg.empty()) {
-                    Diskerror::Logger::error(
-                        "import-conversations: pass a path, or a format with "
-                        "--format=<openclaw|hermes|gemini_cli>");
-                    return 1;
-                } else {
-                    Diskerror::Logger::error(ragger::lang::CLI_USAGE_IMPORT_CONVERSATIONS);
-                    return 1;
-                }
+                Diskerror::Logger::error(ragger::lang::CLI_USAGE_IMPORT_CONVERSATIONS);
+                return 1;
             }
             AuditScope audit("import-conversations", args[0]);
 
@@ -895,14 +876,6 @@ int main(int argc, char **argv) {
             bool all_flag = opts.count("all") > 0;
             bool is_dir = fs::is_directory(raw_src);
 
-            // X72: the multi-source formats (openclaw / hermes / gemini_cli)
-            // have their own path handling — a folder of session JSONL, a
-            // SQLite db, a ~/.gemini/tmp tree — and never use the
-            // conversations.json / flat-Markdown sibling logic below.
-            std::string fmt = opts["format"].as<std::string>();
-            const bool new_fmt =
-                (fmt == "openclaw" || fmt == "hermes" || fmt == "gemini_cli");
-
             // Flat Markdown memory files (OpenClaw/nanobot/zeroclaw-style
             // daily logs and MEMORY.md snapshots) — plain `#` headings,
             // no JSON wrapper, dated by filename prefix or file mtime.
@@ -911,8 +884,7 @@ int main(int argc, char **argv) {
             // no --all (nothing to pull in alongside it), while a
             // directory of them does, same as any other multi-file
             // import.
-            bool looks_like_flat_md_dir =
-                is_dir && !new_fmt && !fs::exists(raw_src + "/conversations.json");
+            bool looks_like_flat_md_dir = is_dir && !fs::exists(raw_src + "/conversations.json");
             if (looks_like_flat_md_dir) {
                 bool has_md = false;
                 for (auto& e : fs::directory_iterator(raw_src)) {
@@ -1051,9 +1023,7 @@ int main(int argc, char **argv) {
             // Directory input, or a file with export siblings, both need
             // --all: it's the single "yes, treat this as one multi-file
             // import unit" switch. No implicit default either way.
-            // (X72: the multi-source formats own their whole directory —
-            // no --all, no conversations.json requirement.)
-            if (is_dir && !all_flag && !new_fmt) {
+            if (is_dir && !all_flag) {
                 Diskerror::Logger::error(
                     "import-conversations: " + raw_src + " is a directory (looks like a "
                     "multi-file export) — pass --all to import it as one unit");
@@ -1065,9 +1035,7 @@ int main(int argc, char **argv) {
             std::string conv_path;
             std::string memories_path;
             std::vector<std::string> project_paths;
-            if (new_fmt) {
-                conv_path = raw_src;
-            } else if (is_dir) {
+            if (is_dir) {
                 conv_path = raw_src + "/conversations.json";
                 if (!fs::exists(conv_path)) {
                     Diskerror::Logger::error(
@@ -1117,15 +1085,12 @@ int main(int argc, char **argv) {
 
             // Auto-detect the conversation file's shape; --format overrides
             // when the sniff is wrong or the file is ambiguous.
+            std::string fmt = opts["format"].as<std::string>();
             if (fmt.empty()) {
                 switch (ragger::detect_conversation_format(conv_path)) {
                     case ragger::ConversationFormat::ClaudeWeb:      fmt = "web"; break;
                     case ragger::ConversationFormat::ClaudeCode:     fmt = "code"; break;
                     case ragger::ConversationFormat::Telegram:       fmt = "telegram"; break;
-                    // X72: new sources (shape-detected by rules 1-6).
-                    case ragger::ConversationFormat::OpenClaw:       fmt = "openclaw"; break;
-                    case ragger::ConversationFormat::Hermes:         fmt = "hermes"; break;
-                    case ragger::ConversationFormat::GeminiCli:      fmt = "gemini_cli"; break;
                     case ragger::ConversationFormat::ClaudeMemories:
                         Diskerror::Logger::error(
                             "import-conversations: " + conv_path + " looks like a Claude "
@@ -1136,14 +1101,13 @@ int main(int argc, char **argv) {
                     case ragger::ConversationFormat::Unknown:
                         Diskerror::Logger::error(
                             "import-conversations: could not detect the format of " + conv_path +
-                            " — pass --format=code|web|telegram|openclaw|hermes|gemini_cli to override");
+                            " — pass --format=code|web|telegram to override");
                         return 1;
                 }
             }
-            if (fmt != "code" && fmt != "web" && fmt != "telegram" &&
-                fmt != "openclaw" && fmt != "hermes" && fmt != "gemini_cli") {
+            if (fmt != "code" && fmt != "web" && fmt != "telegram") {
                 Diskerror::Logger::error(
-                    "import-conversations: --format must be code|web|telegram|openclaw|hermes|gemini_cli");
+                    "import-conversations: --format must be code|web|telegram");
                 return 1;
             }
 
@@ -1157,16 +1121,6 @@ int main(int argc, char **argv) {
                 turns = ragger::parse_claude_code(conv_path);
             } else if (fmt == "web") {
                 turns = ragger::parse_claude_web(conv_path);
-            } else if (fmt == "openclaw" || fmt == "hermes" || fmt == "gemini_cli") {
-                // X72: one dispatch point for the multi-source parsers.
-                const auto cf = fmt == "openclaw"
-                                    ? ragger::ConversationFormat::OpenClaw
-                                    : fmt == "hermes"
-                                          ? ragger::ConversationFormat::Hermes
-                                          : ragger::ConversationFormat::GeminiCli;
-                // --include-deleted only affects OpenClaw (see its help line).
-                turns = ragger::parse_import_source(
-                    cf, conv_path, opts.count("include-deleted") > 0);
             } else { // telegram
                 std::string self_name = opts["self"].as<std::string>();
                 if (self_name.empty()) {

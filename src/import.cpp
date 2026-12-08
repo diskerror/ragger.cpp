@@ -3,9 +3,7 @@
  * summary ingest from external sources.
  */
 #include "import.h"
-#include "import_sources.h"
 #include "nlohmann_json.hpp"
-#include "config.h"
 #include "lang.h"
 #include "memory.h"
 #include "storage_types.h"
@@ -13,18 +11,14 @@
 #include "util/time.h"
 #include "Logger.h"
 
-#include <sqlite3.h>
-
 #include <algorithm>
 #include <cctype>
 #include <chrono>
-#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <format>
 #include <print>
 #include <regex>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -489,198 +483,7 @@ std::vector<FlatMemoryChunk> parse_flat_markdown_memory(const std::string& path,
     return out;
 }
 
-// =========================================================================
-// X72: shared ISO-8601 <-> epoch-ms helpers (used by the openclaw and
-// gemini_cli readers; parse_claude_code never parsed timestamps — it
-// passed the source string through — so there was no helper to reuse).
-// =========================================================================
-
-int64_t iso8601_to_epoch_ms(const std::string& iso) {
-    // "YYYY-MM-DDTHH:MM:SS[.frac][Z|+hh:mm]" — every source format here
-    // stores UTC; a zone suffix is accepted but not shifted (same
-    // assumption main.cpp's to_db_ts already makes for Claude exports).
-    if (iso.size() < 19) return -1;
-    auto digits = [&](size_t pos, int len, int& out) {
-        for (size_t i = pos; i < pos + static_cast<size_t>(len); ++i)
-            if (iso[i] < '0' || iso[i] > '9') return false;
-        out = std::stoi(iso.substr(pos, len));
-        return true;
-    };
-    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
-    if (!digits(0, 4, y) || (iso[4] != '-' && iso[4] != '/') ||
-        !digits(5, 2, mo) || (iso[7] != '-' && iso[7] != '/') ||
-        !digits(8, 2, d) || (iso[10] != 'T' && iso[10] != ' ') ||
-        !digits(11, 2, h) || iso[13] != ':' || !digits(14, 2, mi) ||
-        iso[16] != ':' || !digits(17, 2, s))
-        return -1;
-    int ms = 0;
-    size_t p = 19;
-    if (p < iso.size() && iso[p] == '.') {
-        ++p;
-        int frac = 0, n = 0;
-        while (p < iso.size() && n < 3 && iso[p] >= '0' && iso[p] <= '9') {
-            frac = frac * 10 + (iso[p] - '0');
-            ++p; ++n;
-        }
-        while (n < 3) { frac *= 10; ++n; }
-        ms = frac;
-    }
-    std::tm tmv{};
-    tmv.tm_year = y - 1900;
-    tmv.tm_mon = mo - 1;
-    tmv.tm_mday = d;
-    tmv.tm_hour = h;
-    tmv.tm_min = mi;
-    tmv.tm_sec = s;
-    tmv.tm_isdst = 0;
-    const std::time_t t = timegm(&tmv);   // UTC (macOS/Linux)
-    if (t == static_cast<std::time_t>(-1)) return -1;
-    return static_cast<int64_t>(t) * 1000 + ms;
-}
-
-std::string epoch_ms_to_iso8601(int64_t ms) {
-    int64_t sec = ms / 1000;
-    int msec = static_cast<int>(ms % 1000);
-    if (msec < 0) { msec += 1000; --sec; }
-    const std::time_t t = static_cast<std::time_t>(sec);
-    std::tm tmv{};
-    gmtime_r(&t, &tmv);
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
-                  tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
-                  tmv.tm_hour, tmv.tm_min, tmv.tm_sec, msec);
-    return buf;
-}
-
-namespace {
-
-// --- X72 shape probes for detect_conversation_format (rules 1-6) ------
-
-/// True if the file parses as JSON and its first object (the document
-/// itself, or its first array element) has `key`.
-bool first_json_object_has_key(const fs::path& file, const std::string& key) {
-    std::ifstream in(file);
-    if (!in) return false;
-    json doc;
-    try { in >> doc; } catch (...) { return false; }
-    const json* first = nullptr;
-    if (doc.is_array() && !doc.empty() && doc[0].is_object()) first = &doc[0];
-    else if (doc.is_object()) first = &doc;
-    return first && first->contains(key);
-}
-
-/// True if the file's first non-blank line parses standalone and is an
-/// OpenClaw session header: {"type":"session", ..., "id": ...}.
-bool jsonl_opens_session_header(const fs::path& file) {
-    std::ifstream in(file);
-    if (!in) return false;
-    std::string line;
-    while (std::getline(in, line)) {
-        const size_t a = line.find_first_not_of(" \t\r\n");
-        if (a == std::string::npos) continue;   // blank, keep scanning
-        try {
-            json ev = json::parse(line.substr(a));
-            return ev.is_object() && ev.value("type", "") == "session" &&
-                   ev.contains("id");
-        } catch (...) {
-            return false;   // first non-blank line decides
-        }
-    }
-    return false;
-}
-
-/// True if the file is a Gemini CLI chat JSON: top-level object with
-/// BOTH `sessionId` AND `projectHash`.
-bool gemini_chat_shape(const fs::path& file) {
-    std::ifstream in(file);
-    if (!in) return false;
-    json doc;
-    try { in >> doc; } catch (...) { return false; }
-    return doc.is_object() && doc.contains("sessionId") &&
-           doc.contains("projectHash");
-}
-
-/// True if `path` is a SQLite file whose `sessions` table has the
-/// columns (id, source, started_at) — the Hermes state.db shape.
-/// Opened strictly read-only; never writes, never creates a WAL.
-bool hermes_db_shape(const std::string& path) {
-    sqlite3* db = nullptr;
-    const std::string uri = "file:" + path + "?mode=ro";
-    if (sqlite3_open_v2(uri.c_str(), &db,
-                        SQLITE_OPEN_READONLY | SQLITE_OPEN_URI,
-                        nullptr) != SQLITE_OK) {
-        if (db) sqlite3_close_v2(db);
-        return false;
-    }
-    bool ok = false;
-    sqlite3_stmt* st = nullptr;
-    if (sqlite3_prepare_v2(db, "PRAGMA table_info(sessions)", -1, &st,
-                           nullptr) == SQLITE_OK) {
-        std::set<std::string> cols;
-        while (sqlite3_step(st) == SQLITE_ROW) {
-            const auto* c = sqlite3_column_text(st, 1);
-            if (c) cols.insert(reinterpret_cast<const char*>(c));
-        }
-        ok = cols.count("id") > 0 && cols.count("source") > 0 &&
-             cols.count("started_at") > 0;
-    }
-    if (st) sqlite3_finalize(st);
-    sqlite3_close_v2(db);
-    return ok;
-}
-
-} // anonymous
-
 ConversationFormat detect_conversation_format(const std::string& path) {
-    // X72 rules 1-6 run BEFORE the Claude Code / Claude web / Telegram
-    // sniff below, and only where the new shape is unambiguous.
-    {
-        std::error_code ec;
-        if (fs::is_directory(path, ec)) {
-            // Rule 1: OpenClaw's session index — sessions.json whose first
-            // object carries agentId; the siblings are session JSONL.
-            const fs::path idx = fs::path(path) / "sessions.json";
-            if (fs::exists(idx) && first_json_object_has_key(idx, "agentId"))
-                return ConversationFormat::OpenClaw;
-            // Rule 2: directory whose first *.jsonl opens with a session
-            // header line.
-            std::vector<fs::path> jsonls;
-            for (auto& e : fs::directory_iterator(path))
-                if (e.is_regular_file() && e.path().extension() == ".jsonl")
-                    jsonls.push_back(e.path());
-            std::sort(jsonls.begin(), jsonls.end());
-            if (!jsonls.empty() && jsonl_opens_session_header(jsonls.front()))
-                return ConversationFormat::OpenClaw;
-            // Rule 6: directory whose chats/ subdir holds a Gemini CLI
-            // session-*.json (the ~/.gemini/tmp/<hash>/ layout).
-            const fs::path chats = fs::path(path) / "chats";
-            if (fs::is_directory(chats)) {
-                std::vector<fs::path> cands;
-                for (auto& e : fs::directory_iterator(chats))
-                    if (e.is_regular_file() &&
-                        e.path().filename().string().rfind("session-", 0) == 0 &&
-                        e.path().extension() == ".json")
-                        cands.push_back(e.path());
-                std::sort(cands.begin(), cands.end());
-                for (const auto& c : cands)
-                    if (gemini_chat_shape(c)) return ConversationFormat::GeminiCli;
-            }
-        } else {
-            const fs::path p(path);
-            const std::string ext = p.extension().string();
-            // Rule 3: a single OpenClaw session JSONL.
-            if (ext == ".jsonl" && jsonl_opens_session_header(p))
-                return ConversationFormat::OpenClaw;
-            // Rule 4: a Hermes state.db.
-            if ((ext == ".db" || ext == ".sqlite" || ext == ".sqlite3") &&
-                hermes_db_shape(path))
-                return ConversationFormat::Hermes;
-            // Rule 5: a single Gemini CLI chat JSON.
-            if (ext == ".json" && gemini_chat_shape(p))
-                return ConversationFormat::GeminiCli;
-        }
-    }
-
     std::ifstream in(path);
     if (!in) return ConversationFormat::Unknown;
 
@@ -1217,50 +1020,7 @@ std::vector<ImportTurn> parse_telegram(const std::string& path_str, const std::s
             parse_telegram_chat(chat, self_name, out);
         }
     }
-    // X72: the shared filter chain now lives in apply_import_filters. The
-    // telegram chat loop above already applied it inline while scanning
-    // (bare commands and their bot replies dropped before bubble-merge,
-    // preamble stripped per bubble), so this pass is a no-op here — it is
-    // called for the contract, not to change behaviour.
-    apply_import_filters(out);
     return out;
-}
-
-// =========================================================================
-// X72: the shared filter chain (design §1 step 5), lifted out of
-// parse_telegram_chat's inline loop so every source runs the same rules.
-// Operates on already-paired turns:
-//   * a user turn whose text is a bare command is dropped, and the NEXT
-//     turn's assistant reply is dropped with it (the drop_bot_reply flag);
-//   * an assistant text is stripped of the Hermes status preamble
-//     (strip_tool_preamble); empty after the strip leaves no assistant text;
-//   * a turn with empty user text is dropped.
-// =========================================================================
-
-void apply_import_filters(std::vector<ImportTurn>& inout) {
-    std::vector<ImportTurn> kept;
-    kept.reserve(inout.size());
-    bool drop_bot_reply = false;
-    for (auto& t : inout) {
-        if (drop_bot_reply) {
-            // The agent's answer to a dropped command is control chatter
-            // too — drop the reply, keep the (real) user side of its turn.
-            t.assistant_text.clear();
-            t.assistant_source_id.clear();
-            drop_bot_reply = false;
-        }
-        if (is_bare_command(t.user_text)) {
-            drop_bot_reply = true;
-            continue;
-        }
-        if (!t.assistant_text.empty()) {
-            t.assistant_text = strip_tool_preamble(t.assistant_text);
-            if (t.assistant_text.empty()) t.assistant_source_id.clear();
-        }
-        if (t.user_text.empty()) continue;
-        kept.push_back(std::move(t));
-    }
-    inout.swap(kept);
 }
 
 std::string normalize_date_arg(const std::string& s) {
@@ -1320,31 +1080,6 @@ bool is_synthetic_session_guid(const std::string& guid) {
     if (lower.find("debug") != std::string::npos) return true;
     if (lower.find("synthetic") != std::string::npos) return true;
     return false;
-}
-
-// =========================================================================
-// X72: single dispatch point for the multi-source formats, and their
-// default paths. main.cpp's `import-conversations` calls parse_import_source
-// for OpenClaw / Hermes / Gemini CLI; claude code/web/telegram stay on
-// their existing branches.
-// =========================================================================
-
-std::vector<ImportTurn> parse_import_source(ConversationFormat fmt,
-                                            const std::string& path,
-                                            bool include_deleted) {
-    switch (fmt) {
-        case ConversationFormat::OpenClaw:   return parse_openclaw(path, include_deleted);
-        case ConversationFormat::Hermes:     return parse_hermes(path);
-        case ConversationFormat::GeminiCli:  return parse_gemini_cli(path);
-        default:                             return {};
-    }
-}
-
-std::string default_import_path(const std::string& format) {
-    if (format == "openclaw")   return expand_path("~/.openclaw/agents/main/sessions");
-    if (format == "hermes")     return expand_path("~/.hermes/state.db");
-    if (format == "gemini_cli") return expand_path("~/.gemini/tmp");
-    return "";
 }
 
 // =========================================================================

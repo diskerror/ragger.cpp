@@ -1,3 +1,0 @@
-{"type":"session","version":3,"id":"x72-guid-parts","timestamp":"2026-02-21T01:00:00.000Z","cwd":"/tmp/x72-fixture"}
-{"type":"message","id":"p1","timestamp":"2026-02-21T01:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"List the files."}],"timestamp":1771634546390}}
-{"type":"message","id":"p2","timestamp":"2026-02-21T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"First part."},{"type":"toolCall","name":"terminal","args":{"cmd":"ls"}},{"type":"thinking","thinking":"hidden reasoning"},{"type":"text","text":"Second part."}],"timestamp":1771634600100}}

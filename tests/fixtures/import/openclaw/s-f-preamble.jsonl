@@ -1,3 +1,0 @@
-{"type":"session","version":3,"id":"x72-guid-preamble","timestamp":"2026-02-21T01:00:00.000Z","cwd":"/tmp/x72-fixture"}
-{"type":"message","id":"w1","timestamp":"2026-02-21T01:00:00.000Z","message":{"role":"user","content":"What did the notes say?","timestamp":1771634546390}}
-{"type":"message","id":"w2","timestamp":"2026-02-21T01:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"📖 Reading https://example.com\n```shell\ncat notes.md\n```\nThe notes said the build is green."}],"timestamp":1771634600100}}
