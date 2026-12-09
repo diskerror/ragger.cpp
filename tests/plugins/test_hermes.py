@@ -416,6 +416,126 @@ try:
     new = posts(LOG, n)
     check(len(new) == 1 and new[0][0] == "/turn" and new[0][1]["user"] == "old-u",
           f"an untagged legacy line replays to /turn, got {new}")
+
+    # === 10. Recipe dispatch (0.17.1 step 6a) ===========================
+
+    # Set up a fresh ctx pointed at the live fake for HTTP tests.
+    _recipe_ctx = make_ctx(fake)
+    _pre_hook = _recipe_ctx.hooks["pre_llm_call"][0]
+
+    # 10a. empty recipe (default) → hook returns None or ''
+    plugin._plugin_config["inject_recipe"] = "empty"
+    ret = _pre_hook(user_message="q", turn_id="t-r-001", session_id="S-X",
+                    model="m", platform="test", is_first_turn=True)
+    check(ret is None or ret == "",
+          f"10a empty recipe: hook must return None or '' (got {ret!r})")
+
+    # 10b. unknown recipe name → warning logged, falls back to None/''
+    plugin._plugin_config["inject_recipe"] = "nonexistent_recipe_xyz"
+    ret = _pre_hook(user_message="q", turn_id="t-r-002", session_id="S-X",
+                    model="m", platform="test", is_first_turn=True)
+    check(ret is None or ret == "",
+          f"10b unknown recipe: must return None or '' (got {ret!r})")
+
+    # 10c. _INJECT_RECIPES dispatch dict is present and contains the two baselines
+    check("empty" in plugin._INJECT_RECIPES,
+          "10c _INJECT_RECIPES must contain 'empty'")
+    check("last_session_titles" in plugin._INJECT_RECIPES,
+          "10c _INJECT_RECIPES must contain 'last_session_titles'")
+
+    # 10d. _recipe_empty: always returns ''
+    check(plugin._recipe_empty({}, None) == "",
+          "10d _recipe_empty must return ''")
+    check(plugin._recipe_empty({"is_first_turn": True}, None) == "",
+          "10d _recipe_empty must return '' even on first turn")
+
+    # 10e. last_session_titles: not first turn → ''
+    check(plugin._recipe_last_session_titles({"is_first_turn": False}, None) == "",
+          "10e last_session_titles: not first turn → ''")
+
+    # 10f. last_session_titles: first turn, daemon has titled sessions → block
+    class _MockProviderWithSessions:
+        """Fake provider whose _post returns timeline session items."""
+        _socket_enable = False
+        _auth_token = ""
+
+        def _post(self, path, payload, timeout=5.0):
+            check(path == "/memory/timeline",
+                  f"10f expected /memory/timeline, got {path!r}")
+            check(payload.get("granularity") == "session",
+                  f"10f expected granularity=session, got {payload!r}")
+            return {
+                "items": [
+                    {"guid": "g1", "name": "Alpha session",
+                     "started_on": "2026-12-01", "episodes": 2, "snippet": ""},
+                    {"guid": "g2", "name": "Beta session",
+                     "started_on": "2026-12-02", "episodes": 0, "snippet": ""},
+                    {"guid": "g3", "name": None,  # untitled — must be skipped
+                     "started_on": "2026-12-03", "episodes": 0, "snippet": ""},
+                ],
+            }
+
+    ret = plugin._recipe_last_session_titles(
+        {"is_first_turn": True}, _MockProviderWithSessions()
+    )
+    check(isinstance(ret, str) and "Alpha session" in ret,
+          f"10f Alpha session must appear in block (got {ret!r})")
+    check("Beta session" in ret,
+          f"10f Beta session must appear in block (got {ret!r})")
+    check("None" not in ret and ret.count("- ") == 2,
+          f"10f null-name session must be skipped, got {ret!r}")
+    check(ret.startswith("Recent sessions:"),
+          f"10f block must start with 'Recent sessions:', got {ret!r}")
+
+    # 10g. last_session_titles: daemon down (_post returns None) → ''
+    class _DeadProvider:
+        def _post(self, path, payload, timeout=5.0):
+            return None
+
+    check(plugin._recipe_last_session_titles(
+              {"is_first_turn": True}, _DeadProvider()) == "",
+          "10g daemon down → ''")
+
+    # 10h. last_session_titles: _post raises → '' (exception must not escape)
+    class _BrokenProvider:
+        def _post(self, path, payload, timeout=5.0):
+            raise ConnectionError("refused")
+
+    check(plugin._recipe_last_session_titles(
+              {"is_first_turn": True}, _BrokenProvider()) == "",
+          "10h _post exception must not escape (returns '')")
+
+    # 10i. last_session_titles: items list is empty → ''
+    class _EmptyProvider:
+        def _post(self, path, payload, timeout=5.0):
+            return {"items": []}
+
+    check(plugin._recipe_last_session_titles(
+              {"is_first_turn": True}, _EmptyProvider()) == "",
+          "10i empty items → ''")
+
+    # 10j. recipe exception inside a registered hook is caught → None/''
+    _original_recipe = plugin._INJECT_RECIPES.get("empty")
+    plugin._INJECT_RECIPES["empty"] = lambda kw, prov: 1 / 0  # always raises
+    plugin._plugin_config["inject_recipe"] = "empty"
+    ret = _pre_hook(user_message="q", turn_id="t-r-003", session_id="S-X",
+                    model="m", platform="test", is_first_turn=True)
+    check(ret is None or ret == "",
+          f"10j recipe exception must return None/'' (got {ret!r})")
+    plugin._INJECT_RECIPES["empty"] = _original_recipe  # restore
+
+    # 10k. last_session_titles recipe fired through the hook on first turn.
+    #      The fake daemon returns {message_id:1} (no "items" key) so the
+    #      recipe gracefully returns '' — existing tests stay unaffected.
+    plugin._plugin_config["inject_recipe"] = "last_session_titles"
+    ret = _pre_hook(user_message="q", turn_id="t-r-004", session_id="S-X",
+                    model="m", platform="test", is_first_turn=True)
+    check(ret is None or ret == "",
+          f"10k last_session_titles via hook + fake daemon (no items): "
+          f"must return None/'' (got {ret!r})")
+
+    # Restore default so the teardown / other tests are unaffected.
+    plugin._plugin_config["inject_recipe"] = "empty"
 finally:
     fake.stop()
 

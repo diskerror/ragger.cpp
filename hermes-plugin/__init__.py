@@ -1530,6 +1530,80 @@ class RaggerMemoryProvider(MemoryProvider):
         pass
 
 
+# ---------------------------------------------------------------------------
+# Injection recipes (pre_llm_call dispatch)  — 0.17.1 step 6a
+# ---------------------------------------------------------------------------
+#
+# A recipe is a callable:
+#     fn(hook_kwargs: dict, provider: RaggerMemoryProvider) -> str
+# Return "" to inject nothing.  Unknown recipe names warn and fall back to
+# empty; any exception inside a recipe is logged at WARNING and returns "".
+#
+# ``inject_recipe`` selects the active recipe.  Default "empty" means no
+# injection — existing behaviour when the user has not opted in.
+#
+# Tests set _plugin_config["inject_recipe"] directly (module-level, shared).
+
+_plugin_config: Dict[str, Any] = {
+    "inject_recipe": "empty",
+}
+
+
+def _recipe_empty(hook_kwargs: dict, provider: "RaggerMemoryProvider") -> str:
+    """Always inject nothing (default no-op recipe)."""
+    return ""
+
+
+def _recipe_last_session_titles(hook_kwargs: dict,
+                                provider: "RaggerMemoryProvider") -> str:
+    """On first turn only: inject a bullet list of recent Hermes session titles.
+
+    Queries POST /memory/timeline with granularity="session" (available since
+    0.17; returns {items:[{guid, name, started_on, episodes, snippet}]}). The
+    ``name`` column is the Hermes-set auto-title (NULL until a few turns in);
+    rows with no name are skipped.
+
+    Returns "" (no injection) on non-first turns or when the daemon is down or
+    no titled sessions exist.
+
+    NOTE: uses POST /memory/timeline with granularity=session — not a dedicated
+    /sessions/recent endpoint, which does not exist in the current Ragger API.
+    If the endpoint shape changes, update the "items" key and "name" field.
+    """
+    if not hook_kwargs.get("is_first_turn"):
+        return ""
+    limit = int(hook_kwargs.get("_inject_candidates", 5))
+    try:
+        got = provider._post(
+            "/memory/timeline",
+            {"granularity": "session", "limit": limit},
+            timeout=3.0,
+        )
+        if not isinstance(got, dict):
+            return ""
+        rows = got.get("items", [])
+        if not rows:
+            return ""
+        titles = [
+            str(r["name"])
+            for r in rows
+            if isinstance(r, dict) and r.get("name")
+        ]
+        if not titles:
+            return ""
+        return "Recent sessions:\n" + "\n".join(f"- {t}" for t in titles)
+    except Exception as exc:
+        logger.debug("Ragger last_session_titles recipe failed: %s", exc)
+        return ""
+
+
+#: Dispatch table: recipe name → callable.  Add new recipes here.
+_INJECT_RECIPES: Dict[str, Any] = {
+    "empty": _recipe_empty,
+    "last_session_titles": _recipe_last_session_titles,
+}
+
+
 def register(ctx) -> None:
     """Register Ragger as a Hermes plugin (hook-only, 0.17.1 step 2b).
 
@@ -1586,8 +1660,8 @@ def register(ctx) -> None:
     def _h_pre_llm_call(user_message: str = "", turn_id: str = "",
                         session_id: str = "", model: str = "",
                         platform: str = "", is_first_turn: bool = False,
-                        **kwargs) -> None:
-        """Stash the turn's user text + arrival timestamp.
+                        **kwargs) -> Optional[str]:
+        """Stash the turn's user text + arrival timestamp; return any injection.
 
         ``started_ms`` replaces what ``on_turn_start`` used to set on the
         provider: the user message's created_ms (recorded in
@@ -1596,11 +1670,13 @@ def register(ctx) -> None:
         it off the stash and writes it back to ``provider._turn_started``
         before posting.
 
-        Returns None (no injection in this release — recipe-based soft-/new
-        ships in a later 0.17.1 step).
+        Returns the output of the configured ``inject_recipe`` (0.17.1 step
+        6a), or None when the recipe is empty / unavailable / fails. A
+        non-empty return is prepended to the user message for this turn by
+        Hermes (Hermes pre_llm_call contract: str → injected, None/''→ skip).
         """
         if not turn_id:
-            return
+            return None
         with _stash_lock:
             _turn_stash[turn_id] = {
                 "user_message": user_message or "",
@@ -1609,6 +1685,34 @@ def register(ctx) -> None:
                 "platform": platform or "",
                 "started_ms": int(provider._time.time() * 1000),
             }
+
+        # Recipe-based injection — 0.17.1 step 6a.
+        # _plugin_config is module-level so tests can override it directly.
+        recipe_name = _plugin_config.get("inject_recipe", "empty")
+        recipe_fn = _INJECT_RECIPES.get(recipe_name)
+        if recipe_fn is None:
+            logger.warning(
+                "Ragger: unknown inject_recipe %r; falling back to empty. "
+                "Known recipes: %s", recipe_name, ", ".join(_INJECT_RECIPES)
+            )
+            return None
+        try:
+            hook_kw = dict(
+                kwargs,
+                is_first_turn=is_first_turn,
+                session_id=session_id,
+                user_message=user_message,
+                model=model,
+                platform=platform,
+            )
+            result = recipe_fn(hook_kw, provider)
+            return result if result else None
+        except Exception as exc:
+            logger.warning(
+                "Ragger: inject_recipe %r raised: %s; returning empty",
+                recipe_name, exc,
+            )
+            return None
 
     ctx.register_hook("pre_llm_call", _h_pre_llm_call)
 

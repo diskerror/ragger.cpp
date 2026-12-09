@@ -1,3 +1,9 @@
 name: ragger
-version: 1.0.0
+version: 1.1.0
 description: "Ragger — local semantic memory with hybrid vector + BM25 search."
+# pre_llm_call injection recipe.  Selects what context (if any) is prepended
+# to the user message on the first turn of each conversation.
+# Built-in values:
+#   empty              — inject nothing (default)
+#   last_session_titles — bullet list of recent session titles (first turn only)
+inject_recipe: "empty"
