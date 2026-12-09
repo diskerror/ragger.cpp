@@ -45,6 +45,12 @@ _CIRCUIT_COOLDOWN = 120.0   # seconds before auto-reset
 # and still replay to /turn.
 _SPOOL_PATH = Path.home() / ".ragger" / "spool" / "hermes-turns.jsonl"
 
+# Threading-local flag: set .flag = True before triggering a programmatic
+# compaction (step 8) so the post_compaction hook's _boundary_on_compaction
+# knows it was self-initiated and skips the double-close.
+# Use getattr(_self_triggered, 'flag', False) to read; default is False.
+_self_triggered = threading.local()
+
 
 def _int_or_error(value, name):
     """int() that reports instead of raising (PHASE9B step 9): a bad argument
@@ -1800,6 +1806,8 @@ def register(ctx) -> None:
         thread so the hook returns immediately; Ragger is not Hermes's
         compressor yet, so firing after the compaction is fine.
         """
+        if getattr(_self_triggered, 'flag', False):
+            return  # self-triggered compaction (step 8): skip to avoid double-close
         if reason != "manual":
             return
         target = old_session_id or session_id

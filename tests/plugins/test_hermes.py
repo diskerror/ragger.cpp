@@ -536,6 +536,54 @@ try:
 
     # Restore default so the teardown / other tests are unaffected.
     plugin._plugin_config["inject_recipe"] = "empty"
+
+    # === 11. _self_triggered guard for _boundary_on_compaction (0.17.1 step 7) ===
+
+    # 11a. _self_triggered is a module attribute and is a threading.local.
+    import threading as _threading
+    check(hasattr(plugin, "_self_triggered"),
+          "11a _self_triggered must be a module-level attribute of the plugin")
+    check(isinstance(plugin._self_triggered, _threading.local),
+          f"11a _self_triggered must be a threading.local, got {type(plugin._self_triggered)!r}")
+
+    # Grab the compaction hook from a fresh ctx so the guard test is isolated.
+    _guard_ctx = make_ctx(fake)
+    _guard_hook = _guard_ctx.hooks.get("post_compaction", [])[0]
+
+    # 11b. _self_triggered.flag = True → hook fires, returns immediately, NO POST.
+    plugin._self_triggered.flag = True
+    n = len(posts(LOG))
+    _guard_hook(session_id="sess-guard", old_session_id="sess-guard-old", reason="manual")
+    time.sleep(0.3)
+    ck("11b _self_triggered=True suppresses all HTTP calls",
+       len(posts(LOG)) == n,
+       f"got {posts(LOG, n)}")
+
+    # 11c. _self_triggered.flag = False → normal boundary POST fires as usual.
+    plugin._self_triggered.flag = False
+    n = len(posts(LOG))
+    _guard_hook(session_id="sess-guard2", old_session_id="sess-guard2-old", reason="manual")
+    ck("11c _self_triggered=False allows normal boundary POST",
+       wait_posts(LOG, n + 1),
+       f"got {posts(LOG, n)}")
+    _new = posts(LOG, n)
+    ck("11c boundary path is /session/sess-guard2-old/boundary",
+       len(_new) == 1 and _new[0][0] == "/session/sess-guard2-old/boundary",
+       f"got {_new}")
+
+    # 11d. Flag unset (default getattr fallback) → also allows normal boundary.
+    if hasattr(plugin._self_triggered, "flag"):
+        del plugin._self_triggered.flag
+    n = len(posts(LOG))
+    _guard_hook(session_id="sess-guard3", old_session_id="sess-guard3-old", reason="manual")
+    ck("11d unset flag (getattr default=False) → boundary POST fires",
+       wait_posts(LOG, n + 1),
+       f"got {posts(LOG, n)}")
+    _new = posts(LOG, n)
+    ck("11d boundary path is /session/sess-guard3-old/boundary",
+       len(_new) == 1 and _new[0][0] == "/session/sess-guard3-old/boundary",
+       f"got {_new}")
+
 finally:
     fake.stop()
 
