@@ -153,15 +153,66 @@ def make_provider(fake, session_id):
 
 LOG = os.path.join(_HOME, "requests.jsonl")
 fake = Fake(LOG)
+
+# --- ctx-wired provider: register() builds one, we point it at the fake ---
+# Hook-based capture (0.17.1): sync_turn is a noop and the real commit path
+# is _h_post_llm_call. Tests fire pre_llm_call + post_llm_call through
+# the registered hooks via drive_turn() below.
+
+class FakeCtx:
+    def __init__(self):
+        self.hooks = {}
+        self.provider = None
+
+    def register_memory_provider(self, provider):
+        self.provider = provider
+
+    def register_hook(self, name, cb):
+        self.hooks.setdefault(name, []).append(cb)
+
+def point_at_fake(p, fake_port):
+    p._flags_warned = True
+    p._socket_enable = False
+    p._base_url = f"http://127.0.0.1:{fake_port}"
+
+def make_ctx(fake):
+    ctx = FakeCtx()
+    plugin.register(ctx)
+    point_at_fake(ctx.provider, fake.port)
+    return ctx
+
+_turn_counter = [0]
+
+def drive_turn(ctx, user, assistant, *, session_id="",
+               conversation_history=None, model="test-model"):
+    """Fire pre_llm_call + post_llm_call as Hermes would for one completed turn.
+
+    Also calls on_turn_start on the provider so _model and _turn_started are
+    set — the provider's _post_messages reads both. Returns the turn_id so
+    tests that care can drive a matching on_session_end.
+    """
+    _turn_counter[0] += 1
+    turn_id = f"t-{_turn_counter[0]:04d}"
+    ctx.provider.on_turn_start(_turn_counter[0], user, model=model)
+    for cb in ctx.hooks.get("pre_llm_call", []):
+        cb(user_message=user, turn_id=turn_id, session_id=session_id,
+           model=model, platform="test", is_first_turn=(_turn_counter[0] == 1))
+    for cb in ctx.hooks.get("post_llm_call", []):
+        cb(user_message=user, assistant_response=assistant,
+           conversation_history=conversation_history,
+           turn_id=turn_id, session_id=session_id, model=model, platform="test")
+    return turn_id
+
 try:
+    ctx = make_ctx(fake)
+    p = ctx.provider
     # --- 1. initialize + on_turn_start: zero POSTs ------------------------
-    p = make_provider(fake, "sess-A")
     check(len(posts(LOG)) == 0, "initialize must not POST capture")
     p.on_turn_start(1, "hello", model="test-model")
     check(len(posts(LOG)) == 0, "on_turn_start must post nothing (X57 item 1)")
 
-    # --- 2. sync_turn: exactly two /message POSTs, user then assistant ----
-    p.sync_turn("hello", "hi there", session_id="sess-A")
+    # --- 2. post_llm_call: exactly two /message POSTs, user then assistant ----
+    drive_turn(ctx, "hello", "hi there", session_id="sess-A")
     got = posts(LOG)
     check(len(got) == 2, f"expected exactly 2 POSTs, got {len(got)}: {got}")
     (path_u, user), (path_a, asst) = got
@@ -201,19 +252,22 @@ try:
 
     # --- 3. empty user text: no user POST ---------------------------------
     n = len(posts(LOG))
-    p.sync_turn("", "only reply", session_id="sess-A")
+    drive_turn(ctx, "", "only reply", session_id="sess-A")
     new = posts(LOG, n)
     check(len(new) == 1 and new[0][1]["role"] == "assistant",
           f"empty user text must skip only the user POST, got {new}")
 
-    # --- 4. two instances interleaving keep their own session ids ---------
-    pA = make_provider(fake, "S-A")
-    pB = make_provider(fake, "S-B")
+    # --- 4. two ctx-wired plugins interleaving keep their own session ids ---
+    # Separate ctx = separate provider = separate hook bindings. Mirrors two
+    # independent Hermes sessions capturing concurrently through the same
+    # fake daemon.
+    ctxA = make_ctx(fake)
+    ctxB = make_ctx(fake)
     n = len(posts(LOG))
-    pA.sync_turn("ua", "aa", session_id="S-A")
-    pB.sync_turn("ub", "ab", session_id="S-B")
-    pA.sync_turn("ua2", "aa2", session_id="S-A")
-    pB.sync_turn("ub2", "ab2", session_id="S-B")
+    drive_turn(ctxA, "ua", "aa", session_id="S-A")
+    drive_turn(ctxB, "ub", "ab", session_id="S-B")
+    drive_turn(ctxA, "ua2", "aa2", session_id="S-A")
+    drive_turn(ctxB, "ub2", "ab2", session_id="S-B")
     new = posts(LOG, n)
     check(len(new) == 8, f"4 turns x 2 messages = 8 POSTs, got {len(new)}")
     for path, body in new:
@@ -224,7 +278,7 @@ try:
 
     # --- 5. empty session_id: still posts, session_guid "" ----------------
     n = len(posts(LOG))
-    p.sync_turn("u9", "a9", session_id="")
+    drive_turn(ctx, "u9", "a9", session_id="")
     new = posts(LOG, n)
     check(len(new) == 2 and all(b["session_guid"] == "" for _, b in new),
           f"empty session_id -> 2 POSTs with session_guid '', got {new}")
@@ -238,24 +292,7 @@ try:
             time.sleep(0.05)
         return False
 
-    class FakeCtx:
-        def __init__(self):
-            self.hooks = {}
-            self.provider = None
-
-        def register_memory_provider(self, provider):
-            self.provider = provider
-
-        def register_hook(self, name, cb):
-            self.hooks.setdefault(name, []).append(cb)
-
-    ctx = FakeCtx()
-    plugin.register(ctx)
-    # register() builds its own provider; point it at the fake like the others.
-    reg = ctx.provider
-    reg._flags_warned = True
-    reg._socket_enable = False
-    reg._base_url = f"http://127.0.0.1:{fake.port}"
+    reg = ctx.provider   # already ctx-wired above; alias used by compaction tests below
 
     # X71: the pre_command boundary is gone; post_compaction replaces it.
     def ck(name, ok, detail=""):
@@ -335,7 +372,10 @@ try:
     fake = Fake(LOG, fail=True)
     pF = make_provider(fake, "S-F")
     try:
-        pF.sync_turn("spool-me", "reply-me", session_id="S-F")
+        # sync_turn is a noop in 0.17.1 — drive the commit path directly to
+        # exercise spool-on-failure behavior. The provider's _post_messages
+        # is what _h_post_llm_call calls into for the hook path.
+        pF._post_messages("spool-me", "reply-me", session_id="S-F")
     except Exception as exc:
         raise AssertionError(f"--fail must never raise into the host: {exc!r}")
     spool = plugin._SPOOL_PATH

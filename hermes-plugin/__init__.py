@@ -969,31 +969,19 @@ class RaggerMemoryProvider(MemoryProvider):
                   session_id: str = "",
                   messages: Optional[List[Dict[str, Any]]] = None,
                   turn_author: Optional[Dict[str, Any]] = None) -> None:
-        """Push the completed turn to Ragger as two /message POSTs (X57).
+        """NO-OP as of 0.17.1 — capture moved to the post_llm_call hook.
 
-        One POST per message — user first (cleaned with _clean_user_text,
-        skipped when empty), then the assistant reply — both carrying this
-        turn's session_id; Ragger assembles the turn (settle timer). The
-        user message keeps the on_turn_start arrival time in created_ms so
-        replay preserves time order. An empty session_id still posts: the
-        server archives such messages without assembling a turn, and we
-        never invent a fallback id.
+        Kept as a method (signature intact) so Hermes's memory-provider
+        interface remains satisfied and `_provider_sync_accepts` still finds
+        the expected parameters. The PluginProvider class and this method
+        are removed entirely in 0.17.1 step 2b (Mini Hal). Until then this
+        method accepts calls and does nothing; the real commit path is
+        `_h_post_llm_call` in register().
 
-        The daemon stores and later summarizes messages only when
-        [server] capture_turns is enabled; otherwise this is a server-side
-        no-op. Agent-driven ragger_store remains the path for
-        explicitly-curated memories.
-
-        `messages` must stay in the signature: Hermes forwards the transcript
-        only to providers whose sync_turn accepts it (memory_manager.py,
-        _provider_sync_accepts). Without the parameter the argument is silently
-        dropped and every multi-part answer is captured truncated.
-
-        `turn_author` is accepted to match the base signature and currently
-        unused; Ragger has no per-author column.
+        `messages` and `turn_author` must stay in the signature so Hermes
+        forwards the full payload while the provider is still registered.
         """
-        assistant_content = self._assistant_text_for_turn(messages, assistant_content)
-        self._post_messages(user_content, assistant_content, session_id=session_id)
+        return None
 
     @staticmethod
     def _message_text(content) -> str:
@@ -1686,6 +1674,33 @@ def register(ctx) -> None:
             }
 
     ctx.register_hook("pre_llm_call", _h_pre_llm_call)
+
+    def _h_post_llm_call(user_message: str = "", assistant_response: str = "",
+                         conversation_history: Optional[List[Dict[str, Any]]] = None,
+                         turn_id: str = "", session_id: str = "",
+                         **kwargs) -> None:
+        """Commit a completed turn to Ragger (replaces sync_turn's normal path).
+
+        Pulls the full assistant text from conversation_history (not just the
+        last block — a turn that speaks, calls tools, then speaks again
+        reached Ragger with the earlier blocks missing when only the final
+        response was captured), then posts user + assistant through
+        provider._post_messages. Mirrors what sync_turn used to do with
+        _assistant_text_for_turn.
+
+        The stash from pre_llm_call is popped here so on_session_end does
+        not try to salvage this turn a second time.
+        """
+        if not turn_id:
+            return
+        with _stash_lock:
+            _turn_stash.pop(turn_id, None)
+        assistant_text = provider._assistant_text_for_turn(
+            conversation_history, assistant_response or "")
+        provider._post_messages(user_message or "", assistant_text,
+                                session_id=session_id or "")
+
+    ctx.register_hook("post_llm_call", _h_post_llm_call)
 
     def _h_on_session_end(turn_id: str = "", interrupted: bool = False,
                           failed: bool = False, turn_exit_reason: str = "",
