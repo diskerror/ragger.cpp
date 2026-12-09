@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import threading
+import uuid
 import http.client
 import socket
 import urllib.error
@@ -1817,3 +1818,65 @@ def register(ctx) -> None:
         provider._boundary_async(target)
 
     ctx.register_hook("post_compaction", _boundary_on_compaction)
+
+
+# ---------------------------------------------------------------------------
+# Public compaction API  — 0.17.1 step 8
+# ---------------------------------------------------------------------------
+#
+# Called by Ragger when it decides to proactively trim the active Hermes
+# session.  Uses the same session.mutate/compress path that /compact reaches
+# via the CLI mixin (hermes_cli/gateway_agent.py _compress_context).
+#
+# The _self_triggered flag is raised around the entire call so the
+# post_compaction hook's _boundary_on_compaction guard recognises the
+# programmatic compaction and skips the boundary POST, avoiding a double-close.
+#
+# No production caller is wired yet (step 8 scope); sanity-tested from a
+# scratch script only.
+
+def _get_gateway_connection():
+    """Return the process-wide shared GatewayConnection.
+
+    Resolved: hermes_cli.gateway_connection.GatewayConnection.shared() is a
+    sync wrapper (daemon thread + asyncio loop) that exposes .call(method,
+    **params) for blocking synchronous gateway RPC calls.  It is the same
+    object GatewayAgent stores as self.connection; calling it outside the
+    gateway loop thread is safe — the call() implementation detects
+    on-loop-thread calls and raises to avoid deadlocks.
+
+    The import is deferred so the plugin loads successfully in test
+    environments where hermes_cli is unavailable; callers that need the
+    gateway will raise ImportError at call time only.
+    """
+    from hermes_cli.gateway_connection import GatewayConnection
+    return GatewayConnection.shared()
+
+
+def trigger_compaction(session_id: str, *, focus: Optional[str] = None) -> None:
+    """Public: called by Ragger when it decides to proactively trim.
+
+    Uses the gateway's session.mutate seam — the same path /compact
+    reaches the agent from the CLI mixin.  No agent-handle walk needed.
+
+    Sets _self_triggered.flag for the duration so the post_compaction hook
+    skips the boundary POST (the compaction is self-initiated; a separate
+    boundary POST would double-close the session).  The flag is always cleared
+    in a finally block even when session.mutate raises.
+    """
+    _self_triggered.flag = True
+    try:
+        payload: Dict[str, Any] = {"focus": focus} if focus else {}
+        gateway = _get_gateway_connection()
+        snap = gateway.call("session.resume", session_id=session_id)
+        gateway.call(
+            "session.mutate",
+            session_id=session_id,
+            request_id=uuid.uuid4().hex,
+            expected_revision=snap["revision"],
+            expected_generation=snap["execution_generation"],
+            operation="compress",
+            payload=payload,
+        )
+    finally:
+        _self_triggered.flag = False

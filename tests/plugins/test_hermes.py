@@ -584,6 +584,148 @@ try:
        len(_new) == 1 and _new[0][0] == "/session/sess-guard3-old/boundary",
        f"got {_new}")
 
+    # === 12. trigger_compaction() via gateway session.mutate (0.17.1 step 8) ===
+    #
+    # trigger_compaction() must:
+    #   a. be callable at module level on the plugin.
+    #   b. set _self_triggered.flag = True before calling session.mutate.
+    #   c. call session.resume first (to get the CAS snapshot), then
+    #      session.mutate with operation="compress" and the right payload.
+    #   d. clear _self_triggered.flag after (finally), even on exception.
+    #
+    # The gateway seam is monkey-patched: plugin._get_gateway_connection is
+    # replaced with a factory that returns a stub with a recording .call().
+
+    # 12a. trigger_compaction and _get_gateway_connection are callable.
+    ck("12a trigger_compaction is callable",
+       callable(getattr(plugin, "trigger_compaction", None)),
+       "plugin.trigger_compaction must exist and be callable")
+    ck("12a _get_gateway_connection is callable",
+       callable(getattr(plugin, "_get_gateway_connection", None)),
+       "plugin._get_gateway_connection must exist and be callable")
+
+    # 12b-d: stub gateway and check call order + flag lifecycle.
+    _gw_calls = []              # [(method, kwargs)] in call order
+    _flag_at_mutate = []        # [bool] value of flag when session.mutate is called
+
+    class _StubGateway:
+        def call(self, method, **kwargs):
+            if method == "session.mutate":
+                _flag_at_mutate.append(getattr(plugin._self_triggered, "flag", False))
+            _gw_calls.append((method, kwargs))
+            if method == "session.resume":
+                return {"revision": 7, "execution_generation": 3}
+            return {}
+
+    _orig_get_gw = plugin._get_gateway_connection
+
+    def _stub_get_gw():
+        return _StubGateway()
+
+    plugin._get_gateway_connection = _stub_get_gw
+    try:
+        plugin.trigger_compaction(session_id="S-9", focus="test")
+    finally:
+        plugin._get_gateway_connection = _orig_get_gw
+
+    # 12b. session.resume was called first, then session.mutate.
+    ck("12b two gateway calls made",
+       len(_gw_calls) == 2,
+       f"expected 2 calls, got {_gw_calls}")
+    ck("12b first call is session.resume",
+       _gw_calls[0][0] == "session.resume",
+       f"first call was {_gw_calls[0][0]!r}")
+    ck("12b session.resume carries session_id",
+       _gw_calls[0][1].get("session_id") == "S-9",
+       f"got {_gw_calls[0][1]}")
+    ck("12b second call is session.mutate",
+       _gw_calls[1][0] == "session.mutate",
+       f"second call was {_gw_calls[1][0]!r}")
+
+    # 12c. session.mutate carries correct operation, payload, and CAS fields.
+    _mut_kw = _gw_calls[1][1]
+    ck("12c session.mutate operation=compress",
+       _mut_kw.get("operation") == "compress",
+       f"operation={_mut_kw.get('operation')!r}")
+    ck("12c session.mutate payload contains focus",
+       _mut_kw.get("payload") == {"focus": "test"},
+       f"payload={_mut_kw.get('payload')!r}")
+    ck("12c session.mutate expected_revision from snapshot",
+       _mut_kw.get("expected_revision") == 7,
+       f"expected_revision={_mut_kw.get('expected_revision')!r}")
+    ck("12c session.mutate expected_generation from snapshot",
+       _mut_kw.get("expected_generation") == 3,
+       f"expected_generation={_mut_kw.get('expected_generation')!r}")
+    ck("12c session.mutate session_id propagated",
+       _mut_kw.get("session_id") == "S-9",
+       f"session_id={_mut_kw.get('session_id')!r}")
+    ck("12c session.mutate request_id is a non-empty hex string",
+       isinstance(_mut_kw.get("request_id"), str) and len(_mut_kw.get("request_id", "")) == 32,
+       f"request_id={_mut_kw.get('request_id')!r}")
+
+    # 12d. _self_triggered.flag was True during session.mutate, False after.
+    ck("12d _self_triggered.flag was True during session.mutate",
+       len(_flag_at_mutate) == 1 and _flag_at_mutate[0] is True,
+       f"flag_at_mutate={_flag_at_mutate}")
+    ck("12d _self_triggered.flag is False after trigger_compaction",
+       getattr(plugin._self_triggered, "flag", False) is False,
+       f"flag={getattr(plugin._self_triggered, 'flag', False)!r}")
+
+    # 12e. Flag is cleared even when session.mutate raises (try/finally).
+    _gw_calls_e = []
+    _flag_raised = []
+
+    class _RaisingGateway:
+        def call(self, method, **kwargs):
+            _gw_calls_e.append(method)
+            if method == "session.resume":
+                return {"revision": 1, "execution_generation": 0}
+            if method == "session.mutate":
+                _flag_raised.append(getattr(plugin._self_triggered, "flag", False))
+                raise RuntimeError("simulated mutate failure")
+            return {}
+
+    plugin._get_gateway_connection = lambda: _RaisingGateway()
+    try:
+        _raised = False
+        try:
+            plugin.trigger_compaction(session_id="S-9-err", focus=None)
+        except RuntimeError:
+            _raised = True
+    finally:
+        plugin._get_gateway_connection = _orig_get_gw
+
+    ck("12e exception propagated from session.mutate",
+       _raised,
+       "RuntimeError should propagate out of trigger_compaction")
+    ck("12e flag was True during the failing mutate call",
+       len(_flag_raised) == 1 and _flag_raised[0] is True,
+       f"flag_raised={_flag_raised}")
+    ck("12e _self_triggered.flag is False after exception",
+       getattr(plugin._self_triggered, "flag", False) is False,
+       f"flag={getattr(plugin._self_triggered, 'flag', False)!r}")
+
+    # 12f. No-focus call → empty payload dict passed to session.mutate.
+    _gw_calls_f = []
+
+    class _NoFocusGateway:
+        def call(self, method, **kwargs):
+            _gw_calls_f.append((method, kwargs))
+            if method == "session.resume":
+                return {"revision": 2, "execution_generation": 1}
+            return {}
+
+    plugin._get_gateway_connection = lambda: _NoFocusGateway()
+    try:
+        plugin.trigger_compaction(session_id="S-9-nf")
+    finally:
+        plugin._get_gateway_connection = _orig_get_gw
+
+    _mut_f = next((kw for m, kw in _gw_calls_f if m == "session.mutate"), None)
+    ck("12f no-focus call: payload is empty dict",
+       _mut_f is not None and _mut_f.get("payload") == {},
+       f"payload={_mut_f.get('payload') if _mut_f else '(no mutate call)'!r}")
+
 finally:
     fake.stop()
 
