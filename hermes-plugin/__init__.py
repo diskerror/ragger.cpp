@@ -629,16 +629,12 @@ class RaggerMemoryProvider(MemoryProvider):
         self._flags_warned = False
         self._socket_enable = True
         self._socket_path = str(Path.home() / ".ragger" / "ragger.sock")
-        self._prefetch_result = ""
         self._model = ""
         self._session_id = ""   # Hermes session id; provenance for memory_decision
         self._turn_started = 0  # epoch when the current user prompt arrived (started_at)
         self._spool_lock = threading.Lock()
-        self._prefetch_lock = threading.Lock()
-        self._prefetch_thread: Optional[threading.Thread] = None
-        # Circuit breaker. Touched from the gateway thread, the prefetch
-        # thread and the post-turn async thread, so all three accessors take
-        # one lock (PHASE9B step 9).
+        # Circuit breaker. Touched from the gateway thread and the post-turn
+        # async thread, so both accessors take one lock (PHASE9B step 9).
         import time as _time
         self._time = _time
         self._failures = 0
@@ -858,24 +854,6 @@ class RaggerMemoryProvider(MemoryProvider):
         self._socket_enable = cfg["socket_enable"]
         self._socket_path = cfg["socket_path"]
 
-    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
-        """Capture the live conversing model so sync_turn can record it.
-
-        Hermes switches models mid-session, so we refresh this each turn
-        rather than caching it at initialize(). The model name flows to
-        Ragger's /message capture, onto the messages of the turn it records
-        (the rows that say *who the user was talking to*). This hook must
-        NOT post the message itself: its `message` is a redacted recall
-        query derived from the user text, not the user's message, and it
-        receives no session id (X57 item 1).
-        """
-        self._turn_started = int(self._time.time() * 1000)
-        model = kwargs.get("model")
-        if model:
-            self._model = model
-        if message:
-            self._recent_user = (self._recent_user + [str(message)])[-4:]
-
     def system_prompt_block(self) -> str:
         # The full usage guidance, read at call time so an edit to the file
         # applies from the next session. Falls back to a short static block if
@@ -922,64 +900,10 @@ class RaggerMemoryProvider(MemoryProvider):
                                health.get("summarizer_engine"))
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        """Kick off a background search to warm the prefetch cache.
+        """No-op placeholder.
 
-        No-op when auto_recall is disabled (the Ragger `auto_recall`
-        setting = false) — turn capture (sync_turn /
-        post_turn_finalized) is unaffected by this flag.
-        """
-        if not self._auto_recall or self._breaker_open():
-            return
-
-        mode = self._auto_recall_mode if self._auto_recall_mode in _RECALL_MODES else _DEFAULT_RECALL_MODE
-        build_request, format_lines = _RECALL_MODES[mode]
-        path, payload = build_request(_recall_query(query, list(self._recent_user)),
-                                      self._auto_recall_min_similarity)
-
-        def _run():
-            # PHASE9B step 9: a 4xx is our own bad query, not a daemon outage —
-            # it must not trip the breaker, and this is a background warm-up,
-            # so log it and move on.
-            ok, got = self._classify(self._post_status(path, payload, timeout=4.0))
-            if not ok:
-                logger.debug("Ragger prefetch: %s", got)
-                return
-            lines = format_lines(got if isinstance(got, dict) else {})
-            if lines:
-                with self._prefetch_lock:
-                    self._prefetch_result = "\n".join(f"- {line}" for line in lines)
-
-        self._prefetch_thread = threading.Thread(
-            target=_run, daemon=True, name="ragger-prefetch",
-        )
-        self._prefetch_thread.start()
-
-    def prefetch(self, query: str, *, session_id: str = "") -> str:
-        """Return (and clear) the result of the last queue_prefetch call."""
-        if self._prefetch_thread and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=4.0)
-        with self._prefetch_lock:
-            result = self._prefetch_result
-            self._prefetch_result = ""
-        if not result:
-            return ""
-        return f"## Ragger Memory\n{result}"
-
-    def sync_turn(self, user_content: str, assistant_content: str, *,
-                  session_id: str = "",
-                  messages: Optional[List[Dict[str, Any]]] = None,
-                  turn_author: Optional[Dict[str, Any]] = None) -> None:
-        """NO-OP as of 0.17.1 — capture moved to the post_llm_call hook.
-
-        Kept as a method (signature intact) so Hermes's memory-provider
-        interface remains satisfied and `_provider_sync_accepts` still finds
-        the expected parameters. The PluginProvider class and this method
-        are removed entirely in 0.17.1 step 2b (Mini Hal). Until then this
-        method accepts calls and does nothing; the real commit path is
-        `_h_post_llm_call` in register().
-
-        `messages` and `turn_author` must stay in the signature so Hermes
-        forwards the full payload while the provider is still registered.
+        Recipe-based memory injection (0.17.1 step 6) will replace the
+        former prefetch pipeline; until then there is nothing to do here.
         """
         return None
 
@@ -1588,8 +1512,7 @@ class RaggerMemoryProvider(MemoryProvider):
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
     def shutdown(self) -> None:
-        if self._prefetch_thread and self._prefetch_thread.is_alive():
-            self._prefetch_thread.join(timeout=3.0)
+        return None
 
     def get_config_schema(self) -> list:
         return [
@@ -1608,25 +1531,32 @@ class RaggerMemoryProvider(MemoryProvider):
 
 
 def register(ctx) -> None:
-    """Register Ragger as a Hermes memory provider plugin.
+    """Register Ragger as a Hermes plugin (hook-only, 0.17.1 step 2b).
 
-    Capture surfaces (0.17.1 migration):
-      * ``sync_turn`` — Hermes memory-provider interface. Fires for completed
-        turns via Hermes's memory_manager; still the normal-path committer
-        for this release. Retire planned for 0.18.x.
-      * ``pre_llm_call`` + ``on_session_end`` — upstream hooks that replace
-        the old ``post_turn_finalized`` graft (deleted from install-hermes.sh).
-        ``pre_llm_call`` stashes the user message by ``turn_id``;
-        ``on_session_end(interrupted=True)`` salvages the stashed turn
-        through ``provider.post_turn_finalized`` so interrupted turns reach
-        Ragger without any Hermes-core patch.
+    As of 0.17.1 step 2b the plugin is NO LONGER a Hermes memory provider —
+    Ragger does not call ``ctx.register_memory_provider``. All capture runs
+    off upstream hooks:
+
+      * ``pre_llm_call`` — stashes the user message + arrival timestamp by
+        ``turn_id`` (model and session_id too). The stash is consumed below.
+      * ``post_llm_call`` — the normal-path committer. Pops the stash, sets
+        the provider's ``_model`` and ``_turn_started`` from it, then posts
+        the user + assistant messages through ``provider._post_messages``.
+      * ``on_session_end`` — salvage path for interrupted / failed turns
+        whose ``post_llm_call`` never fired; routes through
+        ``provider.post_turn_finalized``.
+      * ``post_compaction`` — manual-compaction session boundary (X71).
+      * ``post_tool_call`` — forward ``memory(action='add'|'replace')``
+        calls to Ragger's /store.
+
+    The ``RaggerMemoryProvider`` class is retained as a private helper that
+    owns the HTTP transport, spool, circuit breaker and tool-call dispatch.
     """
     provider = RaggerMemoryProvider()
-    ctx.register_memory_provider(provider)
 
     # Per-turn stash keyed by Hermes turn_id. Populated in pre_llm_call,
-    # consumed by on_session_end's salvage path. Thread-safe: two concurrent
-    # turns (different ids) can coexist.
+    # consumed by post_llm_call (normal path) and on_session_end (salvage
+    # path). Thread-safe: two concurrent turns (different ids) can coexist.
     _turn_stash: Dict[str, Dict[str, Any]] = {}
     _stash_lock = threading.Lock()
 
@@ -1657,11 +1587,17 @@ def register(ctx) -> None:
                         session_id: str = "", model: str = "",
                         platform: str = "", is_first_turn: bool = False,
                         **kwargs) -> None:
-        """Stash the turn's user text so an interrupted on_session_end can salvage it.
+        """Stash the turn's user text + arrival timestamp.
+
+        ``started_ms`` replaces what ``on_turn_start`` used to set on the
+        provider: the user message's created_ms (recorded in
+        ``_post_messages``) is the pre_llm_call arrival time, so a replay
+        from the spool keeps the original order. ``post_llm_call`` reads
+        it off the stash and writes it back to ``provider._turn_started``
+        before posting.
 
         Returns None (no injection in this release — recipe-based soft-/new
-        ships in a later 0.17.1 step). The normal commit path is still
-        ``sync_turn``; the stash only serves the salvage path below.
+        ships in a later 0.17.1 step).
         """
         if not turn_id:
             return
@@ -1671,6 +1607,7 @@ def register(ctx) -> None:
                 "session_id": session_id or "",
                 "model": model or "",
                 "platform": platform or "",
+                "started_ms": int(provider._time.time() * 1000),
             }
 
     ctx.register_hook("pre_llm_call", _h_pre_llm_call)
@@ -1678,23 +1615,30 @@ def register(ctx) -> None:
     def _h_post_llm_call(user_message: str = "", assistant_response: str = "",
                          conversation_history: Optional[List[Dict[str, Any]]] = None,
                          turn_id: str = "", session_id: str = "",
-                         **kwargs) -> None:
-        """Commit a completed turn to Ragger (replaces sync_turn's normal path).
+                         model: str = "", **kwargs) -> None:
+        """Commit a completed turn to Ragger (normal-path committer, 0.17.1 step 2b).
 
         Pulls the full assistant text from conversation_history (not just the
         last block — a turn that speaks, calls tools, then speaks again
         reached Ragger with the earlier blocks missing when only the final
         response was captured), then posts user + assistant through
-        provider._post_messages. Mirrors what sync_turn used to do with
-        _assistant_text_for_turn.
+        provider._post_messages.
 
-        The stash from pre_llm_call is popped here so on_session_end does
-        not try to salvage this turn a second time.
+        Writes the stash's ``started_ms`` back onto ``provider._turn_started``
+        and the hook kwarg ``model`` onto ``provider._model`` before posting,
+        so ``_post_messages`` can tag the user message with its pre_llm_call
+        arrival time and both messages with the live model. This replaces the
+        bookkeeping ``on_turn_start`` used to do when the plugin was still a
+        memory provider.
         """
         if not turn_id:
             return
         with _stash_lock:
-            _turn_stash.pop(turn_id, None)
+            stash = _turn_stash.pop(turn_id, None)
+        if model:
+            provider._model = model
+        if stash and stash.get("started_ms"):
+            provider._turn_started = int(stash["started_ms"])
         assistant_text = provider._assistant_text_for_turn(
             conversation_history, assistant_response or "")
         provider._post_messages(user_message or "", assistant_text,
@@ -1705,13 +1649,12 @@ def register(ctx) -> None:
     def _h_on_session_end(turn_id: str = "", interrupted: bool = False,
                           failed: bool = False, turn_exit_reason: str = "",
                           **kwargs) -> None:
-        """Salvage an interrupted turn whose completed-path sync_turn never fired.
+        """Salvage an interrupted turn whose post_llm_call never fired.
 
-        Replaces the post_turn_finalized graft (install-hermes.sh patch of
-        Hermes core). ``on_session_end`` fires per-turn and carries the
-        lifecycle verdict (completed/failed/interrupted). We act only on
-        interrupted or failed turns — the completed path commits through
-        ``sync_turn`` and this hook pops+discards the stash.
+        ``on_session_end`` fires per-turn and carries the lifecycle verdict
+        (completed/failed/interrupted). We act only on interrupted or failed
+        turns — the completed path commits through ``post_llm_call`` and this
+        hook pops+discards the stash.
         """
         if not turn_id:
             return
@@ -1720,7 +1663,7 @@ def register(ctx) -> None:
         if stash is None:
             return
         if not (interrupted or failed):
-            # Completed turn — sync_turn already committed it. Nothing to do.
+            # Completed turn — post_llm_call already committed it.
             return
         # Salvage: route through the existing post_turn_finalized method so
         # the fire-and-forget POST and retry/spool logic are reused.

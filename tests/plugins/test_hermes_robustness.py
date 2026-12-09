@@ -317,14 +317,6 @@ check("SECRET" not in got, "no form of thinking may be captured, got %r" % got)
 check(got == "Both, yes.\n\nAdded as compaction_full.",
       "both visible responses must survive intact, got %r" % got)
 
-# The signature must keep `messages`: Hermes only forwards the transcript to
-# providers whose sync_turn accepts it, so losing the parameter silently
-# reintroduces the truncation bug.
-import inspect
-_params = inspect.signature(plugin.RaggerMemoryProvider.sync_turn).parameters
-check("messages" in _params, "sync_turn must accept `messages` or Hermes drops it")
-check("turn_author" in _params, "sync_turn must match the base signature")
-
 # 10. A finished background fan-out arrives as a USER-role message, with
 # anything the user typed while it ran concatenated after it. Seen live on
 # turn 4456: 73,426 characters of machinery with the real prompt at 99.7%,

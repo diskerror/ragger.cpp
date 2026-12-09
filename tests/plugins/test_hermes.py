@@ -10,9 +10,8 @@ The plugin is imported with HOME pointed at a temp dir holding a fake
 daemon). The live HOME and the live daemon are never touched.
 
 Checks (X57):
-  * on_turn_start posts nothing;
-  * sync_turn posts exactly two /message POSTs — user then assistant, same
-    session_guid, created_ms non-decreasing — and never /turn;
+  * post_llm_call posts exactly two /message POSTs — user then assistant,
+    same session_guid, created_ms non-decreasing — and never /turn;
   * empty user text -> no user POST;
   * two provider instances interleaving sync_turn -> each POST carries its
     own instance's session id;
@@ -164,9 +163,6 @@ class FakeCtx:
         self.hooks = {}
         self.provider = None
 
-    def register_memory_provider(self, provider):
-        self.provider = provider
-
     def register_hook(self, name, cb):
         self.hooks.setdefault(name, []).append(cb)
 
@@ -177,7 +173,22 @@ def point_at_fake(p, fake_port):
 
 def make_ctx(fake):
     ctx = FakeCtx()
-    plugin.register(ctx)
+    # 0.17.1 step 2b: register() no longer calls ctx.register_memory_provider,
+    # so capture the provider by intercepting its constructor. Hooks close over
+    # the one instance; the test needs the same object to point at the fake.
+    captured = {}
+    real_init = plugin.RaggerMemoryProvider.__init__
+
+    def _capture(self, *a, **kw):
+        real_init(self, *a, **kw)
+        captured.setdefault("p", self)
+
+    plugin.RaggerMemoryProvider.__init__ = _capture
+    try:
+        plugin.register(ctx)
+    finally:
+        plugin.RaggerMemoryProvider.__init__ = real_init
+    ctx.provider = captured["p"]
     point_at_fake(ctx.provider, fake.port)
     return ctx
 
@@ -187,13 +198,12 @@ def drive_turn(ctx, user, assistant, *, session_id="",
                conversation_history=None, model="test-model"):
     """Fire pre_llm_call + post_llm_call as Hermes would for one completed turn.
 
-    Also calls on_turn_start on the provider so _model and _turn_started are
-    set — the provider's _post_messages reads both. Returns the turn_id so
-    tests that care can drive a matching on_session_end.
+    The provider's _model and _turn_started are set inside _h_post_llm_call
+    (from the hook kwargs + stash); the test does not touch them directly.
+    Returns the turn_id so tests that care can drive a matching on_session_end.
     """
     _turn_counter[0] += 1
     turn_id = f"t-{_turn_counter[0]:04d}"
-    ctx.provider.on_turn_start(_turn_counter[0], user, model=model)
     for cb in ctx.hooks.get("pre_llm_call", []):
         cb(user_message=user, turn_id=turn_id, session_id=session_id,
            model=model, platform="test", is_first_turn=(_turn_counter[0] == 1))
@@ -206,10 +216,8 @@ def drive_turn(ctx, user, assistant, *, session_id="",
 try:
     ctx = make_ctx(fake)
     p = ctx.provider
-    # --- 1. initialize + on_turn_start: zero POSTs ------------------------
+    # --- 1. initialize: zero POSTs ---------------------------------------
     check(len(posts(LOG)) == 0, "initialize must not POST capture")
-    p.on_turn_start(1, "hello", model="test-model")
-    check(len(posts(LOG)) == 0, "on_turn_start must post nothing (X57 item 1)")
 
     # --- 2. post_llm_call: exactly two /message POSTs, user then assistant ----
     drive_turn(ctx, "hello", "hi there", session_id="sess-A")
@@ -223,16 +231,16 @@ try:
     check(user["session_guid"] == asst["session_guid"] == "sess-A",
           "both messages carry the same session_guid")
     check(user["agent"] == "hermes" and asst["agent"] == "hermes", "agent=hermes")
-    check(user.get("model") == "test-model", "model from on_turn_start flows through")
+    check(user.get("model") == "test-model", "model from post_llm_call flows through")
     check(isinstance(user["created_ms"], int) and isinstance(asst["created_ms"], int)
           and user["created_ms"] <= asst["created_ms"],
           f"created_ms must be non-decreasing ints: {user['created_ms']}, {asst['created_ms']}")
     check(user["created_ms"] == p._turn_started,
-          "user created_ms is the on_turn_start arrival time (ms)")
+          "user created_ms is the pre_llm_call arrival time (ms) carried via the stash")
     check(all(path != "/turn" for path, _ in got), "no /turn on the live path")
 
     # --- 2b. X73: memory_note / memory_decision carry the active model ------
-    # p._model was set to "test-model" by on_turn_start above.
+    # p._model was set to "test-model" by _h_post_llm_call above.
     n = len(posts(LOG))
     p.handle_tool_call("memory_note", {"text": "x73 note"})
     new = posts(LOG, n)
