@@ -15,7 +15,7 @@ installer for each host. Every host installer is idempotent, takes
 
 | Host | Installer | Captured (per message) | Manual-compaction boundary | Known gaps | Tested |
 |------|-----------|------------------------|----------------------------|------------|--------|
-| Hermes | `scripts/install-hermes.sh` | user + assistant via `sync_turn` | `pre_command` on `/compress` | — | live host (legacy turn path); per-message path stub-tested |
+| Hermes | `scripts/install-hermes.sh` | user + assistant via `post_llm_call` hook | `post_compaction` hook | — | live host; hook-based capture + injection recipes |
 | OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end`, deduped by message id | none (no manual/auto signal in the compaction event) | — | stub-tested only |
 | Claude Code | `scripts/install-claude-code.sh` | user `UserPromptSubmit` + assistant `Stop` | `PreCompact` matcher `manual` | — | live host (legacy turn path); per-message path stub-tested |
 | Gemini CLI | `scripts/install-gemini-cli.sh` | user `BeforeAgent` + assistant `AfterAgent` | `PreCompress` matcher `manual` | — | stub-tested only (new) |
@@ -235,44 +235,35 @@ pick the rule up automatically. See
 [`agent-memory-instructions.md`](agent-memory-instructions.md) for
 the full text.
 
-## Wiring Hermes (which setting wins)
+## Wiring Hermes
 
-Hermes decides whether to route memory through Ragger via a single
-key: `memory.provider` in `~/.hermes/config.yaml`. Set it to `ragger`
-and the Ragger plugin takes over capture/recall; leave it blank and
-Hermes uses its built-in flat-file memory.
+Install is one command: `scripts/install-hermes.sh`. The installer
+copies `hermes-plugin/` to `~/.hermes/plugins/ragger/` and heals any
+stale Ragger edits a prior version might have left in
+`hermes-agent/turn_context.py` (0.17.1 and later no longer patch Hermes
+core at all). On next Hermes start the plugin's `register()` wires
+itself to Hermes's hook surface.
 
-Three things can touch that key, and they don't layer — **the file is
-the single source of truth.** Whoever writes `config.yaml` last wins:
+**The `memory.provider` config key is no longer used.** Before 0.17.1
+the plugin registered as a Hermes memory provider and required
+`memory.provider: ragger` in `~/.hermes/config.yaml`; since 0.17.1 all
+capture, recall and compaction interactions flow through hooks only, so
+the plugin is active whenever it is installed and the daemon is
+reachable. See [Hermes integration](hermes.md) for the hook list and
+flow diagrams.
 
-1. **`scripts/install-hermes.sh`** — the installer. On run it ensures
-   `memory.provider: ragger` exists: it rewrites an existing line,
-   inserts the key if the `memory:` block lacks it, or appends a whole
-   `memory:` block if absent. Idempotent — safe to re-run. This is the
-   recommended way to wire a fresh install.
-2. **`hermes config set memory.provider ragger`** — the CLI. Edits the
-   same file directly. Use this for a one-off flip without re-running
-   the installer.
-3. **Hand-editing `config.yaml`** — also valid; just match the
-   2-space indent under `memory:`.
-
-There is no precedence logic and no separate runtime override — Hermes
-reads the value from the file at startup. If Ragger ever seems
-unwired, check the live value:
+Check it is installed and healthy:
 
 ```bash
-grep -A1 '^memory:' ~/.hermes/config.yaml   # expect "provider: ragger"
+ls ~/.hermes/plugins/ragger/   # expect __init__.py, plugin.yaml
+ragger status                  # expect the daemon reachable
 ```
-
-A `hermes` core update can clobber the plugin's model-name capture
-(it patches `turn_context.py` to forward `model=` into
-`on_turn_start`); re-run `install-hermes.sh` after upgrading Hermes to
-restore it. Upstream PR #43208 fixes this permanently once merged.
 
 ## Related
 
 - [HTTP API](http-api.md) — `/turn`, `/session/<id>?recipe=`, auth
 - [Configuration](configuration.md) — Turn capture, recipes, summarizer
+- [Hermes integration](hermes.md) — plugin architecture, hooks, recipes
 - [OpenClaw](openclaw.md) — Plugin install for OpenClaw
 - [Agent memory instructions](agent-memory-instructions.md) — The
   guidance Ragger ships to agents
