@@ -1620,9 +1620,27 @@ class RaggerMemoryProvider(MemoryProvider):
 
 
 def register(ctx) -> None:
-    """Register Ragger as a Hermes memory provider plugin."""
+    """Register Ragger as a Hermes memory provider plugin.
+
+    Capture surfaces (0.17.1 migration):
+      * ``sync_turn`` — Hermes memory-provider interface. Fires for completed
+        turns via Hermes's memory_manager; still the normal-path committer
+        for this release. Retire planned for 0.18.x.
+      * ``pre_llm_call`` + ``on_session_end`` — upstream hooks that replace
+        the old ``post_turn_finalized`` graft (deleted from install-hermes.sh).
+        ``pre_llm_call`` stashes the user message by ``turn_id``;
+        ``on_session_end(interrupted=True)`` salvages the stashed turn
+        through ``provider.post_turn_finalized`` so interrupted turns reach
+        Ragger without any Hermes-core patch.
+    """
     provider = RaggerMemoryProvider()
     ctx.register_memory_provider(provider)
+
+    # Per-turn stash keyed by Hermes turn_id. Populated in pre_llm_call,
+    # consumed by on_session_end's salvage path. Thread-safe: two concurrent
+    # turns (different ids) can coexist.
+    _turn_stash: Dict[str, Dict[str, Any]] = {}
+    _stash_lock = threading.Lock()
 
     # NOTE: register_hook(name, callback) is the real API. The decorator form
     # `@ctx.hook(...)` does not exist; it raised AttributeError on every load,
@@ -1647,24 +1665,59 @@ def register(ctx) -> None:
 
     ctx.register_hook("post_tool_call", _forward_memory_to_ragger)
 
-    def _capture_interrupted_turn(turn_data: Optional[dict] = None, **kwargs) -> None:
-        """Capture turns that Hermes skips on interrupt (e.g. user /stop).
+    def _h_pre_llm_call(user_message: str = "", turn_id: str = "",
+                        session_id: str = "", model: str = "",
+                        platform: str = "", is_first_turn: bool = False,
+                        **kwargs) -> None:
+        """Stash the turn's user text so an interrupted on_session_end can salvage it.
 
-        Completed turns are already synced via sync_turn() (the normal
-        MemoryProvider path). Hermes fires this hook for EVERY turn,
-        including interrupted ones, but deliberately skips the sync_turn
-        path when interrupted=True (run_agent issue #15218). To avoid
-        double-posting completed turns to /turn, we act ONLY on the
-        interrupted case here — the gap that was dropping turns.
+        Returns None (no injection in this release — recipe-based soft-/new
+        ships in a later 0.17.1 step). The normal commit path is still
+        ``sync_turn``; the stash only serves the salvage path below.
         """
-        if not turn_data or not turn_data.get("interrupted"):
+        if not turn_id:
             return
-        provider.post_turn_finalized(turn_data)
+        with _stash_lock:
+            _turn_stash[turn_id] = {
+                "user_message": user_message or "",
+                "session_id": session_id or "",
+                "model": model or "",
+                "platform": platform or "",
+            }
 
-    # Not an upstream Hermes hook (hermes-agent#108808): it only fires once
-    # scripts/install-hermes.sh has patched Hermes core. Hermes warns about the
-    # unknown name at registration but still stores and dispatches the callback.
-    ctx.register_hook("post_turn_finalized", _capture_interrupted_turn)
+    ctx.register_hook("pre_llm_call", _h_pre_llm_call)
+
+    def _h_on_session_end(turn_id: str = "", interrupted: bool = False,
+                          failed: bool = False, turn_exit_reason: str = "",
+                          **kwargs) -> None:
+        """Salvage an interrupted turn whose completed-path sync_turn never fired.
+
+        Replaces the post_turn_finalized graft (install-hermes.sh patch of
+        Hermes core). ``on_session_end`` fires per-turn and carries the
+        lifecycle verdict (completed/failed/interrupted). We act only on
+        interrupted or failed turns — the completed path commits through
+        ``sync_turn`` and this hook pops+discards the stash.
+        """
+        if not turn_id:
+            return
+        with _stash_lock:
+            stash = _turn_stash.pop(turn_id, None)
+        if stash is None:
+            return
+        if not (interrupted or failed):
+            # Completed turn — sync_turn already committed it. Nothing to do.
+            return
+        # Salvage: route through the existing post_turn_finalized method so
+        # the fire-and-forget POST and retry/spool logic are reused.
+        provider.post_turn_finalized(turn_data={
+            "user": stash["user_message"],
+            "assistant": "",  # no assistant text on interrupt
+            "model": stash["model"],
+            "session_id": stash["session_id"],
+            "interrupted": True,
+        })
+
+    ctx.register_hook("on_session_end", _h_on_session_end)
 
     def _boundary_on_compaction(session_id: str = "", old_session_id: str = "",
                                 reason: str = "", **hook_kwargs) -> None:
