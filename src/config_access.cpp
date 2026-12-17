@@ -242,6 +242,9 @@ nlohmann::json config_entry_json(const lang::ConfigMeta& m,
         }
         j["options"] = opts;
     }
+    if (!m.depends_on.empty()) {
+        j["depends_on"] = std::string(m.depends_on);
+    }
     return j;
 }
 
