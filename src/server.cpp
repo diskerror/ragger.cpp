@@ -8,6 +8,7 @@
 #include "message_archive.h"
 #include "mcp.h"
 #include "agent_api.h"
+#include "openai_shim.h"
 #include "user_store.h"
 #include "sqlite/backend.h"
 #include "lang.h"
@@ -893,6 +894,25 @@ struct Server::Impl {
         svr.Post("/turn",               guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_turn(u, req, res); }));
         svr.Post("/message",            guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_message(u, req, res); }));
         svr.Get(R"(/session/([^/]+))",  guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_session(u, req, res); }));
+        // Phase B: OpenAI-compatible compaction endpoint (see openai_shim.h).
+        // GET /v1/models lists the recipes as models; POST /v1/chat/completions
+        // wraps agent_build_context() as a chat-completion payload. guarded()
+        // maps a thrown std::invalid_argument (missing session id / unknown
+        // recipe) to 400; the shim's status (200 / 503-when-disabled) is set
+        // from ShimResponse::status.
+        svr.Get("/v1/models", guarded([this](const UserInfo&, const httplib::Request&,
+                                             httplib::Response& res) {
+            respond_json(res, openai_models_json());
+            Diskerror::Logger::debug("GET /v1/models 200");
+        }));
+        svr.Post("/v1/chat/completions", guarded([this](const UserInfo&, const httplib::Request& req,
+                                                        httplib::Response& res) {
+            auto body = json::parse(req.body);
+            auto shim = openai_chat_completion(memory, body,
+                                               req.get_header_value("X-Ragger-Session-Id"));
+            respond_json(res, shim.body, shim.status);
+            Diskerror::Logger::debug(std::format("POST /v1/chat/completions {}", shim.status));
+        }));
         // X55: the boundary verb. `[^/]*` (not `+`) so /session//boundary
         // reaches the handler and 400s there instead of 404-ing.
         svr.Post(R"(/session/([^/]*)/boundary)", guarded([this](const UserInfo& u, const httplib::Request& req, httplib::Response& res) { handle_session_boundary(u, req, res); }));

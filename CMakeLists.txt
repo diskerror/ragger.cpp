@@ -288,6 +288,7 @@ add_library(ragger_core STATIC
     src/sqlite/status.cpp
     src/agent_parse.cpp
     src/agent_api.cpp
+    src/openai_shim.cpp
     src/sqlite/maintenance.cpp
     src/user_store.cpp
     src/import.cpp
