@@ -59,6 +59,11 @@ struct ConfigMeta {
                                     // keys are env-var names, not values);
                                     // the mechanism is kept for a future
                                     // credential entry.
+    std::string_view depends_on = ""; // Dashboard-only: parent BOOL key whose
+                                      // false value should grey out this row.
+                                      // Empty = no dependency. The CLI and
+                                      // backend ignore this field; it is a
+                                      // UI hint only.
 };
 
 // Defined in include/ragger/lang/en.h (kConfigSchema[]).
