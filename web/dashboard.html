@@ -971,8 +971,12 @@ function renderRow(entry) {
   entry.__reset = reset;
   updateResetVisibility(entry);
 
+  // Reset slot sits to the LEFT of the field so every row's INPUT right edge
+  // aligns at the same X regardless of whether the reset is visible or even
+  // present. Always appended (locked rows keep it hidden via
+  // updateResetVisibility) so the slot reserves its width consistently.
+  line.appendChild(reset);
   line.appendChild(field);
-  if (entry.edit !== "locked") line.appendChild(reset);
   control.appendChild(line);
 
   // edit-class tag / note
