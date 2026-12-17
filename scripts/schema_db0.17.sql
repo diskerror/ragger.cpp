@@ -259,7 +259,7 @@ CREATE TABLE episodes (
                 session_id  INTEGER REFERENCES sessions(session_id) ON DELETE SET NULL,
                 model_id    INTEGER REFERENCES models(model_id),
                 span_start  INTEGER NOT NULL,
-                span_end    INTEGER NOT NULL,
+                span_end    INTEGER,
                 modified_on INTEGER NOT NULL DEFAULT (unixepoch()),
                 locked      INTEGER NOT NULL DEFAULT 0,
                 unigram_count INTEGER NOT NULL DEFAULT 0,
@@ -276,6 +276,42 @@ CREATE INDEX idx_episodes_embedding_version ON episodes(embedding_version);
 
 CREATE UNIQUE INDEX idx_episodes_session_span_uniq
             ON episodes(session_id, span_start);
+
+-- Overlap guards: an open episode (span_end IS NULL) must be unique per
+-- session, and once closed, span_start is immutable and span_end may only
+-- grow. INSERT and UPDATE both reject overlapping spans in the same session.
+CREATE TRIGGER episodes_guard_insert
+        BEFORE INSERT ON episodes
+        BEGIN
+            SELECT CASE
+                WHEN NEW.span_end IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM episodes
+                             WHERE session_id = NEW.session_id
+                               AND episode_id != NEW.episode_id
+                               AND span_start <= NEW.span_end
+                               AND (span_end IS NULL OR span_end >= NEW.span_start))
+                THEN RAISE(ABORT, 'episodes: insert would overlap another episode in this session')
+            END;
+        END;
+
+CREATE TRIGGER episodes_guard_update
+        BEFORE UPDATE OF span_start, span_end ON episodes
+        BEGIN
+            SELECT CASE
+                WHEN NEW.span_start != OLD.span_start
+                    THEN RAISE(ABORT, 'episodes: span_start is immutable')
+                WHEN OLD.span_end IS NOT NULL
+                 AND (NEW.span_end IS NULL OR NEW.span_end < OLD.span_end)
+                    THEN RAISE(ABORT, 'episodes: span_end on a closed row may only grow')
+                WHEN NEW.span_end IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM episodes
+                             WHERE session_id = NEW.session_id
+                               AND episode_id != NEW.episode_id
+                               AND span_start <= NEW.span_end
+                               AND (span_end IS NULL OR span_end >= NEW.span_start))
+                    THEN RAISE(ABORT, 'episodes: update would overlap another episode in this session')
+            END;
+        END;
 
 -- X44: message staging area for the message workspace / turn assembly.
 -- created_at/received_at are epoch MILLISECONDS (a contract, not a type).
