@@ -675,23 +675,6 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
      "false", "",
      "Enable the build_context entry point (GET /session/<id>) to assemble a session's turns into a context payload. Only meaningful when capture_turns is also true.",
      false, "capture_turns"},
-    {"override_compaction", "server", "Use Ragger Compaction", CfgType::Boolean, CfgEdit::Live,
-     "false", "",
-     "Hint to agent-framework plugins: when true, user-triggered and "
-     "threshold-triggered compaction route through build_context "
-     "(trigger=compaction_manual / compaction_auto) instead of the host's "
-     "own compressor. The Ragger daemon ignores this flag; plugins read it "
-     "from /config. Requires Build Context.",
-     false, "build_context"},
-
-    {"auto_compact", "server", "Auto Compact on Cache Expiry", CfgType::Boolean, CfgEdit::Live,
-     "false", "",
-     "Hint to agent-framework plugins: when true, fire build_context "
-     "(trigger=compaction_auto) when the prompt cache expires — a free "
-     "moment to compact since the next turn re-pays full input anyway. "
-     "The Ragger daemon ignores this flag; plugins read it from /config. "
-     "Requires Build Context.",
-     false, "build_context"},
     {"auto_recall", "server", "Auto Recall", CfgType::Boolean, CfgEdit::Live,
      "true", "",
      "Hint served to agent-framework plugins: when true, they may prefetch memories and inject a memory-context block into prompts. The daemon does no injection itself. Independent of Capture Turns."},

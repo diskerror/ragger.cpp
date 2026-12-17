@@ -205,18 +205,6 @@ struct Config {
     // capture_turns is also true — there's nothing to build from otherwise.
     // Agent-driven search/store tools are unaffected by either flag.
     bool build_context = false;
-    // override_compaction (hint to plugins): when true, the host's native
-    // compaction (user-triggered OR token-threshold triggered) should route
-    // through build_context (trigger=compaction_manual / compaction_auto)
-    // instead of the host's own compressor. Daemon ignores it; plugins read
-    // it from /config. Only meaningful when build_context is also true.
-    bool override_compaction = false;
-    // auto_compact (hint to plugins): when true, hosts may fire
-    // build_context(trigger=compaction_auto) when their prompt cache expires
-    // — a free moment because the next turn re-pays full input tokens
-    // anyway. Daemon ignores it; plugins read it from /config. Only
-    // meaningful when build_context is also true.
-    bool auto_compact = false;
     // auto_recall (recall/injection side): when true, agent-framework plugins
     // may prefetch memories and inject a <memory-context> block into prompts.
     // Purely a hint served to plugins via GET /config — the daemon itself does

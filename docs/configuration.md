@@ -63,22 +63,6 @@ The tables below cover every key currently recognized by the parser.
 | `default_recipe` | `natural_fading` | Recipe used when the caller doesn't name one. See [Recipes](#recipes) below. Also undocumented in the shipped template for the same reason as `build_context`; both keys are still parsed. |
 | `auto_recall_min_similarity` | `0.30` | Minimum vector similarity (raw cosine, 0-1) for a memory to be injected by auto-recall. Per embedder: calibrated for the current embedding model, re-measure after changing it. `0` injects the top results regardless. Served to plugins via `GET /config`; the daemon does no injection itself. |
 
-Two Server-tab toggles are hints to agent-framework plugins; the daemon
-parses and serves them via `GET /config` but ignores them itself.
-`override_compaction` ("Use Ragger Compaction"): when true, the host's
-native compaction — user-triggered or token-threshold-triggered — should
-route through `build_context` (`trigger=compaction_manual` /
-`compaction_auto`) instead of the host's own compressor. `auto_compact`
-("Auto Compact on Cache Expiry"): when true, hosts may fire
-`build_context(trigger=compaction_auto)` when their prompt cache expires
-— a free moment, since the next turn re-pays full input tokens anyway.
-Both are only meaningful when `build_context` is also true. In the
-dashboard, a config entry can declare a `depends_on` parent boolean key:
-when the parent's value is false the child row is greyed out and
-disabled, with a "Requires <parent>" tooltip. Applied to Build Context
-(parent: Capture Turns) and to the two compaction-hint toggles (parent:
-Build Context).
-
 Both listeners can run at the same time. If `socket_enable` is false and
 `bind` is empty, the daemon falls back to `bind = 127.0.0.1` so there's
 always at least one listener.
