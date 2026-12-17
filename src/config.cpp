@@ -595,6 +595,8 @@ int reload_config() {
     RELOAD(max_turn_failures);
     RELOAD(capture_turns);
     RELOAD(build_context);
+    RELOAD(override_compaction);
+    RELOAD(auto_compact);
     RELOAD(auto_recall);
     RELOAD(auto_recall_mode);
     RELOAD(auto_recall_min_similarity);
