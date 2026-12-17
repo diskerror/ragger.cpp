@@ -12,6 +12,13 @@
 - Docs: added the agent-integration index — a per-host table (installer, what is captured per message, manual-compaction boundary support, known gaps, tested status), a not-supported list (Claude Desktop, ZeroClaw, grip-ai) with the reason per host, and a deferred list (Nanobot, NanoClaw, IronClaw). States that tool calls and reasoning are never captured and that the old `/turn` path remains for imports; marks every new integration stub-tested only, not run against a live host. `install-bin.sh` now prints closing hints for Claude Code, Gemini CLI, OpenCode and Codex CLI.
 - Removed the Claude Desktop integration. Claude Desktop (the chat app) has no hooks, so Ragger cannot capture its conversations and no integration is shipped; `scripts/install-claude-desktop.sh` is gone. The Claude Code desktop app uses the Claude Code integration.
 
+### Added
+- Server tab: "Use Ragger Compaction" and "Auto Compact on Cache Expiry"
+  hint toggles for agent-framework plugins (daemon ignores; plugins honour).
+- ConfigMeta.depends_on: dashboard greys child rows when their parent bool
+  is false. Applied to Build Context (parent: Capture Turns) and the two
+  new toggles (parent: Build Context).
+
 ## v0.17.0.6
 - `import-conversations` now folds a stray **fragment** into the turn it belongs to. The host merges two consecutive user messages into one turn; the export lists them separately, so the second matched no stored `user_text` and was inserted as a new turn carrying a byte-identical copy of the reply. When the user side finds no match, the importer now looks for a stored turn with the same assistant text (exact, 80 characters or more, inside the time window) and splices the fragment into it. Measured over the full archive: 83 fragments fold, 66 of which would have been pure duplicates; inserts drop from 807 to 717.
 - Fix: the tool-output stripper never fired on a fenced block. The gateway renders a command inside ```` ```shell ```` *before* the status line, so the first line is a fence rather than the pictograph the scanner looked for, and the whole preamble was imported as if the user had typed it. A fence is now consumed together with the status lines that follow it; an unclosed fence is left alone rather than swallowing the rest of the message.
