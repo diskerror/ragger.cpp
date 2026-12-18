@@ -13,6 +13,8 @@
 #include "agent_api.h"
 #include "recipe.h"
 
+#include <ctime>
+#include <random>
 #include <stdexcept>
 
 namespace ragger {
@@ -26,6 +28,61 @@ nlohmann::json openai_models_json() {
     add(builtin_compaction_recipe());
     return nlohmann::json{{"object", "list"}, {"data", data}};
 }
+
+namespace {
+
+/// "ragger-<uuid>" response id. The project has no uuid helper; a random
+/// hex string in uuid shape is all the OpenAI contract asks of `id`.
+std::string new_completion_id() {
+    static thread_local std::mt19937 rng{std::random_device{}()};
+    static const char* kHex = "0123456789abcdef";
+    std::uniform_int_distribution<int> nibble(0, 15);
+    std::string s = "ragger-";
+    for (int i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23)
+            s += '-';
+        else
+            s += kHex[nibble(rng)];
+    }
+    return s;
+}
+
+/// ctx["chunks"] rendered as Markdown, oldest first (the array order): one
+/// `## <kind>` heading per RUN of same-kind chunks (not one per chunk),
+/// each chunk's text under it, and its timestamp as a trailing italic line
+/// when non-empty. An empty chunks array yields an empty string.
+std::string render_chunks(const nlohmann::json& chunks) {
+    std::string md;
+    std::string run;
+    bool have_run = false;
+    for (const auto& c : chunks) {
+        const std::string kind = c.value("kind", std::string());
+        if (!have_run || kind != run) {
+            if (!md.empty()) md += "\n";
+            md += "## " + kind + "\n\n";
+            run = kind;
+            have_run = true;
+        }
+        md += c.value("text", std::string());
+        const std::string ts = c.value("timestamp", std::string());
+        if (!ts.empty()) md += "\n\n*" + ts + "*";
+        md += "\n\n";
+    }
+    while (!md.empty() && md.back() == '\n') md.pop_back();
+    return md;
+}
+
+/// Count of chunks[].kind -> {"raw_turn": 2, ...}; {} for no chunks.
+nlohmann::json count_chunk_kinds(const nlohmann::json& chunks) {
+    nlohmann::json counts = nlohmann::json::object();
+    for (const auto& c : chunks) {
+        const std::string kind = c.value("kind", std::string());
+        counts[kind] = counts.value(kind, 0) + 1;
+    }
+    return counts;
+}
+
+} // namespace
 
 ShimResponse openai_chat_completion(RaggerMemory& mem, const nlohmann::json& body,
                                     const std::string& header_session_id) {
@@ -57,21 +114,62 @@ ShimResponse openai_chat_completion(RaggerMemory& mem, const nlohmann::json& bod
     if (body.contains("model") && body["model"].is_string())
         recipe = body["model"].get<std::string>();
 
-    // Validation runs through the shared verb body: an unknown recipe throws
-    // there -> 400 via guarded(). The result is unused until CX3 renders the
-    // OpenAI envelope from it; the placeholder body below stands in for now.
-    agent_build_context(mem, {{"session_id", session_id},
-                              {"trigger", "compaction_auto"},
-                              {"recipe", recipe}});
+    // --- CX3: the shared verb body ---
+    // Exactly three keys; keep_first/keep_last/budget are optional and
+    // unused here. An unknown recipe throws std::invalid_argument — let it
+    // propagate; guarded() makes it a 400.
+    const auto ctx = agent_build_context(mem, {{"session_id", session_id},
+                                               {"trigger", "compaction_auto"},
+                                               {"recipe", recipe}});
 
-    // CX1 placeholder envelope (CX3 replaces it with the rendered response).
-    nlohmann::json out = {
-        {"id", "ragger-placeholder"},
+    // --- CX3: disabled path ---
+    // [server] build_context (or capture_turns) is off: nothing else in the
+    // result is meaningful. 503 is deliberate — OpenAI-client hosts treat it
+    // as "upstream temporarily unavailable" and fall back to their chain.
+    if (ctx.value("status", std::string()) == "disabled") {
+        nlohmann::json err{
+            {"error", {{"code", "context_disabled"},
+                       {"message", "Ragger's build_context is disabled; enable "
+                                   "Build Context (and Capture Turns) on the Server tab."}}}};
+        return ShimResponse{std::move(err), 503, 0};
+    }
+
+    // --- CX3: the OpenAI envelope (protocol contract) ---
+    const auto& chunks = ctx["chunks"];
+    const std::string content = render_chunks(chunks);
+    // No inference ran, so prompt_tokens is 0 and the completion estimate is
+    // a plain chars/4 of the rendered content (approx_tokens in memory.cpp
+    // is file-local; this endpoint's usage is informational only).
+    const long est = static_cast<long>(content.size() / 4);
+
+    nlohmann::json ragger_meta{{"session_id", ctx["session_id"]},
+                               {"recipe", ctx["recipe"]},
+                               {"chunk_kinds", count_chunk_kinds(chunks)}};
+    // Pass the planner's fallback signals straight through from ctx (present
+    // on compaction triggers, which is all this endpoint ever sends).
+    for (const char* k : {"trigger", "dropped_episodes", "truncated"})
+        if (ctx.contains(k)) ragger_meta[k] = ctx[k];
+
+    nlohmann::json out{
+        {"id", new_completion_id()},
         {"object", "chat.completion"},
-        {"created", 0},
-        {"model", ""},
-        {"choices", nlohmann::json::array()},
+        {"created", static_cast<long long>(std::time(nullptr))},
+        // The recipe ACTUALLY used, from ctx — not the request's `model`
+        // field: they differ whenever the request sent an empty one.
+        {"model", ctx["recipe"]},
+        {"choices", nlohmann::json::array({{
+            {"index", 0},
+            {"message", {{"role", "assistant"}, {"content", content}}},
+            {"finish_reason", "stop"},
+        }})},
+        {"usage", {{"prompt_tokens", 0},
+                   {"completion_tokens", est},
+                   {"total_tokens", est}}},
+        {"ragger", std::move(ragger_meta)},
     };
+    // An empty chunks array is legal (new session, or a recipe that emitted
+    // nothing): 200 with empty content and chunk_kinds {} — the session
+    // simply has nothing yet, so never 404.
     return ShimResponse{std::move(out), 200, 0};
 }
 
