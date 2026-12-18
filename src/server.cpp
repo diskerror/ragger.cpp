@@ -910,6 +910,9 @@ struct Server::Impl {
             auto body = json::parse(req.body);
             auto shim = openai_chat_completion(memory, body,
                                                req.get_header_value("X-Ragger-Session-Id"));
+            // CX4: the verb's wall-clock time, so hosts and dashboards can
+            // watch the sub-100ms budget without reading server logs.
+            res.set_header("X-Ragger-Elapsed-Ms", std::to_string(shim.elapsed_ms));
             respond_json(res, shim.body, shim.status);
             Diskerror::Logger::debug(std::format("POST /v1/chat/completions {}", shim.status));
         }));

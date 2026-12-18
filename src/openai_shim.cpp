@@ -6,14 +6,18 @@
  * CX2: openai_chat_completion resolves the session id (`user` field /
  * X-Ragger-Session-Id header) and the recipe (`model` field), and validates
  * through agent_build_context(). CX3 renders the full OpenAI response from
- * the result (plus the 503-when-disabled path).
+ * the result (plus the 503-when-disabled path). CX4 times the verb call into
+ * ShimResponse::elapsed_ms and logs a WARNING above the 100ms budget.
  */
 #include "openai_shim.h"
 
 #include "agent_api.h"
 #include "recipe.h"
+#include "Logger.h"
 
+#include <chrono>
 #include <ctime>
+#include <format>
 #include <random>
 #include <stdexcept>
 
@@ -118,9 +122,26 @@ ShimResponse openai_chat_completion(RaggerMemory& mem, const nlohmann::json& bod
     // Exactly three keys; keep_first/keep_last/budget are optional and
     // unused here. An unknown recipe throws std::invalid_argument — let it
     // propagate; guarded() makes it a 400.
+    //
+    // --- CX4: wall-clock budget ---
+    // The endpoint's whole value is a sub-100ms DB lookup, so time the verb
+    // call. Over budget is the canary for recipe over-fetch or index drift:
+    // log WARNING with the session id, elapsed ms and chunk count, but never
+    // fail the request — a slow answer still beats an error for the host.
+    const auto t0 = std::chrono::steady_clock::now();
     const auto ctx = agent_build_context(mem, {{"session_id", session_id},
                                                {"trigger", "compaction_auto"},
                                                {"recipe", recipe}});
+    const long elapsed_ms = static_cast<long>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    if (elapsed_ms > 100) {
+        const size_t n_chunks =
+            (ctx.contains("chunks") && ctx["chunks"].is_array()) ? ctx["chunks"].size() : 0;
+        Diskerror::Logger::warn(std::format(
+            "openai_shim: build_context took {}ms for session '{}' (budget 100ms, {} chunks)",
+            elapsed_ms, session_id, n_chunks));
+    }
 
     // --- CX3: disabled path ---
     // [server] build_context (or capture_turns) is off: nothing else in the
@@ -131,7 +152,7 @@ ShimResponse openai_chat_completion(RaggerMemory& mem, const nlohmann::json& bod
             {"error", {{"code", "context_disabled"},
                        {"message", "Ragger's build_context is disabled; enable "
                                    "Build Context (and Capture Turns) on the Server tab."}}}};
-        return ShimResponse{std::move(err), 503, 0};
+        return ShimResponse{std::move(err), 503, elapsed_ms};
     }
 
     // --- CX3: the OpenAI envelope (protocol contract) ---
@@ -170,7 +191,7 @@ ShimResponse openai_chat_completion(RaggerMemory& mem, const nlohmann::json& bod
     // An empty chunks array is legal (new session, or a recipe that emitted
     // nothing): 200 with empty content and chunk_kinds {} — the session
     // simply has nothing yet, so never 404.
-    return ShimResponse{std::move(out), 200, 0};
+    return ShimResponse{std::move(out), 200, elapsed_ms};
 }
 
 } // namespace ragger
