@@ -157,3 +157,10 @@ add_test(NAME test_budget COMMAND test_budget)
 add_executable(test_coverage test_coverage.cpp)
 target_link_libraries(test_coverage PRIVATE ragger_core)
 add_test(NAME test_coverage COMMAND test_coverage)
+
+# CX5: the OpenAI-compatible compaction shim (openai_shim.h) — model list,
+# session/recipe resolution, the OpenAI envelope, empty/disabled/stream
+# paths. In-process against a scratch DB (test_env.h); no daemon, no port.
+add_executable(test_openai_shim test_openai_shim.cpp)
+target_link_libraries(test_openai_shim PRIVATE ragger_core)
+add_test(NAME test_openai_shim COMMAND test_openai_shim)
