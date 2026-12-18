@@ -67,7 +67,17 @@ fi
 
 if [ "$DO_CLEAN" = "1" ]; then
     echo "[+] Clean build"
-    rm -rf "$BUILD_DIR"
+    # Finder recreates .DS_Store in a browsed folder the instant it empties,
+    # which races rm -rf's rmdir ("rm: build/_deps: Directory not empty").
+    # Retry; the race resolves once Finder stops touching the dir.
+    for attempt in 1 2 3; do
+        rm -rf "$BUILD_DIR" 2>/dev/null && break
+        if [ "$attempt" = 3 ]; then
+            echo -e "${RED}[!] Could not remove $BUILD_DIR/ — Finder keeps recreating .DS_Store there. Close the folder in Finder and retry.${NC}" >&2
+            exit 1
+        fi
+        sleep 1
+    done
 fi
 
 mkdir -p "$BUILD_DIR"
