@@ -262,6 +262,60 @@ recipes are fully intact) but no longer documented in the shipped
 `default-settings.txt` template — set them by hand if you want the
 feature; the default remains off (`build_context = false`).
 
+## OpenAI-compatible compaction endpoint
+
+Ragger can stand in for the "LLM" behind any OpenAI-client host's
+compaction path (Hermes, OpenClaw, Claude Code). Two routes, both
+behind the same bearer token as the rest of the HTTP API:
+
+- `POST /v1/chat/completions` — returns the session's `build_context`
+  bands wrapped as a chat-completion payload. **No LLM inference runs
+  here**; the whole value is a sub-100 ms DB lookup. The `messages`
+  array is deliberately ignored (a normal host sends the full
+  conversation for an LLM to summarise — nothing here summarises, so
+  parsing it would be pure cost), as are `temperature`, `tools`,
+  `response_format` and the other OpenAI params. `"stream": true` gets
+  the same non-streaming payload; there is no generation to stream.
+- `GET /v1/models` — lists the available recipes as models, for the
+  startup probe many OpenAI clients make.
+
+**Session resolution**, in order:
+
+1. The `user` field in the request body (the standard OpenAI field).
+2. The `X-Ragger-Session-Id` header (for clients that don't populate
+   `user`).
+3. Neither present → HTTP 400.
+
+**Recipe selection** via the `model` field: any Ragger recipe name; an
+unknown name is a 400. Missing or empty resolves to the compaction
+ladder (a cached recipe named `compaction`, else the built-in one) —
+*not* `default_recipe`, which is the per-turn inject ladder. This is
+how the host picks the band mix: one knob, in the host's own config.
+
+The response is a standard chat completion whose
+`choices[0].message.content` is the chunks rendered as Markdown (oldest
+first), plus a `ragger` object carrying `session_id`, `recipe`,
+`trigger`, `chunk_kinds`, `dropped_episodes` and `truncated`. Every
+response also carries an `X-Ragger-Elapsed-Ms` header so hosts can
+watch the latency budget without parsing the body.
+
+**503 when disabled.** If `[server] build_context` (or
+`capture_turns`) is off, the endpoint answers HTTP 503 with
+`{"error": {"code": "context_disabled", ...}}`. 503 is deliberate:
+OpenAI-client hosts treat it as "upstream temporarily unavailable" and
+fall back to their configured fallback chain, rather than treating it
+as a permanent client error.
+
+Hermes-side config (`~/.hermes/config.yaml`):
+
+```yaml
+compression:
+  provider: ragger
+  model: compaction              # any Ragger recipe name
+  base_url: http://127.0.0.1:8432/v1
+  api_key: <contents of ~/.ragger/token>
+```
+
 ## Ceilings for sub-users
 
 When the daemon serves additional users over HTTP (each with their own

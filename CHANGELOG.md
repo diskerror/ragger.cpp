@@ -18,6 +18,14 @@
 - ConfigMeta.depends_on: dashboard greys child rows when their parent bool
   is false. Applied to Build Context (parent: Capture Turns) and the two
   new toggles (parent: Build Context).
+- OpenAI-compatible compaction endpoint. `POST /v1/chat/completions` and
+  `GET /v1/models` let any OpenAI-client host (Hermes, OpenClaw, Claude
+  Code) point its compaction model at Ragger. Ragger returns
+  `build_context` bands as the response — no LLM inference runs here.
+  Session comes from the `user` field or the `X-Ragger-Session-Id`
+  header; the `model` field names the recipe; the `messages` payload is
+  deliberately ignored. Returns 503 when Build Context is disabled so
+  hosts fall back cleanly.
 
 ### Changed
 - Reverted the Server-tab `override_compaction` and `auto_compact`
