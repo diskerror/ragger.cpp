@@ -37,6 +37,8 @@ interface RaggerConfig {
   transport?: "http" | "mcp" | "auto";
   /** OC3: set false to skip api.registerMemoryCapability (native provider opt-out; default true). */
   registerMemoryCapability?: boolean;
+  /** OC5: set false to skip the pre-compaction memory flush plan (default true). */
+  memoryFlush?: boolean;
   /** OC2c: max messages read from an ended transcript on the session_end repair path (default 50). */
   endedTranscriptMaxMessages?: number;
   /** OC2c: max bytes read from an ended transcript on the session_end repair path (default 262144). */
@@ -1071,6 +1073,37 @@ const raggerPlugin = {
     // better message and saves a round trip.
     const MAX_STORE_BYTES = 64 * 1024;
 
+    // OC5: pre-compaction memory flush (tools arm). Only the selected memory
+    // slot owner may supply a tools-arm plan — a non-owner's plan is skipped
+    // by the host with a warning naming that plugin (memory-and-context.md:102);
+    // Ragger holds plugins.slots.memory, so this resolver is the owner's.
+    // Host-enforced plan constraints: persistence and lookup names must not
+    // overlap, and every name must be a tool THIS plugin registered (a
+    // same-named tool from another plugin is excluded). The tools arm sets no
+    // relativePath and requires no writable workspace.
+    const FLUSH_PERSISTENCE_TOOL_NAMES = ["memory_note", "memory_decision", "memory_store"];
+    const FLUSH_LOOKUP_TOOL_NAMES = ["memory_search", "document_search"];
+    // Completion rule stated in the prompt (memory-and-context.md:142): a
+    // tools-arm flush succeeds only when at least one declared persistence
+    // tool completes without error, or the final output is the silent token
+    // NO_REPLY.
+    const FLUSH_PROMPT =
+      "This session is about to be compacted: older turns will be replaced by a summary. " +
+      "Review the conversation and save only durable information — facts, decisions and " +
+      "corrections worth keeping after the session ends — that is not already stored. " +
+      "Call ONE persistence tool (memory_note, memory_decision or memory_store) exactly " +
+      "once with all items batched into that single call; do not make several small calls. " +
+      "Use the lookup tools (memory_search, document_search) only to check what is already " +
+      "stored — never to write. If there is nothing durable worth saving, reply with " +
+      "exactly NO_REPLY. This flush counts as successful only if at least one persistence " +
+      "tool call completes without error, or your final output is exactly NO_REPLY.";
+    const FLUSH_SYSTEM_PROMPT =
+      "You are a memory-maintenance pass running before context compaction, persisting " +
+      "durable context to Ragger. Batch every durable item into one call to a single " +
+      "persistence tool (memory_note, memory_decision or memory_store). Do not restate the " +
+      "conversation; save only facts, decisions and corrections not already stored. " +
+      "Output exactly NO_REPLY when there is nothing worth saving.";
+
     // The provider-neutral runtime behind registerMemoryCapability. One lease
     // per open(); every method goes through the shared transport. Reference
     // format: the daemon's own typed handle "<layer>:<rowid>" (what
@@ -1274,7 +1307,32 @@ const raggerPlugin = {
       };
     }
 
+    // OC5: the tools-arm flush plan, gated by the memoryFlush config flag
+    // (OC1 manifest; default true). MemoryProviderFlushPlanResolver is
+    // synchronous, so daemon reachability is judged on the transport we
+    // already hold — it is set only after a successful handshake at service
+    // start. A daemon that died after connect cannot be probed here without
+    // blocking; the flush's own tool calls then fail and the host records a
+    // failed flush, which is the designed outcome for that race.
+    function makeProviderFlushPlanResolver() {
+      return (_params: Record<string, unknown>) => {
+        // Skip the flush (null) when capture is off or the daemon is
+        // unreachable — a flush that cannot persist is wasted inference.
+        if (!autoCapture) return null;
+        if (!transport) return null;
+        return {
+          prompt: FLUSH_PROMPT,
+          systemPrompt: FLUSH_SYSTEM_PROMPT,
+          persistenceToolNames: FLUSH_PERSISTENCE_TOOL_NAMES,
+          lookupToolNames: FLUSH_LOOKUP_TOOL_NAMES,
+          // No relativePath (tools arm) and no timing overrides: the host
+          // fills omitted timing fields from its resolved timing.
+        };
+      };
+    }
+
     const capabilityFlagOn = cfg.registerMemoryCapability !== false;
+    const memoryFlushOn = cfg.memoryFlush !== false;
     const registerMemoryCapabilityFn = (
       api as unknown as { registerMemoryCapability?: (capability: object) => void }
     ).registerMemoryCapability;
@@ -1286,10 +1344,14 @@ const raggerPlugin = {
       api.logger.info("ragger: registerMemoryCapability config is off, memory capability not registered");
     } else {
       try {
-        registerMemoryCapabilityFn.call(api, {
+        const capabilityFields: Record<string, unknown> = {
           providerRuntime: makeMemoryProviderRuntime(),
           recallToolNames: RECALL_TOOL_NAMES,
-        });
+        };
+        if (memoryFlushOn) {
+          capabilityFields.providerFlushPlanResolver = makeProviderFlushPlanResolver();
+        }
+        registerMemoryCapabilityFn.call(api, capabilityFields);
         memoryCapabilityRegistered = true;
         api.logger.info("ragger: memory capability registered (provider runtime)");
       } catch (err) {

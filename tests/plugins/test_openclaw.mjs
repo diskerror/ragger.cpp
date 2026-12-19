@@ -733,6 +733,89 @@ try {
     (!emptyRes || emptyRes.prependContext === undefined) && canned.searchCalls === searchBefore,
     JSON.stringify({ res: emptyRes, newSearch: canned.searchCalls - searchBefore }));
 
+  // ===== OC5: pre-compaction memory flush (tools arm) =====
+
+  // The capability carries providerFlushPlanResolver (memoryFlush default on).
+  check("oc5_flush_resolver_present_by_default",
+    typeof capability?.providerFlushPlanResolver === "function",
+    JSON.stringify(Object.keys(capability ?? {})));
+
+  if (typeof capability?.providerFlushPlanResolver === "function") {
+    const plan = capability.providerFlushPlanResolver({});
+    // Tools arm: non-empty persistence, read-only lookup, zero overlap.
+    const overlap = (plan?.persistenceToolNames ?? [])
+      .filter((n) => (plan?.lookupToolNames ?? []).includes(n));
+    check("oc5_plan_arms_nonempty_no_overlap",
+      Array.isArray(plan?.persistenceToolNames) && plan.persistenceToolNames.length > 0 &&
+      JSON.stringify([...plan.persistenceToolNames].sort()) ===
+        JSON.stringify(["memory_decision", "memory_note", "memory_store"]) &&
+      JSON.stringify([...(plan?.lookupToolNames ?? [])].sort()) ===
+        JSON.stringify(["document_search", "memory_search"]) &&
+      overlap.length === 0,
+      JSON.stringify(plan && { p: plan.persistenceToolNames, l: plan.lookupToolNames }));
+
+    // Every declared name is a tool this plugin registers, per OC1 contracts.
+    const manifest = JSON.parse(
+      readFileSync(path.join(REPO, "openclaw-plugin", "openclaw.plugin.json"), "utf-8"));
+    const declared = new Set(manifest?.contracts?.tools ?? []);
+    const names = [...(plan?.persistenceToolNames ?? []), ...(plan?.lookupToolNames ?? [])];
+    check("oc5_plan_names_in_contracts_tools",
+      names.length > 0 && names.every((n) => declared.has(n)),
+      JSON.stringify({ names, missing: names.filter((n) => !declared.has(n)) }));
+
+    // The tools arm sets no relativePath (and no writable workspace is needed).
+    check("oc5_plan_tools_arm_no_relativePath",
+      !!plan && plan.relativePath === undefined,
+      JSON.stringify(plan && Object.keys(plan)));
+
+    // The prompt asks for durable items, one batched persistence call, and
+    // states the completion rule incl. the silent token NO_REPLY
+    // (memory-and-context.md:142).
+    check("oc5_prompt_batched_call_and_NO_REPLY",
+      typeof plan?.prompt === "string" && plan.prompt.length > 0 &&
+      plan.prompt.includes("NO_REPLY") && /once/i.test(plan.prompt) &&
+      typeof plan?.systemPrompt === "string" && plan.systemPrompt.length > 0,
+      JSON.stringify(plan?.prompt));
+  }
+
+  // memoryFlush:false -> capability registered WITHOUT the resolver.
+  let flushOffCap = null;
+  plugin.register({
+    pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http", memoryFlush: false },
+    logger: { info() {}, warn() {}, error() {} },
+    registerTool() {},
+    registerService() {},
+    on() {},
+    registerMemoryCapability(cap) { flushOffCap = cap; },
+  });
+  check("oc5_memoryFlush_false_skips_resolver",
+    !!flushOffCap?.providerRuntime && flushOffCap.providerFlushPlanResolver === undefined,
+    JSON.stringify(Object.keys(flushOffCap ?? {})));
+
+  // Capture off (autoCapture:false) with the daemon reachable -> null: a flush
+  // that cannot persist is wasted inference.
+  let captureOffCap = null, captureOffSvc = null;
+  plugin.register({
+    pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http", autoCapture: false },
+    logger: { info() {}, warn() {}, error() {} },
+    registerTool() {},
+    registerService(svc) { captureOffSvc = svc; },
+    on() {},
+    registerMemoryCapability(cap) { captureOffCap = cap; },
+  });
+  await captureOffSvc.start();
+  check("oc5_capture_off_resolver_returns_null",
+    typeof captureOffCap?.providerFlushPlanResolver === "function" &&
+    captureOffCap.providerFlushPlanResolver({}) === null,
+    JSON.stringify(captureOffCap?.providerFlushPlanResolver?.({})));
+
+  // Daemon down: deadCapability's transport never initialized (deadPort was
+  // never served) -> the resolver returns null.
+  check("oc5_daemon_down_resolver_returns_null",
+    typeof deadCapability?.providerFlushPlanResolver === "function" &&
+    deadCapability.providerFlushPlanResolver({}) === null,
+    JSON.stringify(deadCapability?.providerFlushPlanResolver?.({})));
+
   cannedServer.close();
 
   // Failed daemon: restart the fake with --fail on the SAME port (the
