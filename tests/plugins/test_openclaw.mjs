@@ -898,8 +898,16 @@ try {
   const ccLlmOut = ccH.get("llm_output");
   check("oc8_llm_output_and_model_call_hooks_registered",
     typeof ccLlmOut === "function" &&
-    typeof ccH.get("model_call_started") === "function" &&
     typeof ccH.get("model_call_ended") === "function",
+    `hooks=[${[...ccH.keys()]}]`);
+  // model_call_started must NOT be observed: it fires before the request can
+  // fail, so refreshing on it would advance the clock for a request that then
+  // errored — OpenClaw's rule is that failed requests do not refresh it
+  // (concepts/session-pruning.md:70). model_call_ended already covers the
+  // embedded-provider path. Asserting non-registration is the real guarantee:
+  // a hook the plugin never registers can never be delivered by the host.
+  check("oc8_model_call_started_is_not_observed",
+    ccH.get("model_call_started") === undefined,
     `hooks=[${[...ccH.keys()]}]`);
   check("oc8_verdict_probe_present",
     typeof ccLlmOut?.coldCacheVerdict === "function" &&
@@ -953,6 +961,23 @@ try {
   });
   check("oc8_model_call_ended_completed_refreshes",
     ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt > ccBeforeMc);
+
+  // A whole FAILED round trip must leave the clock untouched. Before the fix
+  // this regressed: model_call_started was observed and refreshed
+  // unconditionally, so a request that started and then errored still
+  // advanced the clock. Both events of the failed call are delivered here —
+  // model_call_started only if the plugin actually registered it.
+  await sleep(10);
+  const ccBeforeFail = ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt;
+  const ccStarted = ccH.get("model_call_started");
+  if (ccStarted) await ccStarted({ runId: "oc8-r5", callId: "c3", sessionId: "oc8-s1" });
+  await ccH.get("model_call_ended")({
+    runId: "oc8-r5", callId: "c3", sessionId: "oc8-s1", provider: "anthropic",
+    model: "claude-x", durationMs: 4, outcome: "error",
+  });
+  check("oc8_failed_round_trip_does_not_refresh",
+    ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt === ccBeforeFail,
+    `${ccBeforeFail} -> ${ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt}`);
 
   // 8c: a session with no observations reports NOT cold (never cold by default).
   const vUnseen = ccLlmOut.coldCacheVerdict("oc8-never-seen");

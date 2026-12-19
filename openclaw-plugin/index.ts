@@ -715,10 +715,6 @@ const raggerPlugin = {
     // Map iteration order doubles as the LRU order: every touch re-inserts the
     // session at the end, so the first key is always least-recently-used (8d).
     const coldSessions = new Map<string, ColdCacheState>();
-    // Bookkeeping for the 8b tie-break ("model_call_* refresh only when no
-    // llm_output has been seen for that session more recently"). Kept out of
-    // the stored entry so the entry holds exactly the 8a fields.
-    const coldLastLlmOutputAt = new Map<string, number>();
 
     function coldTouch(sessionId: string, next: ColdCacheState): void {
       coldSessions.delete(sessionId);            // re-insert = move to MRU end
@@ -727,13 +723,11 @@ const raggerPlugin = {
         const lru = coldSessions.keys().next().value;
         if (lru === undefined) break;
         coldSessions.delete(lru);
-        coldLastLlmOutputAt.delete(lru);
       }
     }
 
     function coldDrop(sessionId: string): void {
       coldSessions.delete(sessionId);
-      coldLastLlmOutputAt.delete(sessionId);
     }
 
     /** 8c: the one coldness predicate. Two independent signals: `elapsed`
@@ -1123,24 +1117,36 @@ const raggerPlugin = {
         // signal is unknown, and a stale value from an earlier request is
         // deliberately not carried over. prompt/assistantTexts are never read.
         coldTouch(sessionId, next);
-        coldLastLlmOutputAt.set(sessionId, now);
       } catch (err) {
         api.logger.warn(`ragger: llm_output cache observer failed: ${String(err)}`);
       }
     }
 
-    function onModelCall(event: Record<string, unknown>, requireCompleted: boolean): void {
+    /** 8b secondary source. Only `model_call_ended` with `outcome:
+     *  "completed"` refreshes the clock. `model_call_started` is deliberately
+     *  NOT observed: it fires before the request can fail, so refreshing on it
+     *  would advance the clock for a request that then errored, violating
+     *  OpenClaw's rule that failed requests do not refresh it
+     *  (concepts/session-pruning.md:70). `model_call_ended` already covers the
+     *  embedded-provider path, so nothing is lost by ignoring the start event.
+     *
+     *  No tie-break against `llm_output` is needed: both families refresh to
+     *  the same request's wall-clock time, so whichever lands last writes an
+     *  equivalent value. (An earlier revision guarded with a stored
+     *  llm_output timestamp compared against `Date.now()` — a past instant can
+     *  never exceed the present, so the guard was unreachable.) */
+    function onModelCall(event: Record<string, unknown>): void {
       try {
         // sessionId is optional on these events; the clock is keyed on it, so
         // an event without one is skipped (sessionKey is NOT a substitute).
         const sessionId = typeof event?.sessionId === "string" ? event.sessionId : "";
         if (!sessionId) return;
         // OpenClaw's rule: failed requests do not refresh the clock.
-        if (requireCompleted && event.outcome !== "completed") return;
+        if (event.outcome !== "completed") return;
         const now = Date.now();
-        // 8b tie-break: llm_output wins — refresh only when no llm_output has
-        // been seen for this session more recently than this reading.
-        if ((coldLastLlmOutputAt.get(sessionId) ?? 0) > now) return;
+        // The last known usage is carried forward: these events have no usage
+        // of their own, and the `observed` signal describes the most recent
+        // request whose usage we actually saw.
         const prev = coldSessions.get(sessionId);
         coldTouch(sessionId, prev ? { ...prev, lastRequestAt: now } : { lastRequestAt: now });
       } catch (err) {
@@ -1149,8 +1155,7 @@ const raggerPlugin = {
     }
 
     api.on("llm_output", onLlmOutput);
-    api.on("model_call_started", (event: Record<string, unknown>) => onModelCall(event, false));
-    api.on("model_call_ended", (event: Record<string, unknown>) => onModelCall(event, true));
+    api.on("model_call_ended", onModelCall);
 
     // OC8 introspection for tests and the future context-engine consumer
     // (OC9-OC11): the host only ever calls the handler, so these extra
