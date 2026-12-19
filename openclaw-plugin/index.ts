@@ -35,6 +35,8 @@ interface RaggerConfig {
   mcpCommand?: string;
   /** Transport preference: "http" (default), "mcp", or "auto" (try HTTP, fall back to MCP) */
   transport?: "http" | "mcp" | "auto";
+  /** OC3: set false to skip api.registerMemoryCapability (native provider opt-out; default true). */
+  registerMemoryCapability?: boolean;
   /** OC2c: max messages read from an ended transcript on the session_end repair path (default 50). */
   endedTranscriptMaxMessages?: number;
   /** OC2c: max bytes read from an ended transcript on the session_end repair path (default 262144). */
@@ -1019,6 +1021,194 @@ const raggerPlugin = {
         api.logger.warn(`ragger: session_end failed: ${String(err)}`);
       }
     });
+
+    // ========================================================================
+    // OC3: Memory capability (provider runtime)
+    // ========================================================================
+    // api.registerMemoryCapability is the exclusive memory-plugin API on hosts
+    // >= 2026.12.15. Rule 5: feature-detect before calling — a 2026.5.20 host
+    // has no such function; log one info line and skip. A throw inside
+    // register() would block every other registration in this plugin. The
+    // config flag (OC1) lets an operator opt out of the native provider.
+    const MEMORY_PROVIDER_ID = "ragger";
+    // The host rejects text over 64 KiB on store; rejecting locally gives a
+    // better message and saves a round trip.
+    const MAX_STORE_BYTES = 64 * 1024;
+
+    // The provider-neutral runtime behind registerMemoryCapability. One lease
+    // per open(); every method goes through the shared transport. Reference
+    // format: the daemon's own typed handle "<layer>:<rowid>" (what
+    // memory_search returns and memory_get accepts), never a bare integer.
+    function makeMemoryProviderRuntime() {
+      return {
+        async open(params: {
+          agentId?: string;
+          context?: {
+            authority?: { kind?: string; audience?: { agentId?: string } };
+            assertCurrent?: () => void;
+          };
+        }): Promise<{ provider: unknown | null; error?: string }> {
+          const agentId = typeof params?.agentId === "string" ? params.agentId : "";
+          const context = params?.context;
+          if (!context || typeof context.assertCurrent !== "function")
+            return { provider: null, error: "memory caller context missing" };
+          const assertCurrent = () => context.assertCurrent!();
+          // Authority rules (memory-and-context.md:319), implemented literally:
+          // never reconstruct an audience from session keys or record ids, and
+          // reject an audience that names another agent.
+          const authority = context.authority;
+          const audience = authority?.kind === "session" ? authority.audience : undefined;
+          if (audience && typeof audience.agentId === "string" && agentId && audience.agentId !== agentId)
+            return { provider: null, error: "memory audience names another agent" };
+
+          let closed = false;
+          // Called immediately before every HTTP call, including after any
+          // awaited work of our own (there is none between these guards and
+          // the fetch, by construction).
+          const beforeIo = () => {
+            if (closed) throw new Error("ragger memory lease is closed");
+            assertCurrent();
+          };
+          const requireTransport = () => {
+            if (!transport) throw new Error("Ragger transport not initialized");
+            return transport;
+          };
+
+          return {
+            provider: {
+              capabilities: {
+                // NOT "sessions": declaring it would make Ragger responsible
+                // for authorizeSearchHits and per-session visibility policy,
+                // and without that hook the host withholds session hits anyway
+                // (memory-and-context.md:50). Transcript search stays in
+                // Ragger's own tools for now.
+                sources: ["memory"],
+                pagination: false,
+                candidates: [], // automatic recall is OC4
+                projectFilter: false,
+                store: true,
+              },
+              async search(request: Record<string, unknown>) {
+                beforeIo();
+                const t = requireTransport();
+                const body: Record<string, unknown> = { query: String(request?.query ?? "") };
+                if (typeof request?.maxResults === "number" && request.maxResults > 0)
+                  body.limit = Math.min(50, Math.floor(request.maxResults));
+                const data = (await t.call("memory_search", body)) as
+                  { results?: Array<Record<string, unknown>> } | null;
+                const minScore = typeof request?.minScore === "number" ? request.minScore : 0;
+                const hits: Array<Record<string, unknown>> = [];
+                for (const h of data?.results ?? []) {
+                  const score = typeof h?.score === "number" ? h.score : undefined;
+                  // Honor minScore before returning, even if the daemon already
+                  // applied a cutoff. A hit without a numeric score cannot be
+                  // shown to clear a positive bar, so it is dropped too.
+                  // `lexicalOnly` is a hint this provider ignores (allowed).
+                  if (minScore > 0 && (score === undefined || score < minScore)) continue;
+                  hits.push({
+                    reference: { providerId: MEMORY_PROVIDER_ID, id: String(h?.id ?? "") },
+                    excerpt: typeof h?.snippet === "string" ? h.snippet : "",
+                    ...(score !== undefined ? { score } : {}),
+                  });
+                }
+                return { hits };
+              },
+              async get(request: Record<string, unknown>) {
+                beforeIo();
+                const ref = request?.reference as { id?: unknown } | undefined;
+                const refId = typeof ref?.id === "string" ? ref.id : "";
+                if (!refId) return { status: "not_found" };
+                const t = requireTransport();
+                // A transport error or 4xx/5xx throws out of raggerFetch and
+                // propagates: a failure must never become an empty success.
+                const data = (await t.call("memory_get", { ids: [refId] })) as
+                  { results?: Array<Record<string, unknown>> } | null;
+                const items = Array.isArray(data?.results) ? data.results : [];
+                const item = items.find((it) => it?.id === refId) ?? items[0];
+                if (!item || item.error || typeof item.text !== "string")
+                  return { status: "not_found" };
+                return {
+                  status: "ok",
+                  reference: { providerId: MEMORY_PROVIDER_ID, id: refId },
+                  text: item.text,
+                };
+              },
+              async health() {
+                // Must answer every authenticated caller, including a lease
+                // opened with purpose "status": no audience is required here.
+                try {
+                  beforeIo();
+                  if (!transport) return { status: "unavailable", message: "no Ragger transport" };
+                  const h = (await transport.health()) as { degraded?: unknown } | null;
+                  if (h?.degraded === true)
+                    return { status: "degraded", message: "Ragger reports degraded embeddings" };
+                  return { status: "ready" };
+                } catch (err) {
+                  return { status: "unavailable", message: String(err) };
+                }
+              },
+              async store(request: Record<string, unknown>) {
+                if (closed) throw new Error("ragger memory lease is closed");
+                const text = typeof request?.text === "string" ? request.text : "";
+                // Local rejects first (the host rejects these too): empty text
+                // and text over 64 KiB never reach the wire.
+                if (!text.trim()) return { status: "rejected", reason: "text is empty" };
+                const bytes = new TextEncoder().encode(text).length;
+                if (bytes > MAX_STORE_BYTES)
+                  return {
+                    status: "rejected",
+                    reason: `text is ${bytes} bytes; the limit is ${MAX_STORE_BYTES} (64 KiB)`,
+                  };
+                beforeIo();
+                const t = requireTransport();
+                const meta: Record<string, unknown> = { collection: "memory", source: "openclaw-capability" };
+                if (typeof request?.title === "string" && request.title) meta.title = request.title;
+                if (Array.isArray(request?.tags)) meta.tags = request.tags;
+                if (typeof request?.origin === "string" && request.origin) meta.origin = request.origin;
+                try {
+                  const data = (await t.store(text, meta)) as { id?: unknown } | null;
+                  const rawId = String(data?.id ?? "");
+                  if (!rawId) return { status: "rejected", reason: "Ragger returned no id for the stored row" };
+                  // /store writes a knowledge row and answers a bare rowid;
+                  // the reference must round-trip through get, so qualify it.
+                  const refId = rawId.includes(":") ? rawId : `knowledge:${rawId}`;
+                  return { status: "stored", reference: { providerId: MEMORY_PROVIDER_ID, id: refId } };
+                } catch (err) {
+                  // MemoryStoreResult has no failure member: a daemon failure
+                  // surfaces as rejected with the reason, never as success.
+                  return { status: "rejected", reason: String(err) };
+                }
+              },
+              async close() {
+                // Release only this lease's state. The shared transport, MCP
+                // client and spawned server belong to the service and are
+                // never touched here. Idempotent: closing twice is a no-op.
+                closed = true;
+              },
+            },
+          };
+        },
+      };
+    }
+
+    const capabilityFlagOn = cfg.registerMemoryCapability !== false;
+    const registerMemoryCapabilityFn = (
+      api as unknown as { registerMemoryCapability?: (capability: object) => void }
+    ).registerMemoryCapability;
+    if (typeof registerMemoryCapabilityFn !== "function") {
+      api.logger.info(
+        "ragger: host has no registerMemoryCapability (pre-2026.12.15), memory capability not registered",
+      );
+    } else if (!capabilityFlagOn) {
+      api.logger.info("ragger: registerMemoryCapability config is off, memory capability not registered");
+    } else {
+      try {
+        registerMemoryCapabilityFn.call(api, { providerRuntime: makeMemoryProviderRuntime() });
+        api.logger.info("ragger: memory capability registered (provider runtime)");
+      } catch (err) {
+        api.logger.warn(`ragger: registerMemoryCapability failed: ${String(err)}`);
+      }
+    }
 
     // ========================================================================
     // Transport initialization helpers

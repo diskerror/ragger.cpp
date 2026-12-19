@@ -23,6 +23,7 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -429,6 +430,223 @@ try {
     await waitFor(logPath, (ps) => ps.filter((p) =>
       p.path === "/message" && p.body?.session_guid === "oc-repair").length === 2),
     JSON.stringify(readPosts(logPath).filter((p) => p.body?.session_guid === "oc-repair")));
+
+  // ===== OC3: memory capability (provider runtime) =====
+
+  // Old-host compatibility: the `api` stub used for every check above has NO
+  // registerMemoryCapability, and register() completed anyway — tools, hooks
+  // and the service all registered (rule 5: feature-detect, never throw).
+  check("oc3_old_host_without_capability_api_still_registers",
+    !("registerMemoryCapability" in api) &&
+    registeredTools.size >= 9 &&
+    handlers.has("before_prompt_build") && handlers.has("agent_end") &&
+    typeof registeredService?.start === "function",
+    `tools=${registeredTools.size} hooks=[${[...handlers.keys()]}]`);
+
+  // The provider-runtime section needs per-route canned responses (scored
+  // search hits, a degraded health body, a 500 on one get). fake_ragger.py
+  // answers every route with one payload and is shared by other plugin tests,
+  // so this section is served by a tiny in-test server instead.
+  const canned = { healthMode: "ok", storePosts: 0 };
+  const cannedServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const send = (status, obj) => {
+        const payload = JSON.stringify(obj);
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(payload);
+      };
+      const url = req.url || "";
+      if (url === "/health")
+        return send(200, canned.healthMode === "degraded"
+          ? { status: "ok", degraded: true, memories: 3 }
+          : { status: "ok", degraded: false, memories: 3 });
+      if (url === "/memory/search")
+        return send(200, { results: [
+          { id: "knowledge:1", layer: "knowledge", score: 0.91, snippet: "high scoring hit" },
+          { id: "knowledge:2", layer: "knowledge", score: 0.12, snippet: "low scoring hit" },
+        ] });
+      if (url === "/memory/get") {
+        const ids = (JSON.parse(body || "{}").ids) ?? [];
+        const ref = String(ids[0] ?? "");
+        if (ref === "boom:1") return send(500, { error: "boom" });
+        if (ref === "knowledge:1")
+          return send(200, { results: [{ id: "knowledge:1", layer: "knowledge", text: "full row text one" }] });
+        return send(200, { results: [{ id: ref, error: "not found" }] });
+      }
+      if (url === "/store") {
+        canned.storePosts += 1;
+        return send(200, { id: "77", status: "stored", kind: "note" });
+      }
+      return send(200, { message_id: 1 });
+    });
+  });
+  const capPort = await freePort();
+  await new Promise((resolve, reject) => {
+    cannedServer.once("error", reject);
+    cannedServer.listen(capPort, "127.0.0.1", resolve);
+  });
+
+  // A second plugin instance against a modern-host stub api that DOES expose
+  // registerMemoryCapability. The service must start so the provider shares
+  // the initialized transport.
+  let capability = null;
+  let capService = null;
+  const capApi = {
+    pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http" },
+    logger: { info() {}, warn() {}, error() {} },
+    registerTool() {},
+    registerService(svc) { capService = svc; },
+    on() {},
+    registerMemoryCapability(cap) { capability = cap; },
+  };
+  plugin.register(capApi);
+  check("oc3_capability_registered_on_modern_host",
+    !!capability?.providerRuntime && typeof capability.providerRuntime.open === "function",
+    JSON.stringify(Object.keys(capability ?? {})));
+
+  // The OC1 config flag lets an operator opt out of the native provider.
+  let capabilityOff = null;
+  plugin.register({
+    pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http", registerMemoryCapability: false },
+    logger: { info() {}, warn() {}, error() {} },
+    registerTool() {},
+    registerService() {},
+    on() {},
+    registerMemoryCapability(cap) { capabilityOff = cap; },
+  });
+  check("oc3_config_flag_off_skips_registration", capabilityOff === null);
+
+  await capService.start();
+  let assertCalls = 0;
+  const callerCtx = {
+    authority: {
+      kind: "session", sessionKey: "sk-oc3", sandboxed: false,
+      audience: { kind: "owner-private", agentId: "agent-oc3" },
+    },
+    assertCurrent() { assertCalls += 1; },
+  };
+  const opened = await capability.providerRuntime.open({ agentId: "agent-oc3", context: callerCtx });
+  const provider = opened?.provider;
+  check("oc3_open_returns_provider", !!provider, JSON.stringify(opened));
+
+  // capabilities: exactly the five declared fields, with the declared values.
+  const caps = provider?.capabilities ?? {};
+  check("oc3_capabilities_exact_fields",
+    JSON.stringify(Object.keys(caps).sort()) ===
+      JSON.stringify(["candidates", "pagination", "projectFilter", "sources", "store"]) &&
+    Array.isArray(caps.sources) && caps.sources.length === 1 && caps.sources[0] === "memory" &&
+    caps.pagination === false &&
+    Array.isArray(caps.candidates) && caps.candidates.length === 0 &&
+    caps.projectFilter === false && caps.store === true,
+    JSON.stringify(caps));
+
+  // search drops a hit below minScore and maps the survivor to
+  // {reference, excerpt, score}.
+  const page = await provider.search({ query: "q", minScore: 0.5 });
+  check("oc3_search_drops_hit_below_minScore",
+    page?.hits?.length === 1 &&
+    page.hits[0].reference?.providerId === "ragger" &&
+    page.hits[0].reference?.id === "knowledge:1" &&
+    page.hits[0].excerpt === "high scoring hit" &&
+    page.hits[0].score === 0.91,
+    JSON.stringify(page));
+  check("oc3_search_calls_assertCurrent", assertCalls > 0, `assertCalls=${assertCalls}`);
+
+  // get: full text on a known reference, not_found on an unknown one, and a
+  // 500 throws (never an empty success).
+  const got = await provider.get({ reference: { providerId: "ragger", id: "knowledge:1" } });
+  check("oc3_get_returns_full_text",
+    got?.status === "ok" && got.text === "full row text one" &&
+    got.reference?.id === "knowledge:1",
+    JSON.stringify(got));
+  const miss = await provider.get({ reference: { providerId: "ragger", id: "knowledge:404" } });
+  check("oc3_get_unknown_reference_not_found", miss?.status === "not_found", JSON.stringify(miss));
+  let getThrew = false;
+  try {
+    await provider.get({ reference: { providerId: "ragger", id: "boom:1" } });
+  } catch {
+    getThrew = true;
+  }
+  check("oc3_get_500_throws", getThrew);
+
+  // health maps all three states: ready, degraded (body flag), unavailable
+  // (daemon unreachable — a separate instance whose transport never came up).
+  const hReady = await provider.health();
+  check("oc3_health_ready", hReady?.status === "ready", JSON.stringify(hReady));
+  canned.healthMode = "degraded";
+  const hDeg = await provider.health();
+  check("oc3_health_degraded", hDeg?.status === "degraded", JSON.stringify(hDeg));
+  canned.healthMode = "ok";
+
+  // store: stored with a round-trippable "<layer>:<id>" reference; 70 KiB and
+  // empty text rejected locally without a POST.
+  const st = await provider.store({ text: "a durable fact", tags: ["oc3"] });
+  check("oc3_store_stored_with_typed_reference",
+    st?.status === "stored" && st.reference?.providerId === "ragger" &&
+    st.reference?.id === "knowledge:77",
+    JSON.stringify(st));
+  const storePostsBefore = canned.storePosts;
+  const big = await provider.store({ text: "x".repeat(70 * 1024) });
+  check("oc3_store_70KiB_rejected_without_post",
+    big?.status === "rejected" && typeof big.reason === "string" &&
+    canned.storePosts === storePostsBefore,
+    JSON.stringify({ status: big?.status, newPosts: canned.storePosts - storePostsBefore }));
+  const empty = await provider.store({ text: "   " });
+  check("oc3_store_empty_rejected_without_post",
+    empty?.status === "rejected" && canned.storePosts === storePostsBefore,
+    JSON.stringify(empty));
+
+  // An audience naming another agent is rejected at open.
+  const other = await capability.providerRuntime.open({
+    agentId: "agent-oc3",
+    context: {
+      authority: { kind: "session", sessionKey: "sk-x", sandboxed: false,
+                   audience: { kind: "owner-private", agentId: "someone-else" } },
+      assertCurrent() {},
+    },
+  });
+  check("oc3_audience_naming_other_agent_rejected",
+    !other.provider && typeof other.error === "string", JSON.stringify(other));
+
+  // close twice does not throw, and closing one lease must not stop the
+  // shared service: a fresh lease still searches through the same transport.
+  let closeThrew = false;
+  try {
+    await provider.close();
+    await provider.close();
+  } catch {
+    closeThrew = true;
+  }
+  check("oc3_close_twice_does_not_throw", !closeThrew);
+  const reopened = await capability.providerRuntime.open({ agentId: "agent-oc3", context: callerCtx });
+  const page2 = await reopened?.provider?.search({ query: "q" });
+  check("oc3_close_does_not_stop_shared_service", page2?.hits?.length === 2,
+    JSON.stringify(page2));
+
+  // health: unreachable daemon -> unavailable (transport never initialized).
+  const deadPort = await freePort();
+  let deadCapability = null;
+  let deadService = null;
+  plugin.register({
+    pluginConfig: { serverUrl: `http://127.0.0.1:${deadPort}`, transport: "http" },
+    logger: { info() {}, warn() {}, error() {} },
+    registerTool() {},
+    registerService(svc) { deadService = svc; },
+    on() {},
+    registerMemoryCapability(cap) { deadCapability = cap; },
+  });
+  await deadService.start();
+  const deadProvider = (await deadCapability.providerRuntime.open({
+    agentId: "agent-oc3",
+    context: { authority: { kind: "host", operation: "status" }, assertCurrent() {} },
+  })).provider;
+  const hDead = await deadProvider.health();
+  check("oc3_health_unavailable_when_unreachable", hDead?.status === "unavailable",
+    JSON.stringify(hDead));
+
+  cannedServer.close();
 
   // Failed daemon: restart the fake with --fail on the SAME port (the
   // transport is already connected); no exception escapes the handler.
