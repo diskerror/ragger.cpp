@@ -415,11 +415,6 @@ Commands:
                        --output <file>   write to file instead of stdout
   mcp                Start MCP server (JSON-RPC over stdin/stdout)
   recipe [name]      List/inspect build_context recipes (interactive picker)
-  useradd <name>     Create a user and issue a bearer token (printed once)
-  usermod <name>     Rotate an existing user's bearer token (printed once)
-  userdel <name>     Remove a user and revoke their token
-  passwd <name>      Set (or clear) a user's web-UI login password
-  add-self           Bootstrap ~/.ragger/token for the current user
   housekeeping       Trigger housekeeping on running daemon
                      (supports --dry-run)
   reload-cache       Make the running daemon re-read its search caches from the DB
@@ -452,6 +447,9 @@ Commands:
   embed               Embed text from stdin, write JSON array to stdout
   help               Show this help
   version            Show version
+
+Multi-user / bearer-token administration is not listed here and is not a
+supported configuration; see docs/deployment.md if you need it.
 Options:
 )";
 

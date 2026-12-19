@@ -22,6 +22,17 @@ the only override is a hidden `--ragger-base <path>` CLI flag
 
 ## Multi-user: One Install, Many Clients
 
+> **Status (2026-12-19): not a supported configuration.** Ragger targets a
+> single desktop user. The mechanism below is implemented and unit-tested
+> (`tests/test_auth.cpp`), but multi-user operation has never been exercised
+> in practice — real deployments carry exactly one user — so treat it as
+> working code without field experience rather than a supported feature.
+> The user-management verbs are deliberately absent from `ragger help`;
+> they still run. To share reference material with other people, hand them
+> preprocessed Markdown and let each person run `ragger import-docs`;
+> `document_sources` records which file each document came from. That path
+> is supported and in daily use.
+
 Ragger serves additional users over HTTP with bearer tokens. There's
 still only one install and one database — the "daemon owner" runs
 `ragger` under their own account, and other humans / agents connect
@@ -37,8 +48,27 @@ to that daemon with tokens. They don't need OS accounts on the host.
                     └──────────────────────────┘
 ```
 
-Isolation between sub-users is enforced at the API layer, not at the
-filesystem layer.
+**There is no data isolation between users.** Authentication identifies
+*who is calling*; it does not scope *what they can read*. No data table
+carries an owner column (`turns`, `turn_summaries`, `episodes`,
+`knowledge`, `documents`, `sessions` — none), and the read handlers
+accept the authenticated user and ignore it (`handle_memory_search`,
+`handle_memory_get`, `handle_memory_timeline`, `handle_memory_update`,
+`handle_memory_review`, `handle_memory_documents`, `handle_decision` all
+take `const UserInfo& /*user*/`). Any valid bearer token therefore reads
+the entire database, including the owner's private conversation history
+and decisions — not just shared reference documents.
+
+Issue a token only to someone you would hand the whole database to.
+Adding real isolation means an owner column plus filtering on every read
+path *before* ranking, which is a schema change and is not implemented.
+
+Requests from `127.0.0.1` / `::1` are treated as pre-authenticated and
+need no token; a token is required only from elsewhere. If you expose
+the daemon beyond loopback, set up TLS first — native HTTPS is
+supported via `[server] cert` / `key`, see [TLS setup](tls-setup.md) —
+because bearer tokens travel in the `Authorization` header on every
+request.
 
 ## Install
 
@@ -112,14 +142,23 @@ stdout and stderr at this same file.
 
 ## Adding Sub-Users
 
-User management is split across three standard verbs:
+**These verbs are intentionally not listed by `ragger help`** — see the
+status note under [Multi-user](#multi-user-one-install-many-clients).
+They are fully functional; this page is their documentation.
+
+User management is split across four standard verbs, plus a bootstrap:
 
 ```bash
 ragger useradd <name>     # create user + mint bearer token (printed once)
 ragger usermod <name>     # rotate an existing user's token (printed once)
 ragger userdel <name>     # remove user and revoke their token
 ragger passwd  <name>     # set (or clear) a user's password credential
+ragger add-self           # bootstrap ~/.ragger/token for the current user
 ```
+
+A single-user desktop install needs none of these: loopback is
+pre-authenticated. `add-self` is the one you may want on its own, to give
+yourself a token for reaching your daemon from another machine.
 
 Remote (non-loopback) requests authenticate with the user's bearer token;
 loopback and the unix socket are auto-authenticated as the local user.
