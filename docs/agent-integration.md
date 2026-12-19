@@ -16,7 +16,7 @@ installer for each host. Every host installer is idempotent, takes
 | Host | Installer | Captured (per message) | Manual-compaction boundary | Known gaps | Tested |
 |------|-----------|------------------------|----------------------------|------------|--------|
 | Hermes | `scripts/install-hermes.sh` | user + assistant via `post_llm_call` hook | `post_compaction` hook | — | live host; hook-based capture + injection recipes |
-| OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end`, deduped by message id | none (no manual/auto signal in the compaction event) | — | stub-tested only |
+| OpenClaw | `scripts/install-openclaw.sh` | user + assistant via `agent_end`, deduped by message id | none (no manual/auto signal in the compaction event) | native memory capability needs host >= 2026.12.15; older hosts load the plugin tools+hooks only | stub-tested only |
 | Claude Code | `scripts/install-claude-code.sh` | user `UserPromptSubmit` + assistant `Stop` | `PreCompact` matcher `manual` | — | live host (legacy turn path); per-message path stub-tested |
 | Gemini CLI | `scripts/install-gemini-cli.sh` | user `BeforeAgent` + assistant `AfterAgent` | `PreCompress` matcher `manual` | — | stub-tested only (new) |
 | OpenCode | `scripts/install-opencode.sh` | user `prompt` + assistant `experimental.idle`, deduped by a per-session cursor | `session.compaction.started` with reason `manual` | `experimental.idle` does not run after an interrupted/failed turn; that text is captured at the next idle | stub-tested only (new) |

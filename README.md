@@ -232,13 +232,16 @@ macOS (arm64 and x86_64) and Linux (x86_64 and aarch64) are supported. Windows n
 | [TLS setup](docs/tls-setup.md)                                 | HTTPS via reverse proxy or native cert/key                     |
 | [Agent integration](docs/agent-integration.md)                 | MCP and agent hooks                                            |
 | [Agent memory instructions](docs/agent-memory-instructions.md) | Guidance served to agents over MCP                             |
-| [OpenClaw](docs/openclaw.md)                                   | OpenClaw plugin setup (**untested**, see caveat in the doc)    |
+| [OpenClaw](docs/openclaw.md)                                   | OpenClaw plugin setup (**stub-tested**, see caveat in the doc)  |
 | [Testing your install](docs/testing-your-install.md)           | End-to-end smoke check                                         |
 
 > **OpenClaw caveat:** the OpenClaw plugin (`openclaw-plugin/`) was ported to
-> the 0.17 agent API without a live OpenClaw to test against. It has only been
-> exercised against a stub HTTP server, not a real OpenClaw host or daemon.
-> The Hermes and Claude Code integrations are the tested ones.
+> the 0.17 agent API and reconnected to the OpenClaw 2026.12.15 plugin API
+> without a live OpenClaw to test against. It is exercised against a fake host
+> api and a fake Ragger daemon (`tests/plugins/test_openclaw.mjs`), not a real
+> OpenClaw host. The native memory capability path needs OpenClaw >= 2026.12.15;
+> older hosts load the plugin with tools and hooks only. The Hermes and Claude
+> Code integrations are the tested ones.
 
 > Claude Desktop (the chat app) has no hooks, so Ragger cannot capture its
 > conversations and no integration is shipped. The Claude Code desktop app uses

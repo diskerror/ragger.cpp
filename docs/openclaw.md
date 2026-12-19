@@ -3,6 +3,61 @@
 Ragger integrates with [OpenClaw](https://github.com/openclaw/openclaw) as a
 memory plugin via HTTP (daemon) or MCP (per-user stdio).
 
+## Host version requirements
+
+The native memory capability path — `api.registerMemoryCapability` with the
+provider runtime, `recallToolNames`, trigger candidates and the pre-compaction
+memory flush plan — requires **OpenClaw 2026.12.15 or newer**. The plugin
+feature-detects the API: on an older host (e.g. 2026.5.20) it logs one info
+line, skips the capability, and still loads with tools and hooks only —
+capture (`agent_end`), recall injection (`before_prompt_build`) and the
+session boundary (`session_end`) work as before.
+
+### Capability path (host >= 2026.12.15)
+
+- The plugin registers one memory capability (it holds `plugins.slots.memory`):
+  a provider runtime whose `search` honours `minScore` before returning (a hit
+  without a numeric score is dropped when `minScore > 0`), whose `get` answers
+  `ok` / `not_found` and throws on a transport or HTTP failure (a failure is
+  never turned into an empty success), whose `health` maps the daemon to
+  `ready` / `degraded` / `unavailable`, whose `store` rejects empty text and
+  text over 64 KiB locally without a round trip, and whose `close` releases
+  only the caller's lease.
+- `recallToolNames` declares the read-only lookup tools Active Memory may use
+  for deep recall: `memory_search`, `document_search`, `memory_get`,
+  `memory_timeline`. Trigger candidates come from the plugin's decision rows
+  (enumerated via `memory_timeline`), marked eligible when their status is
+  `current` or unstated.
+- When the capability is registered, the plugin's own `before_prompt_build`
+  injection stands down — host-driven recall wins; the hook is the fallback
+  for hosts without the capability API (or with it configured off).
+- A pre-compaction memory flush plan (tools arm) asks the model to batch
+  durable facts, decisions and corrections into one persistence-tool call
+  before the host compacts. The resolver returns `null` (skip the flush) when
+  capture is off or the plugin has no connected Ragger transport.
+
+### Capability config keys
+
+| Key | Type | Default | Effect |
+|-----|------|---------|--------|
+| `registerMemoryCapability` | boolean | `true` | Set false to skip registering the native memory capability (hooks-only behaviour on any host). |
+| `memoryFlush` | boolean | `true` | Set false to skip supplying the pre-compaction memory flush plan. |
+
+### Operator upgrade steps (run by the operator, not by automation)
+
+After upgrading OpenClaw to 2026.12.15+, the plugin registry and the installed
+copy are both stale until the operator refreshes them:
+
+1. `openclaw plugins registry --refresh` — rebuilds the plugin install
+   registry (it can otherwise still record the old host contract version).
+2. Re-install the plugin from this repo: copy `openclaw-plugin/` to
+   `~/.openclaw/extensions/ragger/`, or run `scripts/install-openclaw.sh`.
+3. Restart the OpenClaw gateway.
+
+The manifest now declares `contracts.tools` and
+`contracts.conversationAccess: ["read"]`; `openclaw plugins inspect ragger`
+(read-only) is how the operator confirms the host picked them up.
+
 ## 1. Install the OpenClaw plugin
 
 Copy the `ragger` plugin directory into `~/.openclaw/extensions/`:
@@ -125,9 +180,13 @@ At startup the plugin also logs a warning if the daemon reports
 
 ## Agent Tools
 
-> **Caveat: untested.** This plugin was ported to the Ragger 0.17 agent API
-> without a live OpenClaw to test against. It was only exercised against a stub
-> HTTP server (every tool reaches its route, the recall and capture hooks fire).
+> **Caveat: stub-tested.** This plugin was ported to the Ragger 0.17 agent API
+> and reconnected to the OpenClaw 2026.12.15 plugin API without a live OpenClaw
+> to test against. It is exercised against a fake host api and a fake Ragger
+> (`tests/plugins/test_openclaw.mjs`): every tool reaches its route, the recall
+> and capture hooks fire, the memory capability (search/get/health/store/close),
+> recall tool names, trigger candidates, the flush plan and the old-host
+> fallback are all covered. It has not been run against a real OpenClaw host.
 > Expect rough edges; reports welcome.
 
 The tool set is the 0.17 agent API, generated from `tools/*.json`
