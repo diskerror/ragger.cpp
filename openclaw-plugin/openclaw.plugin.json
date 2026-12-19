@@ -1,6 +1,20 @@
 {
   "id": "ragger",
   "kind": "memory",
+  "contracts": {
+    "tools": [
+      "memory_search",
+      "memory_get",
+      "memory_timeline",
+      "memory_note",
+      "memory_decision",
+      "memory_update",
+      "document_search",
+      "memory_store",
+      "memory_status"
+    ],
+    "conversationAccess": ["read"]
+  },
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -43,6 +57,14 @@
         "type": "string",
         "enum": ["http", "mcp", "auto"],
         "default": "auto"
+      },
+      "registerMemoryCapability": {
+        "type": "boolean",
+        "default": true
+      },
+      "memoryFlush": {
+        "type": "boolean",
+        "default": true
       }
     }
   },
@@ -84,6 +106,14 @@
     "transport": {
       "label": "Transport",
       "help": "Transport preference: \"http\" (daemon), \"mcp\" (spawn per-user), or \"auto\" (try HTTP, fall back to MCP)"
+    },
+    "registerMemoryCapability": {
+      "label": "Register Memory Capability",
+      "help": "Register the native Ragger memory capability (provider runtime) with the host. Turn off to keep hooks-only behaviour."
+    },
+    "memoryFlush": {
+      "label": "Memory Flush",
+      "help": "Supply a pre-compaction memory flush plan so durable context is saved before the host compacts."
     }
   }
 }
