@@ -471,9 +471,12 @@ try {
         const ids = (JSON.parse(body || "{}").ids) ?? [];
         const ref = String(ids[0] ?? "");
         if (ref === "boom:1") return send(500, { error: "boom" });
+        // The real daemon answers row reads with "items", not "results"
+        // (src/sqlite/agent_read.cpp:1048) — mirror that exactly here, or
+        // this mock will keep a broken get() green.
         if (ref === "knowledge:1")
-          return send(200, { results: [{ id: "knowledge:1", layer: "knowledge", text: "full row text one" }] });
-        return send(200, { results: [{ id: ref, error: "not found" }] });
+          return send(200, { items: [{ id: "knowledge:1", layer: "knowledge", text: "full row text one" }] });
+        return send(200, { items: [{ id: ref, error: "not found" }] });
       }
       if (url === "/store") {
         canned.storePosts += 1;

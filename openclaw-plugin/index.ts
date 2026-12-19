@@ -1121,9 +1121,21 @@ const raggerPlugin = {
                 const t = requireTransport();
                 // A transport error or 4xx/5xx throws out of raggerFetch and
                 // propagates: a failure must never become an empty success.
+                // NOTE: the daemon's row-read routes answer {"items":[...]}
+                // (src/sqlite/agent_read.cpp:1048), NOT {"results":[...]} the
+                // way the search routes do (src/agent_api.cpp:196). Reading
+                // the wrong key here silently turns every valid handle into
+                // not_found, so accept "items" and tolerate "results".
                 const data = (await t.call("memory_get", { ids: [refId] })) as
-                  { results?: Array<Record<string, unknown>> } | null;
-                const items = Array.isArray(data?.results) ? data.results : [];
+                  {
+                    items?: Array<Record<string, unknown>>;
+                    results?: Array<Record<string, unknown>>;
+                  } | null;
+                const items = Array.isArray(data?.items)
+                  ? data.items
+                  : Array.isArray(data?.results)
+                    ? data.results
+                    : [];
                 const item = items.find((it) => it?.id === refId) ?? items[0];
                 if (!item || item.error || typeof item.text !== "string")
                   return { status: "not_found" };
