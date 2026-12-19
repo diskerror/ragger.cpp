@@ -597,6 +597,16 @@ const raggerPlugin = {
     let activeTransport: "http" | "mcp" | null = null;
     let recentUser: string[] = [];
     let flagsChecked = false;
+    // OC4: the candidate kinds this provider declares, kept in one place so the
+    // capability declaration, the candidates() guard and the hook gate below
+    // cannot drift. Only "trigger" is declared — project recall needs
+    // projectFilter, which Ragger does not support.
+    const DECLARED_CANDIDATE_KINDS: string[] = ["trigger"];
+    // OC4c: set true once registerMemoryCapability succeeds. The
+    // before_prompt_build hook defers to host-driven recall when this is set and
+    // candidates is non-empty (host recall wins; the hook is the fallback for
+    // hosts without the capability API).
+    let memoryCapabilityRegistered = false;
     // X73: the most recent model this plugin observed on a completed run
     // (agent_end). memory_note / memory_decision carry it as `model` so the
     // row names its producer; the server falls back to the session's own
@@ -825,13 +835,35 @@ const raggerPlugin = {
       // deprecated). It receives the prompt + session messages and may return
       // prependContext to inject memories ahead of the model call.
       api.on("before_prompt_build", async (event) => {
-        if (!transport || !event.prompt || !event.prompt.trim()) return;   // short prompts are fine: recallQuery borrows history
+        if (!transport) return;
+
+        // OC4c: host-driven recall wins. When the memory capability registered
+        // and declares candidate kinds, Active Memory performs the recall; the
+        // hook injecting too would pay for the same memories twice. This hook is
+        // the fallback for hosts without the capability API.
+        if (memoryCapabilityRegistered && DECLARED_CANDIDATE_KINDS.length > 0) return;
+
+        // OC4d: prefer event.currentUserMessage (the request text before history
+        // projection). An explicit empty string means there is no textual
+        // request -> inject nothing. Otherwise fall back to recallQuery(prompt,
+        // history), which borrows recent user text for short prompts.
+        let query: string;
+        let currentText: string;
+        const cus = (event as { currentUserMessage?: unknown }).currentUserMessage;
+        if (typeof cus === "string") {
+          if (cus.trim() === "") return;   // explicit: no textual request
+          currentText = cus;
+          query = cus;
+        } else {
+          if (!event.prompt || !event.prompt.trim()) return;   // short prompts are fine: recallQuery borrows history
+          currentText = event.prompt;
+          query = recallQuery(event.prompt, recentUser);
+        }
+        recentUser = [...recentUser, currentText.trim()].slice(-4);
 
         try {
           const mode: RecallMode = cfg.autoRecallMode && cfg.autoRecallMode in RECALL_MODES
             ? cfg.autoRecallMode : DEFAULT_RECALL_MODE;
-          const query = recallQuery(event.prompt, recentUser);
-          recentUser = [...recentUser, event.prompt.trim()].slice(-4);
 
           const lines = RECALL_MODES[mode].lines(await RECALL_MODES[mode].fetch(
             transport, query, typeof cfg.autoRecallMinSimilarity === "number" ? cfg.autoRecallMinSimilarity : DEFAULT_MIN_SIMILARITY));
@@ -1031,6 +1063,10 @@ const raggerPlugin = {
     // register() would block every other registration in this plugin. The
     // config flag (OC1) lets an operator opt out of the native provider.
     const MEMORY_PROVIDER_ID = "ragger";
+    // OC4a: the read-only lookup tools Active Memory uses for deep recall. Only
+    // the slot owner may declare this (memory-and-context.md:221). Never a
+    // writer (memory_note / memory_decision / memory_store / memory_update).
+    const RECALL_TOOL_NAMES = ["memory_search", "document_search", "memory_get", "memory_timeline"];
     // The host rejects text over 64 KiB on store; rejecting locally gives a
     // better message and saves a round trip.
     const MAX_STORE_BYTES = 64 * 1024;
@@ -1084,7 +1120,7 @@ const raggerPlugin = {
                 // Ragger's own tools for now.
                 sources: ["memory"],
                 pagination: false,
-                candidates: [], // automatic recall is OC4
+                candidates: DECLARED_CANDIDATE_KINDS, // OC4b: trigger recall
                 projectFilter: false,
                 store: true,
               },
@@ -1109,6 +1145,41 @@ const raggerPlugin = {
                     reference: { providerId: MEMORY_PROVIDER_ID, id: String(h?.id ?? "") },
                     excerpt: typeof h?.snippet === "string" ? h.snippet : "",
                     ...(score !== undefined ? { score } : {}),
+                  });
+                }
+                return { hits };
+              },
+              async candidates(request: Record<string, unknown>) {
+                beforeIo();
+                const kind = typeof request?.kind === "string" ? request.kind : "";
+                // Only kinds declared in capabilities.candidates are valid; the
+                // host rejects an undeclared kind and so do we
+                // (memory-and-context.md:211).
+                if (!DECLARED_CANDIDATE_KINDS.includes(kind))
+                  throw new Error(`ragger memory provider: undeclared candidate kind "${String(request?.kind)}"`);
+                // Trigger candidates: Active Memory pairs lexical search() with the
+                // provider's trigger metadata. Ragger's trigger-bearing rows are
+                // active knowledge (decisions carry the trigger text a future turn
+                // matches). Enumerate them query-free via memory_timeline — an
+                // empty-query memory_search is rejected by the daemon
+                // (src/agent_api.cpp: "query is required"), so the timeline is the
+                // correct query-free source.
+                const t = requireTransport();
+                const body: Record<string, unknown> = { granularity: "knowledge" };
+                if (typeof request?.limit === "number" && request.limit > 0)
+                  body.limit = Math.min(100, Math.floor(request.limit));
+                const data = (await t.call("memory_timeline", body)) as
+                  { items?: Array<Record<string, unknown>> } | null;
+                const hits: Array<Record<string, unknown>> = [];
+                for (const it of data?.items ?? []) {
+                  // Decisions are the rows that carry a trigger; surface those as
+                  // trigger candidates and mark active ones eligible.
+                  if (typeof it?.kind === "string" && it.kind !== "decision") continue;
+                  const status = typeof it?.status === "string" ? it.status : "";
+                  hits.push({
+                    reference: { providerId: MEMORY_PROVIDER_ID, id: String(it?.id ?? "") },
+                    excerpt: typeof it?.text === "string" ? it.text : "",
+                    automaticRecall: { eligible: status === "" || status === "current" },
                   });
                 }
                 return { hits };
@@ -1215,7 +1286,11 @@ const raggerPlugin = {
       api.logger.info("ragger: registerMemoryCapability config is off, memory capability not registered");
     } else {
       try {
-        registerMemoryCapabilityFn.call(api, { providerRuntime: makeMemoryProviderRuntime() });
+        registerMemoryCapabilityFn.call(api, {
+          providerRuntime: makeMemoryProviderRuntime(),
+          recallToolNames: RECALL_TOOL_NAMES,
+        });
+        memoryCapabilityRegistered = true;
         api.logger.info("ragger: memory capability registered (provider runtime)");
       } catch (err) {
         api.logger.warn(`ragger: registerMemoryCapability failed: ${String(err)}`);

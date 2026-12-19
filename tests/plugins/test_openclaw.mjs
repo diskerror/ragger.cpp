@@ -447,7 +447,7 @@ try {
   // search hits, a degraded health body, a 500 on one get). fake_ragger.py
   // answers every route with one payload and is shared by other plugin tests,
   // so this section is served by a tiny in-test server instead.
-  const canned = { healthMode: "ok", storePosts: 0 };
+  const canned = { healthMode: "ok", storePosts: 0, searchCalls: 0 };
   const cannedServer = http.createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -462,11 +462,13 @@ try {
         return send(200, canned.healthMode === "degraded"
           ? { status: "ok", degraded: true, memories: 3 }
           : { status: "ok", degraded: false, memories: 3 });
-      if (url === "/memory/search")
+      if (url === "/memory/search") {
+        canned.searchCalls += 1;
         return send(200, { results: [
           { id: "knowledge:1", layer: "knowledge", score: 0.91, snippet: "high scoring hit" },
           { id: "knowledge:2", layer: "knowledge", score: 0.12, snippet: "low scoring hit" },
         ] });
+      }
       if (url === "/memory/get") {
         const ids = (JSON.parse(body || "{}").ids) ?? [];
         const ref = String(ids[0] ?? "");
@@ -541,7 +543,7 @@ try {
       JSON.stringify(["candidates", "pagination", "projectFilter", "sources", "store"]) &&
     Array.isArray(caps.sources) && caps.sources.length === 1 && caps.sources[0] === "memory" &&
     caps.pagination === false &&
-    Array.isArray(caps.candidates) && caps.candidates.length === 0 &&
+    Array.isArray(caps.candidates) && caps.candidates.length === 1 && caps.candidates[0] === "trigger" &&
     caps.projectFilter === false && caps.store === true,
     JSON.stringify(caps));
 
@@ -648,6 +650,88 @@ try {
   const hDead = await deadProvider.health();
   check("oc3_health_unavailable_when_unreachable", hDead?.status === "unavailable",
     JSON.stringify(hDead));
+
+  // ===== OC4: recall — tool names, trigger candidates, no double injection =====
+
+  // 4a: the capability declares the read-only recall tools, never a writer.
+  check("oc4_recallToolNames_read_only_only",
+    Array.isArray(capability?.recallToolNames) &&
+    JSON.stringify([...capability.recallToolNames].sort()) ===
+      JSON.stringify(["document_search", "memory_get", "memory_search", "memory_timeline"]),
+    JSON.stringify(capability?.recallToolNames));
+
+  // 4b: capabilities.candidates now declares "trigger" (empty in OC3) and the
+  // provider exposes a candidates() method.
+  check("oc4_candidates_method_present_and_trigger_declared",
+    typeof reopened?.provider?.candidates === "function" &&
+    Array.isArray(reopened.provider.capabilities.candidates) &&
+    reopened.provider.capabilities.candidates.length === 1 &&
+    reopened.provider.capabilities.candidates[0] === "trigger",
+    JSON.stringify(reopened?.provider?.capabilities?.candidates));
+
+  // candidates({kind:"project"}) rejects — only "trigger" is declared.
+  let projRejected = false;
+  try { await reopened.provider.candidates({ kind: "project" }); }
+  catch { projRejected = true; }
+  check("oc4_candidates_project_kind_rejects", projRejected);
+
+  // candidates({kind:"trigger"}) is accepted and returns a page (cannedServer
+  // has no /memory/timeline route, so hits are empty — but it must not throw).
+  let trigOk = false, trigErr = "";
+  try {
+    const page = await reopened.provider.candidates({ kind: "trigger" });
+    trigOk = Array.isArray(page?.hits);
+  } catch (e) { trigErr = String(e); }
+  check("oc4_candidates_trigger_kind_accepted", trigOk, trigErr);
+
+  // 4c: with the capability active, before_prompt_build injects NOTHING; with
+  // the capability unavailable (old host) it injects as before. Two fresh
+  // instances against cannedServer (which returns scored hits for /memory/search).
+  function recallHarness(withCap) {
+    const h = new Map();
+    let svc = null;
+    const a = {
+      pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http" },
+      logger: { info() {}, warn() {}, error() {} },
+      registerTool() {},
+      registerService(s) { svc = s; },
+      on(name, handler) { h.set(name, handler); },
+    };
+    if (withCap) a.registerMemoryCapability = () => {};
+    return { api: a, handlers: h, start: async () => { await svc.start(); } };
+  }
+
+  const capOn = recallHarness(true);
+  plugin.register(capOn.api);
+  await capOn.start();
+  const capOnResult = await capOn.handlers.get("before_prompt_build")(
+    { prompt: "what did we decide about full text indexes", currentUserMessage: "what did we decide about full text indexes" },
+  );
+  check("oc4_capability_active_no_prependContext",
+    !capOnResult || capOnResult.prependContext === undefined,
+    JSON.stringify(capOnResult));
+
+  const capOff = recallHarness(false);
+  plugin.register(capOff.api);
+  await capOff.start();
+  const capOffBpb = capOff.handlers.get("before_prompt_build");
+  const capOffResult = await capOffBpb(
+    { prompt: "what did we decide about full text indexes for the search feature" },
+  );
+  check("oc4_capability_unavailable_still_injects",
+    typeof capOffResult?.prependContext === "string" &&
+    capOffResult.prependContext.includes("relevant-memories"),
+    JSON.stringify(capOffResult));
+
+  // 4d: currentUserMessage:"" -> no injection AND no search call, even when a
+  // non-empty prompt is present (the explicit empty string wins).
+  const searchBefore = canned.searchCalls;
+  const emptyRes = await capOffBpb(
+    { prompt: "ignored prompt text that would otherwise search", currentUserMessage: "" },
+  );
+  check("oc4_currentUserMessage_empty_no_inject_no_search",
+    (!emptyRes || emptyRes.prependContext === undefined) && canned.searchCalls === searchBefore,
+    JSON.stringify({ res: emptyRes, newSearch: canned.searchCalls - searchBefore }));
 
   cannedServer.close();
 
