@@ -313,6 +313,123 @@ try {
   check("session_end(shutdown/restart/idle/compaction) sends no boundary",
     readPosts(logPath).length === b0, `got ${readPosts(logPath).length - b0} new`);
 
+  // ===== OC2: model id from ctx, interrupted turns, ended-transcript repair =====
+
+  // 2a: a captured message carries the model read from ctx.modelId.
+  const T_OC = 1700010000000;
+  await agentEnd(
+    {
+      success: true,
+      runId: "run-ctx-model",
+      messages: [{ role: "user", content: "ctx model probe", timestamp: T_OC }],
+    },
+    { modelId: "ctx-model-abc" },
+  );
+  check("oc2_model_from_ctx_modelId",
+    await waitFor(logPath, (ps) => ps.some((p) =>
+      p.path === "/message" && p.body.session_guid === "run-ctx-model" &&
+      p.body.model === "ctx-model-abc")),
+    JSON.stringify(readPosts(logPath).filter((p) => p.body?.session_guid === "run-ctx-model")));
+
+  // 2b: run_stopped marks the run; a later agent_end for the same session
+  // (success:false — an interrupted turn) is still captured, not suppressed.
+  const runStopped = handlers.get("run_stopped");
+  check("oc2_run_stopped_hook_registered", typeof runStopped === "function",
+    `keys=[${[...handlers.keys()]}]`);
+  if (runStopped) {
+    const ret = runStopped({
+      source: "client",
+      sessions: [{ agentId: "agent-1", sessionKey: "sk-stopped" }],
+      runIds: ["run-stopped-1"],
+    });
+    check("oc2_run_stopped_returns_no_promise",
+      !(ret && typeof ret.then === "function"), String(ret));
+    const beforeStopped = readPosts(logPath).length;
+    await agentEnd({
+      success: false,
+      runId: "run-stopped-1",
+      messages: [
+        { role: "user", content: "interrupted prompt", timestamp: T_OC + 1000 },
+        { role: "assistant", content: "cut off mid-sentence", timestamp: T_OC + 2000 },
+      ],
+    });
+    check("oc2_run_stopped_then_agent_end_still_posts",
+      await waitFor(logPath, (ps) => ps.some((p) =>
+        p.path === "/message" && p.body.session_guid === "run-stopped-1")),
+      `new=${readPosts(logPath).length - beforeStopped}`);
+  }
+
+  // 2c: ended-transcript repair path.
+  // shutdown/restart share a 2-second drain: ZERO tail reads, no POST.
+  let tailReads = 0;
+  const shutdownCtx = {
+    endedTranscript: {
+      available: true,
+      readTail: async () => {
+        tailReads += 1;
+        return { messages: [], totalMessages: 0, truncated: false };
+      },
+    },
+  };
+  await sessionEnd({ sessionId: "oc-shut-tail", reason: "shutdown" }, shutdownCtx);
+  await sessionEnd({ sessionId: "oc-restart-tail", reason: "restart" }, shutdownCtx);
+  await new Promise((r) => setTimeout(r, 200));
+  check("oc2_shutdown_restart_zero_tail_reads", tailReads === 0, `tailReads=${tailReads}`);
+
+  // available:false is an explicit non-result: throws nothing, POSTs nothing.
+  const beforeUnavail = readPosts(logPath).length;
+  let threwUnavail = false;
+  try {
+    await sessionEnd(
+      { sessionId: "oc-unavail", reason: "idle" },
+      { endedTranscript: { available: false, reason: "conversation-access-required" } },
+    );
+  } catch (err) {
+    threwUnavail = true;
+  }
+  await new Promise((r) => setTimeout(r, 200));
+  check("oc2_endedTranscript_unavailable_no_throw_no_post",
+    !threwUnavail && readPosts(logPath).length === beforeUnavail,
+    `threw=${threwUnavail} new=${readPosts(logPath).length - beforeUnavail}`);
+
+  // available:true: readTail is awaited with positive bounds and only unseen
+  // messages POST. Seed the cursor with one message via agent_end (keyed by
+  // sessionId) so the repair must skip it and post only the unseen one.
+  await agentEnd(
+    {
+      success: true,
+      sessionId: "oc-repair",
+      messages: [{ id: "repair-1", role: "user", content: "seen user msg", timestamp: T_OC + 9000 }],
+    },
+    { modelId: "ctx-model-abc" },
+  );
+  await waitFor(logPath, (ps) => ps.some((p) => p.body?.session_guid === "oc-repair"));
+  let repairBounds = null;
+  const repairCtx = {
+    endedTranscript: {
+      available: true,
+      readTail: async (opts) => {
+        repairBounds = opts;
+        return {
+          messages: [
+            { id: "repair-1", role: "user", content: "seen user msg", timestamp: T_OC + 9000 },
+            { id: "repair-2", role: "assistant", content: "missed assistant msg", timestamp: T_OC + 9500 },
+          ],
+          totalMessages: 2, truncated: false,
+        };
+      },
+    },
+  };
+  await sessionEnd({ sessionId: "oc-repair", reason: "new" }, repairCtx);
+  check("oc2_readTail_called_with_positive_bounds",
+    typeof repairBounds?.maxMessages === "number" && repairBounds.maxMessages > 0 &&
+    typeof repairBounds?.maxBytes === "number" && repairBounds.maxBytes > 0,
+    JSON.stringify(repairBounds));
+  check("oc2_repair_posts_only_unseen",
+    await waitFor(logPath, (ps) => ps.filter((p) =>
+      p.path === "/message" && p.body?.session_guid === "oc-repair").length === 2),
+    JSON.stringify(readPosts(logPath).filter((p) => p.body?.session_guid === "oc-repair")));
+
   // Failed daemon: restart the fake with --fail on the SAME port (the
   // transport is already connected); no exception escapes the handler.
   const fake1 = fakes.shift();

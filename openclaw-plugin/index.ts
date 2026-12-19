@@ -35,6 +35,10 @@ interface RaggerConfig {
   mcpCommand?: string;
   /** Transport preference: "http" (default), "mcp", or "auto" (try HTTP, fall back to MCP) */
   transport?: "http" | "mcp" | "auto";
+  /** OC2c: max messages read from an ended transcript on the session_end repair path (default 50). */
+  endedTranscriptMaxMessages?: number;
+  /** OC2c: max bytes read from an ended transcript on the session_end repair path (default 262144). */
+  endedTranscriptMaxBytes?: number;
 }
 
 const DEFAULT_SERVER_URL = "http://localhost:8432";
@@ -626,6 +630,90 @@ const raggerPlugin = {
     api.logger.info(`ragger: registered (transport: ${transportPref}, server: ${serverUrl})`);
 
     // ========================================================================
+    // Shared capture state (used by agent_end and the session_end repair path)
+    // ========================================================================
+    // One dedup cursor map per session (keyed by message id, or index+role+
+    // timestamp) so a re-fired agent_end — or the ended-transcript repair in
+    // session_end — posts nothing twice. Declared at register() scope so both
+    // handlers agree on what was already captured.
+    const postedKeys = new Map<string, Set<string>>();
+    const MAX_POSTED_KEYS_PER_SESSION = 1000;
+    // OC2b: run/session keys marked by run_stopped, so the stopped run's later
+    // agent_end (which arrives with success:false) is still captured rather
+    // than suppressed. Bounded; never cleared on match (capture-safe).
+    const stoppedRuns = new Set<string>();
+    const MAX_STOPPED_RUNS = 1000;
+
+    // OC2c: ended-transcript tail bounds (config; both must stay positive).
+    const endedMaxMessages =
+      typeof cfg.endedTranscriptMaxMessages === "number" && cfg.endedTranscriptMaxMessages > 0
+        ? cfg.endedTranscriptMaxMessages : 50;
+    const endedMaxBytes =
+      typeof cfg.endedTranscriptMaxBytes === "number" && cfg.endedTranscriptMaxBytes > 0
+        ? cfg.endedTranscriptMaxBytes : 262144;
+
+    function seenFor(sessionId: string): Set<string> {
+      let s = postedKeys.get(sessionId);
+      if (!s) { s = new Set<string>(); postedKeys.set(sessionId, s); }
+      return s;
+    }
+
+    /** Build one capture payload from a host message, or null to skip it
+     *  (non-user/assistant role, empty text, or already seen). Marks the dedup
+     *  key when it returns a payload. */
+    function buildPayload(
+      sessionId: string,
+      msg: unknown,
+      index: number,
+      seen: Set<string>,
+      model: string,
+    ): Record<string, unknown> | null {
+      if (!msg || typeof msg !== "object") return null;
+      const m = msg as Record<string, unknown>;
+      if (m.role !== "user" && m.role !== "assistant") return null;
+      const key =
+        (typeof m.id === "string" && m.id) ||
+        `${index}:${String(m.role)}:${typeof m.timestamp === "number" ? m.timestamp : ""}`;
+      if (seen.has(key)) return null;
+      const text = messageText(m.content);
+      if (!text) return null;
+      seen.add(key);
+      if (seen.size > MAX_POSTED_KEYS_PER_SESSION) {
+        const oldest = seen.values().next().value;
+        if (oldest !== undefined) seen.delete(oldest);
+      }
+      const payload: Record<string, unknown> = {
+        role: m.role,
+        text,
+        session_guid: String(sessionId),
+        agent: "openclaw",
+        created_ms: typeof m.timestamp === "number" ? m.timestamp : Date.now(),
+      };
+      if (model) payload.model = model;
+      else if (m.role === "assistant" && typeof m.model === "string" && m.model) {
+        payload.model = m.model;
+      }
+      return payload;
+    }
+
+    /** Fire-and-forget the bounded POSTs; every error is caught, never raised
+     *  into the host (rule 4). */
+    function postAll(t: RaggerTransport, posts: Array<Record<string, unknown>>): void {
+      void (async () => {
+        for (const payload of posts) {
+          try {
+            await t.captureMessage(payload);
+            api.logger.info?.(
+              `ragger: captured ${payload.role} message (session ${payload.session_guid})`,
+            );
+          } catch (err) {
+            api.logger.warn(`ragger: capture failed: ${String(err)}`);
+          }
+        }
+      })();
+    }
+
+    // ========================================================================
     // Tools
     // ========================================================================
 
@@ -775,80 +863,94 @@ const raggerPlugin = {
       // Fire-and-forget: the host awaits hooks, so the handler marks the
       // dedup keys synchronously and lets the bounded POSTs settle on their
       // own; every error is caught and logged, never raised into the host.
-      const postedKeys = new Map<string, Set<string>>();
-      const MAX_POSTED_KEYS_PER_SESSION = 1000;
-
-      api.on("agent_end", async (event) => {
-        if (!transport || !event.success || !event.messages || event.messages.length === 0) return;
+      // Dedup, payload building and the bounded POSTs live in the shared
+      // helpers above so the session_end repair path uses the same cursor.
+      api.on("agent_end", async (event: Record<string, unknown>, ctx?: Record<string, unknown>) => {
+        const msgs = Array.isArray(event.messages) ? event.messages : [];
+        if (!transport || msgs.length === 0) return;
 
         try {
           const ev = event as Record<string, unknown>;
+          const ctxObj = (ctx ?? {}) as Record<string, unknown>;
           const session_id =
             (typeof ev.sessionId === "string" && ev.sessionId) ||
             (typeof ev.runId === "string" && ev.runId) ||
             "openclaw";
+
+          // OC2b: an interrupted run's agent_end arrives with success:false.
+          // Capture it anyway when run_stopped already marked this run/session.
+          // This guard runs before any lastModel update so a failed, non-stopped
+          // run returns exactly as it did before (it never touched lastModel).
+          const runId = typeof ev.runId === "string" ? ev.runId : "";
+          const sessionIdStr = typeof ev.sessionId === "string" ? ev.sessionId : "";
+          const sessionKey = typeof ctxObj.sessionKey === "string" ? ctxObj.sessionKey : "";
+          const wasStopped =
+            (runId !== "" && stoppedRuns.has(runId)) ||
+            (sessionIdStr !== "" && stoppedRuns.has(sessionIdStr)) ||
+            (sessionKey !== "" && stoppedRuns.has(sessionKey));
+          if (!event.success && !wasStopped) return;
+
+          // OC2a: the turn's model is ctx.modelId (the host's model for the
+          // turn). The daemon stores the model string verbatim with no provider
+          // prefix (src/agent_api.cpp reads body["model"] as-is), matching the
+          // bare names Hermes posts — so send ctx.modelId as-is, never a
+          // provider-qualified name. Absent -> omit the field, never an empty
+          // string (buildPayload only sets payload.model when truthy).
+          const ctxModel = (typeof ctxObj.modelId === "string" && ctxObj.modelId) || "";
           const evModel =
+            ctxModel ||
             (typeof ev.resolvedModel === "string" && ev.resolvedModel) ||
             (typeof ev.model === "string" && ev.model) ||
             "";
           if (evModel) lastModel = evModel;   // X73: remember for note/decision
 
-          let seen = postedKeys.get(String(session_id));
-          if (!seen) {
-            seen = new Set<string>();
-            postedKeys.set(String(session_id), seen);
-          }
-
+          const seen = seenFor(String(session_id));
           const posts: Array<Record<string, unknown>> = [];
-          event.messages.forEach((msg: unknown, index: number) => {
-            if (!msg || typeof msg !== "object") return;
-            const m = msg as Record<string, unknown>;
-            if (m.role !== "user" && m.role !== "assistant") return; // tool results etc.
+          msgs.forEach((msg: unknown, index: number) => {
             // X73: an assistant message's own model is the freshest signal.
-            if (m.role === "assistant" && typeof m.model === "string" && m.model)
-              lastModel = m.model;
-            const key =
-              (typeof m.id === "string" && m.id) ||
-              `${index}:${String(m.role)}:${typeof m.timestamp === "number" ? m.timestamp : ""}`;
-            if (seen.has(key)) return;
-            const text = messageText(m.content);
-            if (!text) return;
-            seen.add(key);
-            if (seen.size > MAX_POSTED_KEYS_PER_SESSION) {
-              const oldest = seen.values().next().value;
-              if (oldest !== undefined) seen.delete(oldest);
+            if (msg && typeof msg === "object") {
+              const mm = msg as Record<string, unknown>;
+              if (mm.role === "assistant" && typeof mm.model === "string" && mm.model)
+                lastModel = mm.model;
             }
-            const payload: Record<string, unknown> = {
-              role: m.role,
-              text,
-              session_guid: String(session_id),
-              agent: "openclaw",
-              created_ms: typeof m.timestamp === "number" ? m.timestamp : Date.now(),
-            };
-            if (evModel) payload.model = evModel;
-            else if (m.role === "assistant" && typeof m.model === "string" && m.model) {
-              payload.model = m.model;
-            }
-            posts.push(payload);
+            const payload = buildPayload(String(session_id), msg, index, seen, evModel);
+            if (payload) posts.push(payload);
           });
           if (posts.length === 0) return;
 
           const t = transport;
-          void (async () => {
-            for (const payload of posts) {
-              try {
-                await t.captureMessage(payload);
-                api.logger.info?.(
-                  `ragger: captured ${payload.role} message (session ${payload.session_guid})`,
-                );
-              } catch (err) {
-                api.logger.warn(`ragger: capture failed: ${String(err)}`);
-              }
-            }
-          })();
+          postAll(t, posts);
         } catch (err) {
           api.logger.warn(`ragger: capture failed: ${String(err)}`);
         }
+      });
+
+      // OC2b: run_stopped fires synchronously before the stopped run's
+      // agent_end and the host does not await it, so this handler does ONLY
+      // bookkeeping — mark the covered runIds/sessionKeys so the later
+      // agent_end (success:false) is captured rather than suppressed. No POST,
+      // and it returns undefined (never a promise the host would ignore).
+      api.on("run_stopped", (event: Record<string, unknown>) => {
+        try {
+          const ev = event ?? {};
+          const mark = (id: unknown) => {
+            if (typeof id !== "string" || !id) return;
+            stoppedRuns.add(id);
+            if (stoppedRuns.size > MAX_STOPPED_RUNS) {
+              const oldest = stoppedRuns.values().next().value;
+              if (oldest !== undefined) stoppedRuns.delete(oldest);
+            }
+          };
+          if (Array.isArray(ev.runIds)) for (const r of ev.runIds) mark(r);
+          if (Array.isArray(ev.sessions)) {
+            for (const s of ev.sessions) {
+              if (s && typeof s === "object") mark((s as Record<string, unknown>).sessionKey);
+            }
+          }
+        } catch (err) {
+          api.logger.warn(`ragger: run_stopped bookkeeping failed: ${String(err)}`);
+        }
+        // Synchronous: return nothing (no promise).
       });
     }
 
@@ -863,19 +965,58 @@ const raggerPlugin = {
     // on a restart that resumes), and "idle"/"daily"/"compaction" are not a
     // user switch. Fire-and-forget — the host awaits hooks, so the bounded POST
     // settles on its own and no error is ever raised into the host.
-    api.on("session_end", async (event: Record<string, unknown>) => {
+    // OC2c adds an ended-transcript repair path: when the host hands us the
+    // ended session's transcript (ctx.endedTranscript), POST any message the
+    // dedup cursor has not already seen — a safety net for turns whose agent_end
+    // capture was missed. It is bounded and crash-consistent: the reader is
+    // awaited before returning (never retained), and shutdown/restart skip it
+    // entirely because those share a 2-second total drain across all sessions
+    // and plugins.
+    api.on("session_end", async (event: Record<string, unknown>, ctx?: Record<string, unknown>) => {
       if (!transport) return;
       try {
         const ev = event;
         const reason = typeof ev.reason === "string" ? ev.reason : "";
-        if (reason !== "new" && reason !== "reset") return;
         const sessionId = typeof ev.sessionId === "string" ? ev.sessionId : "";
-        if (!sessionId) return;
+
+        // Boundary (X71): only a genuine switch to a new conversation closes.
+        if ((reason === "new" || reason === "reset") && sessionId) {
+          const t = transport;
+          void t.sessionBoundary(sessionId).catch((err) =>
+            api.logger.warn(`ragger: session boundary failed: ${String(err)}`));
+        }
+
+        // OC2c: ended-transcript repair — only meaningful when capturing.
+        if (!autoCapture) return;
+        // shutdown/restart share a 2-second total drain across all sessions and
+        // plugins: skip the tail read entirely and return immediately.
+        if (reason === "shutdown" || reason === "restart") return;
+        const et = ctx?.endedTranscript as
+          | { available?: boolean; reason?: string;
+              readTail?: (o: { maxMessages: number; maxBytes: number }) =>
+                Promise<{ messages?: unknown[]; totalMessages?: number; truncated?: boolean }> }
+          | undefined;
+        if (!et) return;  // absent field => older host, nothing to repair
+        if (et.available !== true) {
+          // An explicit non-result, not an empty transcript.
+          api.logger.debug?.(`ragger: ended transcript unavailable (${et.reason ?? "unknown"})`);
+          return;
+        }
+        if (typeof et.readTail !== "function" || !sessionId) return;
+        // The reader is valid only while this handler runs: await it now and
+        // never retain it.
+        const tail = await et.readTail({ maxMessages: endedMaxMessages, maxBytes: endedMaxBytes });
+        const seen = seenFor(sessionId);
+        const posts: Array<Record<string, unknown>> = [];
+        (tail?.messages ?? []).forEach((m: unknown, index: number) => {
+          const payload = buildPayload(sessionId, m, index, seen, "");
+          if (payload) posts.push(payload);
+        });
+        if (posts.length === 0) return;
         const t = transport;
-        void t.sessionBoundary(sessionId).catch((err) =>
-          api.logger.warn(`ragger: session boundary failed: ${String(err)}`));
+        postAll(t, posts);
       } catch (err) {
-        api.logger.warn(`ragger: session boundary failed: ${String(err)}`);
+        api.logger.warn(`ragger: session_end failed: ${String(err)}`);
       }
     });
 
