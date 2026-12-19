@@ -874,6 +874,150 @@ try {
     oldInject.prependContext.includes("relevant-memories"),
     JSON.stringify(oldInject));
 
+  // ===== OC8: cold-cache detection — per-session clock and cache observer =====
+  // Observer-only state (no daemon calls): a harness whose service is never
+  // started still registers the hooks and keeps the clock. Event shapes are
+  // the host's (openclaw dist config-contracts d.ts:26750 llm_output,
+  // :26729 model_call base): llm_output carries a REQUIRED sessionId;
+  // model_call_* carry sessionId optional and outcome "completed"|"error".
+  function coldCacheHarness(cfg = {}) {
+    const h = new Map();
+    const a = {
+      pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http", ...cfg },
+      logger: { info() {}, warn() {}, error() {} },
+      registerTool() {},
+      registerService() {},
+      on(name, handler) { h.set(name, handler); },
+    };
+    plugin.register(a);
+    return h;
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const ccH = coldCacheHarness();
+  const ccLlmOut = ccH.get("llm_output");
+  check("oc8_llm_output_and_model_call_hooks_registered",
+    typeof ccLlmOut === "function" &&
+    typeof ccH.get("model_call_started") === "function" &&
+    typeof ccH.get("model_call_ended") === "function",
+    `hooks=[${[...ccH.keys()]}]`);
+  check("oc8_verdict_probe_present",
+    typeof ccLlmOut?.coldCacheVerdict === "function" &&
+    typeof ccLlmOut?.coldCacheEntry === "function" &&
+    typeof ccLlmOut?.coldCacheSize === "function");
+
+  // 8a: llm_output with usage populates state keyed by sessionId. The event
+  // deliberately carries prompt/assistantTexts — they must NOT be retained.
+  await ccLlmOut({
+    runId: "oc8-r1", sessionId: "oc8-s1", provider: "anthropic", model: "claude-x",
+    prompt: "x".repeat(500), assistantTexts: ["y".repeat(500)],
+    usage: { input: 30000, output: 120, cacheRead: 10, cacheWrite: 30000, total: 60130 },
+  });
+  const ccE1 = ccLlmOut.coldCacheEntry("oc8-s1");
+  check("oc8_llm_output_populates_state_by_sessionId",
+    !!ccE1 && typeof ccE1.lastRequestAt === "number" && ccE1.lastInput === 30000 &&
+    ccE1.lastCacheRead === 10 && ccE1.lastModel === "claude-x" && ccE1.provider === "anthropic",
+    JSON.stringify(ccE1));
+  // The stored object holds exactly the five retained fields — no prompt, no
+  // assistantTexts (both were present on the event above).
+  check("oc8_state_holds_exactly_the_five_fields",
+    !!ccE1 && JSON.stringify(Object.keys(ccE1).sort()) ===
+      JSON.stringify(["lastCacheRead", "lastInput", "lastModel", "lastRequestAt", "provider"]) &&
+    !("prompt" in ccE1) && !("assistantTexts" in ccE1),
+    JSON.stringify(Object.keys(ccE1 ?? {})));
+
+  // A second llm_output refreshes lastRequestAt.
+  await sleep(10);
+  await ccLlmOut({
+    runId: "oc8-r2", sessionId: "oc8-s1", provider: "anthropic", model: "claude-x",
+    usage: { input: 31000, output: 50, cacheRead: 30000, cacheWrite: 0, total: 61050 },
+  });
+  const ccE1b = ccLlmOut.coldCacheEntry("oc8-s1");
+  check("oc8_second_llm_output_refreshes_lastRequestAt",
+    ccE1b.lastRequestAt > ccE1.lastRequestAt,
+    `${ccE1.lastRequestAt} -> ${ccE1b.lastRequestAt}`);
+
+  // 8b: model_call_ended with outcome "error" does NOT refresh (failed
+  // requests do not refresh the clock); "completed" does.
+  const ccBeforeMc = ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt;
+  await ccH.get("model_call_ended")({
+    runId: "oc8-r3", callId: "c1", sessionId: "oc8-s1", provider: "anthropic",
+    model: "claude-x", durationMs: 5, outcome: "error",
+  });
+  check("oc8_model_call_ended_error_does_not_refresh",
+    ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt === ccBeforeMc);
+  await sleep(10);
+  await ccH.get("model_call_ended")({
+    runId: "oc8-r4", callId: "c2", sessionId: "oc8-s1", provider: "anthropic",
+    model: "claude-x", durationMs: 5, outcome: "completed",
+  });
+  check("oc8_model_call_ended_completed_refreshes",
+    ccLlmOut.coldCacheEntry("oc8-s1").lastRequestAt > ccBeforeMc);
+
+  // 8c: a session with no observations reports NOT cold (never cold by default).
+  const vUnseen = ccLlmOut.coldCacheVerdict("oc8-never-seen");
+  check("oc8_unobserved_session_not_cold",
+    vUnseen.cold === false && vUnseen.elapsed === false && vUnseen.seen === false,
+    JSON.stringify(vUnseen));
+
+  // Elapsed past cacheTtlSeconds reports cold with signal "elapsed" — even
+  // while the observed signal says warm (observed never vetoes elapsed).
+  const ccTtlH = coldCacheHarness({ cacheTtlSeconds: 0 });
+  const ccTtlOut = ccTtlH.get("llm_output");
+  await ccTtlOut({
+    runId: "oc8-r5", sessionId: "oc8-ttl", provider: "p", model: "m",
+    usage: { input: 100, output: 1, cacheRead: 90, cacheWrite: 0, total: 191 },
+  });
+  await sleep(10);
+  const vTtl = ccTtlOut.coldCacheVerdict("oc8-ttl");
+  check("oc8_elapsed_past_ttl_cold_with_signal_elapsed",
+    vTtl.cold === true && vTtl.elapsed === true &&
+    Array.isArray(vTtl.fired) && vTtl.fired.includes("elapsed") &&
+    vTtl.observed === "warm",
+    JSON.stringify(vTtl));
+
+  // usage absent => observed is unknown (not false), nothing throws.
+  let ccNoUsageThrew = false;
+  let vNoUsage = null;
+  try {
+    await ccTtlOut({ runId: "oc8-r6", sessionId: "oc8-nousage", provider: "p", model: "m" });
+    vNoUsage = ccTtlOut.coldCacheVerdict("oc8-nousage");
+  } catch (err) { ccNoUsageThrew = true; }
+  check("oc8_usage_absent_observed_unknown_no_throw",
+    !ccNoUsageThrew && vNoUsage?.seen === true && vNoUsage?.observed === "unknown",
+    JSON.stringify(vNoUsage));
+
+  // 8d: session_end drops the entry.
+  const ccSessEnd = ccH.get("session_end");
+  await ccSessEnd({ sessionId: "oc8-s1", reason: "idle" });
+  check("oc8_session_end_removes_entry",
+    ccLlmOut.coldCacheEntry("oc8-s1") === undefined &&
+    ccLlmOut.coldCacheVerdict("oc8-s1").seen === false);
+
+  // LRU cap: never grows past coldCacheMaxSessions, and eviction follows
+  // recency (re-firing a session spares it; the oldest untouched one goes).
+  const ccCapH = coldCacheHarness({ coldCacheMaxSessions: 3 });
+  const ccCapOut = ccCapH.get("llm_output");
+  const ccFeed = async (id) => ccCapOut({
+    runId: `oc8-cap-${id}`, sessionId: id, provider: "p", model: "m",
+    usage: { input: 10, output: 1, cacheRead: 5, cacheWrite: 0, total: 16 },
+  });
+  for (const id of ["a", "b", "c", "d", "e"]) await ccFeed(id);
+  check("oc8_lru_never_grows_past_cap", ccCapOut.coldCacheSize() <= 3,
+    `size=${ccCapOut.coldCacheSize()}`);
+  check("oc8_lru_evicts_least_recently_used",
+    ccCapOut.coldCacheEntry("a") === undefined && ccCapOut.coldCacheEntry("b") === undefined &&
+    !!ccCapOut.coldCacheEntry("c") && !!ccCapOut.coldCacheEntry("d") && !!ccCapOut.coldCacheEntry("e"),
+    `size=${ccCapOut.coldCacheSize()}`);
+  await ccFeed("a");   // a becomes MRU -> c (oldest untouched) is evicted
+  await ccFeed("f");   // -> d evicted
+  check("oc8_lru_recency_order",
+    ccCapOut.coldCacheSize() === 3 &&
+    !!ccCapOut.coldCacheEntry("a") && ccCapOut.coldCacheEntry("c") === undefined &&
+    ccCapOut.coldCacheEntry("d") === undefined &&
+    !!ccCapOut.coldCacheEntry("e") && !!ccCapOut.coldCacheEntry("f"),
+    `size=${ccCapOut.coldCacheSize()}`);
+
   cannedServer.close();
 
   // Failed daemon: restart the fake with --fail on the SAME port (the

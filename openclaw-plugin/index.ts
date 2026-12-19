@@ -43,6 +43,17 @@ interface RaggerConfig {
   endedTranscriptMaxMessages?: number;
   /** OC2c: max bytes read from an ended transcript on the session_end repair path (default 262144). */
   endedTranscriptMaxBytes?: number;
+  /** OC8: cold-cache clock TTL in seconds for the elapsed signal (default 3600 —
+   *  matches the bundled Anthropic plugin's seeded 1h keep-warm window). */
+  cacheTtlSeconds?: number;
+  /** OC8: `input` at or above this many tokens counts as "large" for the
+   *  observed cache-miss signal (default 20000). */
+  coldCacheMinInputTokens?: number;
+  /** OC8: cacheRead/input at or below this ratio counts as "near zero" for the
+   *  observed cache-miss signal (default 0.05). */
+  coldCacheMaxCacheReadRatio?: number;
+  /** OC8: LRU cap on per-session cold-cache entries (default 256). */
+  coldCacheMaxSessions?: number;
 }
 
 const DEFAULT_SERVER_URL = "http://localhost:8432";
@@ -666,6 +677,103 @@ const raggerPlugin = {
       typeof cfg.endedTranscriptMaxBytes === "number" && cfg.endedTranscriptMaxBytes > 0
         ? cfg.endedTranscriptMaxBytes : 262144;
 
+    // ========================================================================
+    // OC8: cold-cache clock (per-session) — observer state
+    // ========================================================================
+    // OpenClaw's own definition of a cold cache is a timer: each successful
+    // model request refreshes the in-memory clock, failed requests do not
+    // (concepts/session-pruning.md:70). No hook reports expiry and compact()'s
+    // reason enum has no cache-expiry value, so the plugin keeps the clock
+    // itself. In-memory only (8d): no daemon route, nothing on disk. This step
+    // builds only the observer and its state; the consumer is OC9-OC11 (or,
+    // without an engine, a future pre-inject decision).
+    const cacheTtlMs =
+      (typeof cfg.cacheTtlSeconds === "number" && cfg.cacheTtlSeconds >= 0
+        ? cfg.cacheTtlSeconds : 3600) * 1000;
+    const coldCacheMinInput =
+      typeof cfg.coldCacheMinInputTokens === "number" && cfg.coldCacheMinInputTokens > 0
+        ? cfg.coldCacheMinInputTokens : 20000;
+    const coldCacheMaxRatio =
+      typeof cfg.coldCacheMaxCacheReadRatio === "number" &&
+      cfg.coldCacheMaxCacheReadRatio >= 0 && cfg.coldCacheMaxCacheReadRatio <= 1
+        ? cfg.coldCacheMaxCacheReadRatio : 0.05;
+    const coldCacheMaxSessions =
+      typeof cfg.coldCacheMaxSessions === "number" && cfg.coldCacheMaxSessions > 0
+        ? Math.floor(cfg.coldCacheMaxSessions) : 256;
+
+    // Exactly these fields are retained per session (8a); lastRequestAt is the
+    // handler wall-clock time. prompt / assistantTexts / historyMessages are
+    // large and never copied out of the event — turn content is captured by
+    // agent_end, not here.
+    interface ColdCacheState {
+      lastRequestAt: number;
+      lastInput?: number;
+      lastCacheRead?: number;
+      lastModel?: string;
+      provider?: string;
+    }
+    // Map iteration order doubles as the LRU order: every touch re-inserts the
+    // session at the end, so the first key is always least-recently-used (8d).
+    const coldSessions = new Map<string, ColdCacheState>();
+    // Bookkeeping for the 8b tie-break ("model_call_* refresh only when no
+    // llm_output has been seen for that session more recently"). Kept out of
+    // the stored entry so the entry holds exactly the 8a fields.
+    const coldLastLlmOutputAt = new Map<string, number>();
+
+    function coldTouch(sessionId: string, next: ColdCacheState): void {
+      coldSessions.delete(sessionId);            // re-insert = move to MRU end
+      coldSessions.set(sessionId, next);
+      while (coldSessions.size > coldCacheMaxSessions) {
+        const lru = coldSessions.keys().next().value;
+        if (lru === undefined) break;
+        coldSessions.delete(lru);
+        coldLastLlmOutputAt.delete(lru);
+      }
+    }
+
+    function coldDrop(sessionId: string): void {
+      coldSessions.delete(sessionId);
+      coldLastLlmOutputAt.delete(sessionId);
+    }
+
+    /** 8c: the one coldness predicate. Two independent signals: `elapsed`
+     *  (now - lastRequestAt > cacheTtlMs) and `observed` (the previous request
+     *  had cacheRead near zero while input was large). Absent state => NOT
+     *  cold — never "cold by default". Absent usage => observed is "unknown",
+     *  not false. Elapsed alone is enough to call it cold; observed is
+     *  corroboration and never vetoes elapsed (a local model may report no
+     *  cache fields at all). */
+    function coldVerdict(sessionId: string): {
+      sessionId: string;
+      seen: boolean;
+      idleMs: number | null;
+      elapsed: boolean;
+      observed: "unknown" | "cold" | "warm";
+      cold: boolean;
+      fired: string[];
+    } {
+      const e = coldSessions.get(sessionId);
+      if (!e) {
+        return {
+          sessionId, seen: false, idleMs: null, elapsed: false,
+          observed: "unknown", cold: false, fired: [],
+        };
+      }
+      const idleMs = Date.now() - e.lastRequestAt;
+      const elapsed = idleMs > cacheTtlMs;
+      let observed: "unknown" | "cold" | "warm" = "unknown";
+      if (typeof e.lastInput === "number" && typeof e.lastCacheRead === "number") {
+        observed = e.lastInput >= coldCacheMinInput &&
+          e.lastCacheRead <= coldCacheMaxRatio * e.lastInput ? "cold" : "warm";
+      }
+      const fired: string[] = [];
+      if (elapsed) fired.push("elapsed");
+      if (observed === "cold") fired.push("observed");
+      // Elapsed alone decides; observed corroborates but never vetoes and
+      // never fires alone.
+      return { sessionId, seen: true, idleMs, elapsed, observed, cold: elapsed, fired };
+    }
+
     function seenFor(sessionId: string): Set<string> {
       let s = postedKeys.get(sessionId);
       if (!s) { s = new Set<string>(); postedKeys.set(sessionId, s); }
@@ -991,6 +1099,69 @@ const raggerPlugin = {
     }
 
     // ========================================================================
+    // OC8: cache observer (8a primary: llm_output; 8b secondary: model_call_*)
+    // ========================================================================
+    // Observe-only; every error is caught, never raised into the host. Event
+    // shapes are the host's (openclaw dist config-contracts d.ts:26750 /
+    // :26729): llm_output carries a REQUIRED sessionId; model_call_* carry
+    // runId+callId required but sessionId/sessionKey optional. The two
+    // families cover different paths — model_call_* fire only on the embedded
+    // provider path, llm_input/llm_output are harness-visible — so hooking
+    // both gives full coverage; llm_output wins when present.
+    async function onLlmOutput(event: Record<string, unknown>): Promise<void> {
+      try {
+        const sessionId = typeof event?.sessionId === "string" ? event.sessionId : "";
+        if (!sessionId) return;  // required by the shape; defensive anyway
+        const now = Date.now();
+        const next: ColdCacheState = { lastRequestAt: now };
+        if (typeof event.model === "string" && event.model) next.lastModel = event.model;
+        if (typeof event.provider === "string" && event.provider) next.provider = event.provider;
+        const usage = event.usage as Record<string, unknown> | undefined;
+        if (usage && typeof usage.input === "number") next.lastInput = usage.input;
+        if (usage && typeof usage.cacheRead === "number") next.lastCacheRead = usage.cacheRead;
+        // usage absent => lastInput/lastCacheRead stay unset: the observed
+        // signal is unknown, and a stale value from an earlier request is
+        // deliberately not carried over. prompt/assistantTexts are never read.
+        coldTouch(sessionId, next);
+        coldLastLlmOutputAt.set(sessionId, now);
+      } catch (err) {
+        api.logger.warn(`ragger: llm_output cache observer failed: ${String(err)}`);
+      }
+    }
+
+    function onModelCall(event: Record<string, unknown>, requireCompleted: boolean): void {
+      try {
+        // sessionId is optional on these events; the clock is keyed on it, so
+        // an event without one is skipped (sessionKey is NOT a substitute).
+        const sessionId = typeof event?.sessionId === "string" ? event.sessionId : "";
+        if (!sessionId) return;
+        // OpenClaw's rule: failed requests do not refresh the clock.
+        if (requireCompleted && event.outcome !== "completed") return;
+        const now = Date.now();
+        // 8b tie-break: llm_output wins — refresh only when no llm_output has
+        // been seen for this session more recently than this reading.
+        if ((coldLastLlmOutputAt.get(sessionId) ?? 0) > now) return;
+        const prev = coldSessions.get(sessionId);
+        coldTouch(sessionId, prev ? { ...prev, lastRequestAt: now } : { lastRequestAt: now });
+      } catch (err) {
+        api.logger.warn(`ragger: model_call cache observer failed: ${String(err)}`);
+      }
+    }
+
+    api.on("llm_output", onLlmOutput);
+    api.on("model_call_started", (event: Record<string, unknown>) => onModelCall(event, false));
+    api.on("model_call_ended", (event: Record<string, unknown>) => onModelCall(event, true));
+
+    // OC8 introspection for tests and the future context-engine consumer
+    // (OC9-OC11): the host only ever calls the handler, so these extra
+    // function properties are invisible to it.
+    Object.assign(onLlmOutput, {
+      coldCacheVerdict: coldVerdict,
+      coldCacheEntry: (sessionId: string) => coldSessions.get(sessionId),
+      coldCacheSize: () => coldSessions.size,
+    });
+
+    // ========================================================================
     // Session boundary (X71): a session switch hard-closes the OLD session.
     // ========================================================================
     // OpenClaw's `session_end` hook fires with the ended session's id and a
@@ -1009,6 +1180,9 @@ const raggerPlugin = {
     // entirely because those share a 2-second total drain across all sessions
     // and plugins.
     api.on("session_end", async (event: Record<string, unknown>, ctx?: Record<string, unknown>) => {
+      // OC8d: the cold-cache clock is plugin-internal state — drop the ended
+      // session's entry first, even when there is no transport.
+      if (typeof event?.sessionId === "string" && event.sessionId) coldDrop(event.sessionId);
       if (!transport) return;
       try {
         const ev = event;
