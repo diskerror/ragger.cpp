@@ -816,6 +816,64 @@ try {
     deadCapability.providerFlushPlanResolver({}) === null,
     JSON.stringify(deadCapability?.providerFlushPlanResolver?.({})));
 
+  // ===== OC7: old-host regression pin (2026.5.20-shaped api) =====
+  // Rule 5 pin: the same index.ts must still load on a 2026.5.20 host, which
+  // exposed ONLY registerTool / on / registerService / logger — no
+  // registerMemoryCapability, no registerContextEngine. A thrown error inside
+  // register() blocks every other registration on OpenClaw (that is exactly
+  // how registerCompactionProvider failed), so this section must fail loudly
+  // if any future step calls a newer host API without a guard.
+  const oldHandlers = new Map();
+  const oldTools = new Map();
+  const oldInfoLines = [];
+  let oldService = null;
+  const oldApi = {
+    pluginConfig: { serverUrl: `http://127.0.0.1:${capPort}`, transport: "http" },
+    logger: {
+      info(msg) { oldInfoLines.push(String(msg)); }, warn() {}, error() {},
+    },
+    registerTool(tool) { oldTools.set(tool.name, tool); },
+    registerService(svc) { oldService = svc; },
+    on(name, handler) { oldHandlers.set(name, handler); },
+  };
+  check("oc7_stub_exposes_only_the_2026_5_20_surface",
+    !("registerMemoryCapability" in oldApi) && !("registerContextEngine" in oldApi));
+
+  let oldRegisterErr = null;
+  try {
+    plugin.register(oldApi);
+  } catch (err) {
+    oldRegisterErr = err;
+  }
+  check("oc7_register_returns_without_throwing", oldRegisterErr === null,
+    String(oldRegisterErr));
+  // Rule 5: skip the registration with one info line, never a throw.
+  check("oc7_missing_capability_api_logged_info_once",
+    oldInfoLines.filter((l) => l.includes("registerMemoryCapability")).length === 1,
+    JSON.stringify(oldInfoLines));
+
+  // Every tool the manifest declares (OC1 contracts.tools) still registers.
+  const oldHostManifest = JSON.parse(readFileSync(
+    path.join(REPO, "openclaw-plugin", "openclaw.plugin.json"), "utf-8"));
+  const expectedTools = oldHostManifest?.contracts?.tools ?? [];
+  check("oc7_all_contract_tools_register_on_old_host",
+    expectedTools.length === 9 && expectedTools.every((n) => oldTools.has(n)),
+    `expected=${JSON.stringify(expectedTools)} got=[${[...oldTools.keys()]}]`);
+
+  // The hooks-only job still works: hooks register and before_prompt_build
+  // injects memories (the fallback path for hosts without the capability API).
+  check("oc7_hooks_register_on_old_host",
+    oldHandlers.has("before_prompt_build") && oldHandlers.has("agent_end"),
+    `hooks=[${[...oldHandlers.keys()]}]`);
+  await oldService.start();
+  const oldInject = await oldHandlers.get("before_prompt_build")(
+    { prompt: "what did we decide about full text indexes for the search feature" },
+  );
+  check("oc7_before_prompt_build_injection_still_works",
+    typeof oldInject?.prependContext === "string" &&
+    oldInject.prependContext.includes("relevant-memories"),
+    JSON.stringify(oldInject));
+
   cannedServer.close();
 
   // Failed daemon: restart the fake with --fail on the SAME port (the
