@@ -577,6 +577,19 @@ constexpr const char* MSG_HOUSEKEEPING_TRIGGERED= "Housekeeping triggered";
 // --- Main.cpp specific (daemon control) ---
 constexpr const char* ERR_PERMISSION_DENIED_SIGNAL= "Permission denied: cannot send signal to daemon process";
 
+// ---- summarizer length budget ----------------------------------------------
+// Kept next to the summarizer prompts below because the prompt wording and the
+// length budget are chosen together: the round-2 prompts enforce length
+// caller-side instead of asking for it in the text, so a prompt and its budget
+// only make sense as a pair. Nothing reads these yet; later steps wire them in.
+// The minimum-words floor is 1, not 0 on purpose: 0 disables the floor, and a
+// genuine one-word turn ("Pleasantries") should be stored as-is rather than
+// summarized.
+inline constexpr int SUMMARY_TARGET_PCT = 30;  // target summary length as % of source chars
+inline constexpr int SUMMARY_MAX_PCT    = 70;  // hard cap as % of source chars
+inline constexpr int SUMMARY_ALARM_PCT  = 10;  // below this the summary is suspected collapsed (P6 logs it)
+inline constexpr int SUMMARY_MIN_WORDS  = 1;   // a source of at most this many words is copied verbatim, never sent to the model
+
 // ---- built-in summarizer prompts --------------------------------------------
 // Model instructions, used when the matching summarizer_*_prompt setting is
 // empty. They live here so all of Ragger's English text is in one place. The
@@ -648,21 +661,17 @@ inline constexpr std::string_view PROMPT_SESSION_TITLE =
     "Name this conversation session from the summaries below. Reply with "
     "the title only: 3 to 8 words, the main topic, in the style of a "
     "file name or a heading. No quotes, no trailing punctuation, no "
-    "sentence, no \"Discussion of...\". Do not use the words Discussion, "
-    "Summary, Session or Issues. Name the specific thing: the feature, "
-    "file, error or decision. Prefer the project or feature name if one "
-    "appears.";
+    "sentence, no \"Discussion of…\".";
 
 // Knowledge trigger. No placeholders.
 inline constexpr std::string_view PROMPT_KNOWLEDGE_TRIGGER =
     "Write a TRIGGER for the stored memory below: one short line, phrased "
-    "as the question someone would ask, or the situation they would be "
-    "in, when this memory should come back up. Use the words a future "
-    "asker would use, not the memory's own wording where they differ. Do "
-    "not state the decision or its answer. Example: for \"Use unix socket "
-    "for the daemon API, not TCP\" the trigger is \"How should clients "
-    "connect to the Ragger daemon?\" Output the line only: no quotes, no "
-    "prefix.";
+    "as the question someone would ask, or the situation they'd be in, when "
+    "this memory should come back up. Use the words a future asker would "
+    "use, not the memory's own wording where they differ. Do not state the "
+    "decision or its answer. Example: for \"Use unix socket for the daemon "
+    "API, not TCP\" the trigger is \"How should clients connect to the Ragger "
+    "daemon?\" Output the line only: no quotes, no prefix.";
 
 // =====================================================================
 // Config schema — single source of truth for CLI + dashboard.
