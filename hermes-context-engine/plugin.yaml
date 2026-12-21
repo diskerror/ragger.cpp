@@ -1,0 +1,3 @@
+name: ragger_context
+version: 0.1.0
+description: "Ragger context engine — Stage 1 probe: observes the lifecycle, compacts nothing."
