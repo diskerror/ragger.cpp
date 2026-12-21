@@ -19,27 +19,15 @@ namespace {
 // Resolve the system prompt: INI/config `summarizer_prompt` overrides the
 // built-in default. Empty (or missing) uses the default; any non-empty value
 // is passed to the model as-is, including a single space to suppress it.
-// PHASE9B step 3a: vformat throws std::format_error on a malformed prompt;
-// that must not escape (an escaping exception skips the caller's failure
-// bookkeeping, so the same turn would re-queue every tick forever). On a bad
-// prompt behave exactly like an inference failure: warn, return "".
-// X10 (M13): '' is the failure sentinel — a caller that receives it must
-// return its own failure value WITHOUT issuing the request (never drop the
-// system message and send the call anyway). A prompt that formats to
-// something non-empty is passed through as-is, including the single space
-// that suppresses the system prompt.
-std::string build_system_prompt(const std::string& raw_prompt,
-                                std::size_t target_chars, std::size_t hard_cap) {
-    try {
-        return std::vformat(
-            raw_prompt.empty()
-                ? lang::PROMPT_TURN_SUMMARY
-                : std::string_view(raw_prompt),
-            std::make_format_args(target_chars, hard_cap));
-    } catch (const std::exception& e) {
-        Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
-        return "";
-    }
+// The round-2 prompts carry no {} placeholders (length is enforced
+// caller-side), so there is nothing to format and nothing that can throw: the
+// old try/catch around the format call (PHASE9B 3a) is gone. The built-in is
+// always non-empty, so this never returns ""; callers keep their empty-check
+// only as a defensive guard (X10: an empty system prompt must never reach the
+// model).
+std::string build_system_prompt(const std::string& raw_prompt) {
+    return raw_prompt.empty() ? std::string(lang::PROMPT_TURN_SUMMARY)
+                              : raw_prompt;
 }
 
 // S26 (C m12): the summary size contract in ONE place (it used to be copied
@@ -51,18 +39,17 @@ struct SummaryBudget {
 };
 
 SummaryBudget make_budget(std::size_t source_chars) {
-    // Defaults: target = 30%, hard cap = 60%.  Both are floored at 40 chars
-    // so trivially short exchanges are never squeezed to nothing.
+    // Defaults come from lang::SUMMARY_TARGET_PCT / SUMMARY_MAX_PCT (kept next
+    // to the prompts). Both are floored at 40 chars so trivially short
+    // exchanges are never squeezed to nothing.
     // hard_cap is clamped to >= target_chars so the constraint is never
     // impossible (e.g. if the user sets target_pct > max_pct by accident).
-    constexpr int kDefaultTargetPct = 30;
-    constexpr int kDefaultMaxPct    = 60;
     constexpr std::size_t kMinChars = 40;
 
     const int tpct = (config().summarizer_target_pct > 0)
-                         ? config().summarizer_target_pct : kDefaultTargetPct;
+                         ? config().summarizer_target_pct : lang::SUMMARY_TARGET_PCT;
     const int mpct = (config().summarizer_max_pct > 0)
-                         ? config().summarizer_max_pct    : kDefaultMaxPct;
+                         ? config().summarizer_max_pct    : lang::SUMMARY_MAX_PCT;
 
     SummaryBudget b;
     b.target_chars =
@@ -72,33 +59,22 @@ SummaryBudget make_budget(std::size_t source_chars) {
     return b;
 }
 
-std::string system_prompt(const SummaryBudget& b) {
-    return build_system_prompt(config().summarizer_prompt, b.target_chars, b.hard_cap);
+std::string system_prompt() {
+    return build_system_prompt(config().summarizer_prompt);
 }
 
 // LR S64: summarize_texts gets its OWN template (R9 / new gap 8). The turn summary
 // prompt reused verbatim over concatenated turn-summary texts produced narrative
 // junk ("The assistant confirmed...", wrapping quotes, wrong pronouns)
-// because it never said the input is a SPAN OF SUMMARIES. {N} is
-// substituted with the member count before vformat; the two remaining {}
-// slots are the same target/cap pair as the turn-summary prompt, filled the same
-// way, under the same vformat-in-try rule (PHASE9B 3a: a format error must
-// not escape — behave like an inference failure).
+// because it never said the input is a SPAN OF SUMMARIES. The round-2 episode
+// prompt carries no placeholders (no {N}, no target/cap pair): length is
+// enforced caller-side, so there is nothing to format and nothing that can
+// throw, so the old try/catch around the format call (PHASE9B 3a) is gone.
 // The default template is lang::PROMPT_EPISODE_SUMMARY; summarizer_episode_prompt
 // overrides it (empty = default).
-std::string build_episode_prompt(std::size_t n, const SummaryBudget& b) {
-    try {
-        const std::string& raw = config().summarizer_episode_prompt;
-        std::string t(raw.empty() ? lang::PROMPT_EPISODE_SUMMARY
-                                  : std::string_view(raw));
-        const auto pos = t.find("{N}");
-        if (pos != std::string::npos)
-            t.replace(pos, 3, std::to_string(n));
-        return std::vformat(t, std::make_format_args(b.target_chars, b.hard_cap));
-    } catch (const std::exception& e) {
-        Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
-        return "";
-    }
+std::string build_episode_prompt() {
+    const std::string& raw = config().summarizer_episode_prompt;
+    return raw.empty() ? std::string(lang::PROMPT_EPISODE_SUMMARY) : raw;
 }
 
 // Stable bracketed markers Hermes prepends to system-injected user turns.
@@ -290,7 +266,7 @@ std::string summarize_transcript(
     if (turns.empty()) return "";
 
     // Summary contract: never longer than the source, target ~30% of it
-    // (make_budget's kDefaultTargetPct).
+    // (lang::SUMMARY_TARGET_PCT via make_budget).
     // Short exchanges (slash commands like /exit, single-line greetings)
     // can't be compressed — return them verbatim and skip inference.
     std::string conversation;
@@ -319,7 +295,7 @@ std::string summarize_transcript(
     const SummaryBudget budget = make_budget(source_chars);
     const std::size_t hard_cap = budget.hard_cap;
 
-    const std::string system_text = system_prompt(budget);
+    const std::string system_text = system_prompt();
     // X10 (M13): build_system_prompt's promise is "on a bad prompt behave
     // exactly like an inference failure" — so the caller must NOT send the
     // request. Dropping the empty system message instead let the call go out
@@ -383,7 +359,7 @@ std::string summarize_texts(
     const SummaryBudget budget = make_budget(source_chars);
     const std::size_t hard_cap = budget.hard_cap;
 
-    const std::string system_text = build_episode_prompt(texts.size(), budget);
+    const std::string system_text = build_episode_prompt();
     // X10 (M13): same rule as summarize_transcript — an episode prompt that
     // cannot be built is an inference failure, not a prompt-less request. The
     // built-in template is always well-formed, so this guard is unreachable

@@ -581,7 +581,9 @@ constexpr const char* ERR_PERMISSION_DENIED_SIGNAL= "Permission denied: cannot s
 // Kept next to the summarizer prompts below because the prompt wording and the
 // length budget are chosen together: the round-2 prompts enforce length
 // caller-side instead of asking for it in the text, so a prompt and its budget
-// only make sense as a pair. Nothing reads these yet; later steps wire them in.
+// only make sense as a pair. SUMMARY_TARGET_PCT / SUMMARY_MAX_PCT are read by
+// make_budget (summarizer.cpp); SUMMARY_ALARM_PCT and SUMMARY_MIN_WORDS are
+// wired in by later steps.
 // The minimum-words floor is 1, not 0 on purpose: 0 disables the floor, and a
 // genuine one-word turn ("Pleasantries") should be stored as-is rather than
 // summarized.
@@ -596,61 +598,33 @@ inline constexpr int SUMMARY_MIN_WORDS  = 1;   // a source of at most this many 
 // English is only the built-in default: a model usually understands it even
 // when summarizing text in another language, but it may also answer in the
 // language of the instruction, so anyone can override a prompt in their own
-// language (same placeholders). Written by a frontier model, not tuned to any
+// language. The built-in prompts carry no placeholders — length is enforced
+// caller-side. Written by a frontier model, not tuned to any
 // particular local model: see docs/configuration.md.
 
-// Turn summary. Two {} placeholders: target chars, hard cap.
+// Turn summary. No placeholders: length is enforced caller-side, not asked
+// for in the text, because the tested models ignored word and character
+// targets outright (the budget lives in summarizer.cpp). Round-2 wording,
+// tested in InferLab against 7 local models x 6 real episodes at temperature
+// 0 (~/Desktop/InferLab-episode-sources/runs/prompts-round2). Two choices are
+// deliberate. No actor attribution: naming who said a thing produced confident
+// wrong attributions, while omitting it cannot be wrong and the raw turns hold
+// the exact wording; what survives is the *status* of an idea, which cannot be
+// recovered without re-reading the whole exchange. And "Begin with the subject"
+// is load-bearing, not style: the embedder truncates at 128 tokens (~500
+// characters), so a summary that opens with preamble embeds the preamble.
 inline constexpr std::string_view PROMPT_TURN_SUMMARY =
-    "Summarize this exchange into a concise memory entry, in third person "
-    "past tense. Keep who said what: record the user's questions, "
-    "requests, decisions and corrections as the user's; record the "
-    "assistant's proposals, findings and actions as the assistant's. A "
-    "proposal is not a decision unless the user accepted it in this "
-    "exchange. Keep concrete names, numbers, file names and conclusions; "
-    "drop pleasantries and narration. Target about {} characters; never "
-    "exceed {}. If the exchange is trivial (a single command like /exit, "
-    "a one-line greeting), reply with a short phrase.";
-
-// Episode summary. {N} = member count, then two {}: target chars, hard cap.
-inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
-    "You are given {N} consecutive summaries of one conversation span. "
-    "Write a single standalone summary of the whole span that keeps every "
-    "decision, configuration choice, technical fact, name, and date. Do "
-    "not invent anything that is not present in the input. Do not use "
-    "headers, do not wrap the text in quotation marks, and refer to the "
-    "parties by role (the user, the assistant), never by pronoun. The "
-    "summary must never be longer than the input. Target about {} "
-    "characters; never exceed {}.";
-
-// ---- candidate prompts, round 2 (2026-12-21) --------------------------------
-// Tested in InferLab against 7 local models x 6 real episodes at temperature 0
-// (~/Desktop/InferLab-episode-sources/runs/prompts-round2). NOT WIRED IN yet:
-// nothing reads these two. They are parked here so the wording is under version
-// control while the remaining prompts (session title, knowledge trigger) are
-// still being discussed.
-//
-// Differences from the V1 prompts above, all deliberate:
-//  - No {} placeholders. Length is enforced caller-side, not asked for in the
-//    prompt: the tested models ignored word and character targets outright.
-//  - No actor attribution. Naming who said a thing produced confident wrong
-//    attributions; omitting it cannot be wrong, and the raw turns hold the
-//    exact wording. What survives is the *status* of an idea, which cannot be
-//    recovered without re-reading the whole exchange.
-//  - "Begin with the subject" is load-bearing, not style: the embedder
-//    truncates at 128 tokens (~500 characters), so a summary that opens with
-//    preamble embeds the preamble.
-
-// Turn summary, round 2. No placeholders.
-inline constexpr std::string_view PROMPT_TURN_SUMMARY_V2 =
     "Summarize the following text. Begin with the subject. Retain specific "
     "information: file names, identifiers, numbers, and decisions. Say "
     "whether something was decided, proposed, or rejected. Stay in third "
     "person. Do not invent anything.";
 
-// Episode summary, round 2. No placeholders. An episode is an index into its
-// member turn summaries, so it carries enough hooks to decide whether to open
-// them, and no more.
-inline constexpr std::string_view PROMPT_EPISODE_SUMMARY_V2 =
+// Episode summary. No placeholders (same caller-side length rule as the turn
+// summary). An episode is an index into its member turn summaries, so it
+// carries enough hooks to decide whether to open them, and no more. Round-2
+// wording, tested alongside PROMPT_TURN_SUMMARY: see its comment for the
+// InferLab run and the no-attribution / begin-with-subject reasoning.
+inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
     "Summarize the following text. Begin with the subject. Retain only "
     "enough specific information so that the reader will know if the source "
     "summaries are worth looking up. Say whether something was decided, "

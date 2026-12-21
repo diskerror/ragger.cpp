@@ -517,34 +517,25 @@ void p10_summarizer_no_endpoint(const std::string& base) {
     std::println(" ok");
 }
 
-// S26 (C m12): pin the EXACT system-prompt text produced by the shared
-// budget formula for both public summarize entry points. The transcript
-// expectation was captured pre-refactor; the TEXTS expectation is the
-// LR S64 episode template (its own prompt, {N} substituted, same budget
-// fill). Extraction of SummaryBudget/make_budget must keep the arithmetic.
+// S26 (C m12): pin the EXACT system-prompt text on the wire for both public
+// summarize entry points. P2 replaced the V1 prompts with the round-2 wording
+// and removed the budget fill from the text (no {} slots, no {N}: length is
+// enforced caller-side), so these expectations are the lang/en.h constants
+// verbatim — the budget formula no longer appears in the prompt.
 void p10_summarizer_budget_prompt() {
     std::println("  p10_summarizer_budget_prompt...");
 
     // --- canned expectations ------------------------------------------------
     static const std::string EXPECTED_TRANSCRIPT_PROMPT =
-        "Summarize this exchange into a concise memory entry, in third person "
-        "past tense. Keep who said what: record the user's questions, "
-        "requests, decisions and corrections as the user's; record the "
-        "assistant's proposals, findings and actions as the assistant's. A "
-        "proposal is not a decision unless the user accepted it in this "
-        "exchange. Keep concrete names, numbers, file names and conclusions; "
-        "drop pleasantries and narration. Target about 44 characters; never "
-        "exceed 89. If the exchange is trivial (a single command like /exit, "
-        "a one-line greeting), reply with a short phrase.";
+        "Summarize the following text. Begin with the subject. Retain specific "
+        "information: file names, identifiers, numbers, and decisions. Say "
+        "whether something was decided, proposed, or rejected. Stay in third "
+        "person. Do not invent anything.";
     static const std::string EXPECTED_TEXTS_PROMPT =
-        "You are given 2 consecutive summaries of one conversation span. "
-        "Write a single standalone summary of the whole span that keeps every "
-        "decision, configuration choice, technical fact, name, and date. Do "
-        "not invent anything that is not present in the input. Do not use "
-        "headers, do not wrap the text in quotation marks, and refer to the "
-        "parties by role (the user, the assistant), never by pronoun. The "
-        "summary must never be longer than the input. Target about 40 "
-        "characters; never exceed 58.";
+        "Summarize the following text. Begin with the subject. Retain only "
+        "enough specific information so that the reader will know if the source "
+        "summaries are worth looking up. Say whether something was decided, "
+        "proposed, or rejected. Stay in third person. Do not invent anything.";
 
     // --- fake OpenAI endpoint: captures request bodies, replies SUMMARY ---
     int ls = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -998,12 +989,13 @@ void p9b_test_bad_prompt_no_escape(const std::string& base) {
     std::println(" OK");
 }
 
-// X10 (M13): a malformed `summarizer_prompt` must behave EXACTLY like an
-// inference failure, which is what build_system_prompt's comment promises.
-// That means BOTH halves: the failure value AND no request at all — at HEAD
-// the empty prompt was dropped from the message list and the request went out
-// with no system message, so a result was accepted (and stored) instead of the
-// caller's failure bookkeeping running.
+// X10 (M13) pinned that a malformed `summarizer_prompt` must behave EXACTLY
+// like an inference failure, because build_system_prompt ran std::vformat and
+// a format error must not escape. P2 removed the formatting entirely (the
+// round-2 prompts carry no placeholders), so there is nothing that can throw:
+// an override is now passed to the model VERBATIM, braces included. The
+// surviving half of the contract: the built-in default is never empty, so a
+// system message always reaches the model.
 void x10_test_bad_prompt_sends_no_request() {
     std::println("  x10_test_bad_prompt_sends_no_request...");
     StubChat stub("SUMMARY");
@@ -1020,33 +1012,25 @@ void x10_test_bad_prompt_sends_no_request() {
             c.summarizer_prompt = p; return true; }));
     };
 
-    // Unbalanced brace, and an out-of-range argument index: both make
-    // std::vformat throw, so the prompt cannot be built.
-    for (const std::string& bad : {std::string("{"), std::string("{9}")}) {
-        set_prompt(bad);
+    // P2: braces are literal text now — the override reaches the model
+    // unchanged and exactly one request goes out with it.
+    for (const std::string& raw : {std::string("{"), std::string("{9}"),
+                                   std::string("summarize in {} chars, max {}")}) {
+        set_prompt(raw);
         const int before = stub.calls.load();
         bool threw = false;
         std::string out;
         try { out = summarize_transcript(*inf, turns); }
         catch (...) { threw = true; }
-        CHECK(!threw);                            // must not escape (PHASE9B 3a)
-        CHECK(out.empty());                       // the inference-failure value
-        CHECK(stub.calls.load() == before);       // ...and NO request issued
+        CHECK(!threw);                              // nothing can throw anymore
+        CHECK(out == "SUMMARY");                    // the request went out
+        CHECK(stub.calls.load() == before + 1);
+        CHECK(stub.system_of(static_cast<size_t>(before)) == raw);
     }
 
-    // Control with a valid prompt: exactly one request, system message present.
-    set_prompt("summarize in {} chars, max {}");
-    const int t_before = stub.calls.load();
-    const auto ok = summarize_transcript(*inf, turns);
-    CHECK(ok == "SUMMARY");
-    CHECK(stub.calls.load() == t_before + 1);
-    CHECK(!stub.system_of(static_cast<size_t>(t_before)).empty());
-
     // summarize_texts carries its OWN built-in episode prompt (LR S64), which
-    // config cannot malform: pin that the valid prompt still sends exactly one
-    // request with a system message (the empty-prompt guard is the same two
-    // lines in that function; proven by the negative control in the step
-    // report, since no config value can reach it).
+    // config cannot malform: pin that it still sends exactly one request with
+    // a system message.
     const int e_before = stub.calls.load();
     const auto ok2 = ragger::summarize_texts(*inf, {
         "First summary about the Beelink deployment and its Vulkan builds.",
@@ -1222,12 +1206,11 @@ void lr62_test_copy_provenance(const std::string& base) {
 
 // LR S64: summarize_texts gets its OWN episode prompt (the turn-summary prompt
 // reused verbatim over concatenated summaries produced narrative junk).
-// The prompt must: name the input as N consecutive summaries of one span
-// (N substituted), demand a standalone summary keeping decisions /
-// configuration / technical facts / names / dates, forbid invention,
-// headers, wrapping quotes, demand role references, forbid longer-than-
-// input, and carry the two filled size slots. summarize_transcript keeps
-// the turn-summary prompt (pinned by p10_summarizer_budget_prompt).
+// P2 replaced it with the round-2 wording: no {N} member count, no size slots
+// (length is enforced caller-side). The prompt must still be distinct from the
+// turn-summary prompt, begin with the subject, point the reader at the member
+// turn summaries, record the status of an idea, stay third person, and forbid
+// invention.
 void lr64_test_episode_prompt() {
     std::println("  lr64_test_episode_prompt...");
     StubChat stub("SUMMARY");
@@ -1242,34 +1225,25 @@ void lr64_test_episode_prompt() {
     CHECK(stub.calls.load() == 1);
 
     const std::string p = stub.system_of(0);
-    // Not the turn-summary prompt anymore.
-    CHECK(p.find("Summarize this exchange into a concise memory entry") ==
-          std::string::npos);
-    // N substituted: three inputs -> "3 consecutive summaries".
-    CHECK(p.find("3 consecutive summaries") != std::string::npos);
-    // The required clauses.
-    CHECK(p.find("standalone") != std::string::npos);
-    CHECK(p.find("decision") != std::string::npos);
-    CHECK(p.find("configuration") != std::string::npos);
-    CHECK(p.find("technical fact") != std::string::npos);
-    CHECK(p.find("name") != std::string::npos);
-    CHECK(p.find("date") != std::string::npos);
+    // Not the turn-summary prompt: its distinctive clause must be absent.
+    CHECK(p.find("Retain specific information") == std::string::npos);
+    // The round-2 clauses.
+    CHECK(p.find("Begin with the subject") != std::string::npos);
+    CHECK(p.find("worth looking up") != std::string::npos);
+    CHECK(p.find("decided") != std::string::npos);
+    CHECK(p.find("proposed") != std::string::npos);
+    CHECK(p.find("rejected") != std::string::npos);
+    CHECK(p.find("third person") != std::string::npos);
     CHECK(p.find("invent") != std::string::npos);
-    CHECK(p.find("header") != std::string::npos);
-    CHECK(p.find("quotation mark") != std::string::npos);
-    CHECK(p.find("role") != std::string::npos);
-    CHECK(p.find("longer than the input") != std::string::npos);
-    // The two size slots are filled (budget: 183 chars -> target 54, cap 109).
-    CHECK(p.find("Target about 54 characters") != std::string::npos);
-    CHECK(p.find("never exceed 109") != std::string::npos);
-    // No unfilled placeholder survived.
+    // P2: no placeholders of any kind — nothing to fill, none may survive.
     CHECK(p.find('{') == std::string::npos);
     CHECK(p.find('}') == std::string::npos);
     std::println(" ok");
 }
 
-// summarizer_episode_prompt overrides the built-in episode prompt: {N} is the
-// member count, the two {} are the size slots; empty goes back to the default.
+// summarizer_episode_prompt overrides the built-in episode prompt. P2 removed
+// the {N}/{} formatting: an override is passed through verbatim (braces are
+// literal text); empty goes back to the round-2 default.
 void x28_test_episode_prompt_override() {
     std::println("  x28_test_episode_prompt_override...");
     const std::vector<std::string> texts = {
@@ -1282,18 +1256,18 @@ void x28_test_episode_prompt_override() {
         auto inf = stub.client();
         CHECK(ragger::summarize_texts(*inf, texts) == "SUMMARY");
         const std::string p = stub.system_of(0);
-        CHECK(p.find("X28EPISODE of 2 items, aim ") == 0);
-        CHECK(p.find("consecutive summaries") == std::string::npos);
-        CHECK(p.find('{') == std::string::npos);
+        CHECK(p == "X28EPISODE of {N} items, aim {} cap {}");   // verbatim (P2)
     }
-    // A malformed value behaves like an inference failure (nothing sent).
+    // P2: braces are literal — a value that used to malform the format call is
+    // now sent as-is (nothing throws, so the inference-failure path is gone).
     CHECK(ragger::update_config([](ragger::Config& c) {
         c.summarizer_episode_prompt = "{"; return true; }));
     {
         StubChat stub("SUMMARY");
         auto inf = stub.client();
-        (void)ragger::summarize_texts(*inf, texts);
-        CHECK(stub.calls.load() == 0);
+        CHECK(ragger::summarize_texts(*inf, texts) == "SUMMARY");
+        CHECK(stub.calls.load() == 1);
+        CHECK(stub.system_of(0) == "{");
     }
     CHECK(ragger::update_config([](ragger::Config& c) {
         c.summarizer_episode_prompt = ""; return true; }));
@@ -1301,7 +1275,7 @@ void x28_test_episode_prompt_override() {
         StubChat stub("SUMMARY");
         auto inf = stub.client();
         (void)ragger::summarize_texts(*inf, texts);
-        CHECK(stub.system_of(0).find("2 consecutive summaries") != std::string::npos);
+        CHECK(stub.system_of(0).find("worth looking up") != std::string::npos);
     }
     std::println(" ok");
 }
