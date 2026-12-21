@@ -609,6 +609,40 @@ inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
     "summary must never be longer than the input. Target about {} "
     "characters; never exceed {}.";
 
+// ---- candidate prompts, round 2 (2026-12-21) --------------------------------
+// Tested in InferLab against 7 local models x 6 real episodes at temperature 0
+// (~/Desktop/InferLab-episode-sources/runs/prompts-round2). NOT WIRED IN yet:
+// nothing reads these two. They are parked here so the wording is under version
+// control while the remaining prompts (session title, knowledge trigger) are
+// still being discussed.
+//
+// Differences from the V1 prompts above, all deliberate:
+//  - No {} placeholders. Length is enforced caller-side, not asked for in the
+//    prompt: the tested models ignored word and character targets outright.
+//  - No actor attribution. Naming who said a thing produced confident wrong
+//    attributions; omitting it cannot be wrong, and the raw turns hold the
+//    exact wording. What survives is the *status* of an idea, which cannot be
+//    recovered without re-reading the whole exchange.
+//  - "Begin with the subject" is load-bearing, not style: the embedder
+//    truncates at 128 tokens (~500 characters), so a summary that opens with
+//    preamble embeds the preamble.
+
+// Turn summary, round 2. No placeholders.
+inline constexpr std::string_view PROMPT_TURN_SUMMARY_V2 =
+    "Summarize the following text. Begin with the subject. Retain specific "
+    "information: file names, identifiers, numbers, and decisions. Say "
+    "whether something was decided, proposed, or rejected. Stay in third "
+    "person. Do not invent anything.";
+
+// Episode summary, round 2. No placeholders. An episode is an index into its
+// member turn summaries, so it carries enough hooks to decide whether to open
+// them, and no more.
+inline constexpr std::string_view PROMPT_EPISODE_SUMMARY_V2 =
+    "Summarize the following text. Begin with the subject. Retain only "
+    "enough specific information so that the reader will know if the source "
+    "summaries are worth looking up. Say whether something was decided, "
+    "proposed, or rejected. Stay in third person. Do not invent anything.";
+
 // Session title. No placeholders: the length is stated in the text.
 inline constexpr std::string_view PROMPT_SESSION_TITLE =
     "Name this conversation session from the summaries below. Reply with "
