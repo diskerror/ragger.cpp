@@ -22,6 +22,21 @@ namespace fs = std::filesystem;
         {"dimensions",      "embedding_dims"},
     };
 
+    /// `settings` keys retired by the summarizer-prompt consolidation: the
+    /// four prompt overrides and the four length knobs. Their values now live
+    /// in `lang/en.h` only, so rows left in existing databases are dead data,
+    /// not a schema change — no db_version gate, no migration leg.
+    static constexpr const char* kRetiredSettingKeys[] = {
+        "summarizer_prompt",
+        "summarizer_episode_prompt",
+        "summarizer_title_prompt",
+        "summarizer_trigger_prompt",
+        "summarizer_target_pct",
+        "summarizer_max_pct",
+        "summarizer_min_words",
+        "summarizer_max_tokens",
+    };
+
 
     /// Users + settings tables — declarative, no in-place migration
     /// (single-user app; pre-v2 data is exported out-of-band). `users` mirrors
@@ -89,6 +104,24 @@ namespace fs = std::filesystem;
                 }
             }
             exec(std::format("DELETE FROM settings WHERE key = '{0}'", m.setting));
+        }
+
+        // One-time, idempotent delete of the retired summarizer settings rows
+        // — same shape as the move above: gated on the rows existing, not on
+        // db_version, so it is safe on every open including an already-clean
+        // database. A non-empty value is logged at info before the DELETE:
+        // the live database holds four hand-customized prompts (~1,500 chars
+        // total) and this log line is the only surviving copy of that wording.
+        for (const char* key : kRetiredSettingKeys) {
+            Stmt s(db, "SELECT value FROM settings WHERE key = ?");
+            s.bind(1, key);
+            if (auto sv = s.step() ? s.column_text_opt(0) : std::nullopt) {
+                if (!sv->empty()) {
+                    Diskerror::Logger::info(std::format(
+                        "deleting retired setting {} (value: {})", key, *sv));
+                }
+            }
+            exec(std::format("DELETE FROM settings WHERE key = '{}'", key));
         }
     }
 
