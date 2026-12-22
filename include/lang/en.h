@@ -593,14 +593,14 @@ inline constexpr int SUMMARY_ALARM_PCT  = 10;  // below this the summary is susp
 inline constexpr int SUMMARY_MIN_WORDS  = 1;   // a source of at most this many words is copied verbatim, never sent to the model
 
 // ---- built-in summarizer prompts --------------------------------------------
-// Model instructions, used when the matching summarizer_*_prompt setting is
-// empty. They live here so all of Ragger's English text is in one place. The
-// English is only the built-in default: a model usually understands it even
-// when summarizing text in another language, but it may also answer in the
-// language of the instruction, so anyone can override a prompt in their own
-// language. The built-in prompts carry no placeholders — length is enforced
-// caller-side. Written by a frontier model, not tuned to any
-// particular local model: see docs/configuration.md.
+// Model instructions for the four summarizer jobs. P3 retired the
+// summarizer_*_prompt settings that used to override them: these constants are
+// now the only source. They live here so all of Ragger's English text is in
+// one place. A model usually understands English even when summarizing text in
+// another language, but it may also answer in the language of the instruction.
+// The prompts carry no placeholders — length is enforced caller-side. Written
+// by a frontier model, not tuned to any particular local model: see
+// docs/configuration.md.
 
 // Turn summary. No placeholders: length is enforced caller-side, not asked
 // for in the text, because the tested models ignored word and character
