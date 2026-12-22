@@ -124,15 +124,24 @@ the sole inference section going forward.)
 | `model`      | `qwen3-4b-instruct-2507`       | Model name the summarizer asks for. |
 | `api_url`    | `http://localhost:1234/v1`    | OpenAI-compatible base URL. Default targets LM Studio's localhost convention. |
 | `api_key`    | *(empty)*                     | Bearer key for the endpoint, if it needs one.   |
-| `max_tokens` | `1024`                         | Cap for a single summarization call.            |
-| `target_pct` | `40`                           | Target summary length as % of the raw turn. `0` = built-in default of 30%. |
-| `max_pct`    | `60`                           | Hard cap as % of the raw turn. `0` = built-in default of 60%. |
-| `prompt`     | *(built-in default)*           | System prompt sent to the summarizer. Quote it to protect `#` from being read as a comment. Two `{}` placeholders (target chars, hard cap) are required if you override it. Set to a single space `" "` to suppress the system prompt entirely. |
-| `episode_prompt` | *(built-in default)* | System prompt for summarizing an episode from its turn summaries. `{N}` is replaced by the number of summaries; two `{}` (target chars, hard cap) are then required. |
-| `title_prompt` | *(built-in default)* | System prompt for naming a session (Name sessions job). No placeholders; state the wanted title length in the text (the built-in default asks for 3 to 8 words). |
-| `trigger_prompt` | *(built-in default)* | System prompt for drafting a decision's or insight's trigger (Back-fill triggers job). No placeholders. |
 
-**About the built-in prompts.** The turn, episode, session-title and trigger prompts were written by a frontier model (Claude) and have **not** been tuned against any particular local model. Only the turn prompt's attribution rule ("a proposal is not a decision unless the user accepted it") answers a failure seen in real summaries; the episode, title and trigger prompts are first drafts (the episode prompt is the older LR S64 text). Small models differ in how closely they follow format instructions (title length, "output the line only", the trigger example). Test them on your own model before back-filling a whole database: run the job on a handful of rows, read the results, then adjust the prompt setting. The prompts are settings so you can change them without a rebuild. Existing summaries are never rewritten automatically. The default texts live in `include/lang/en.h` (`PROMPT_TURN_SUMMARY`, `PROMPT_EPISODE_SUMMARY`, `PROMPT_SESSION_TITLE`, `PROMPT_KNOWLEDGE_TRIGGER`).
+**Prompts and length budget are fixed in the source.** The four prompts
+(turn, episode, session title, trigger) are no longer user-editable, and
+neither are the length numbers: target 30% of the source, hard cap 70%,
+collapse alarm 10%, min-words floor 1. The wording and the length budget
+were tuned **together** against local models (round-2 prompt testing); a
+half-changed pair — new wording over old numbers, or a drifted override —
+produced the failures this change fixes. The texts and numbers live in
+`include/lang/en.h` (`PROMPT_TURN_SUMMARY`, `PROMPT_EPISODE_SUMMARY`,
+`PROMPT_SESSION_TITLE`, `PROMPT_KNOWLEDGE_TRIGGER`, `SUMMARY_TARGET_PCT`,
+`SUMMARY_MAX_PCT`, `SUMMARY_ALARM_PCT`, `SUMMARY_MIN_WORDS`). The eight
+settings that used to override them (the four prompt overrides and the four
+length knobs `target_pct`, `max_pct`, `min_words`, `max_tokens`) are retired.
+Their rows are deleted from existing databases at next open, each non-empty
+value logged at info first. A finished summary under 10% of its source is
+logged at warn — measurement only; the fix for a collapsed large source is
+splitting the source, not regenerating. Existing summaries are never
+rewritten automatically.
 
 **Choosing a model.** Summarization is a short, low-complexity task —
 model quality matters far less than model speed.
@@ -145,12 +154,12 @@ model quality matters far less than model speed.
   with reasoning enabled, etc.). They spend 200–300 tokens on internal
   chain-of-thought before writing a single output token — summaries
   take 30–60× longer for no quality gain on this task.
-- **Keep `max_tokens` at 1024 or below.** The summarizer targets a
-  fraction of the source length and caps well under it. 1024 tokens is
-  generous for any single turn. Requesting more wastes KV cache and
-  will crash GGUF models loaded in LM Studio with `parallel > 1`
-  (each slot's budget is `context_length / parallel`; requesting more
-  than that causes LM Studio to drop the connection with no error body).
+- **`max_tokens` is derived, not configured.** Each summarization request
+  asks for just enough tokens to express the hard cap (70% of the source):
+  4 chars/token rounded up, plus 10% headroom. GGUF models loaded in LM
+  Studio with `parallel > 1` split the KV budget per slot
+  (`context_length / parallel`); a request over a slot's budget makes LM
+  Studio drop the connection with no error body.
 - **If using a GGUF model, set `parallel = 1` in LM Studio.** Ragger's
   summarizer never runs concurrent requests, so there is no benefit to
   parallel slots — and each slot you add divides the KV budget.

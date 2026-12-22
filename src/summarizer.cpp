@@ -50,6 +50,26 @@ int max_tokens_for_chars(std::size_t chars) {
     return static_cast<int>(tokens + (tokens + 9) / 10);   // +10%, rounded up
 }
 
+// P6 collapse alarm: this exists to MEASURE how often large sources collapse
+// — a finished model summary under lang::SUMMARY_ALARM_PCT of its source is
+// logged once at warn (source length, summary length, percentage). Alarm
+// only: no retry, no re-prompt, no padding. Models asked to lengthen a
+// summary pad it, which is worse than a short one; the intended fix for a
+// collapsed large source is splitting the source, not regenerating. An empty
+// summary is the caller's failure path, not a collapse, so it is skipped.
+// The turn/episode id is not in scope at this layer, so the line carries
+// lengths only.
+void alarm_if_collapsed(std::size_t source_chars, std::size_t summary_chars) {
+    if (source_chars == 0 || summary_chars == 0) return;
+    if (summary_chars * 100 >=
+        source_chars * static_cast<std::size_t>(lang::SUMMARY_ALARM_PCT))
+        return;
+    Diskerror::Logger::warn(std::format(
+        "[summarizer] summary collapsed below alarm: source {} chars, "
+        "summary {} chars ({}% of source)",
+        source_chars, summary_chars, summary_chars * 100 / source_chars));
+}
+
 // The turn-summary system prompt is always lang::PROMPT_TURN_SUMMARY. P3
 // retired the turn-prompt override setting, so there is no override to choose
 // between and the old build_system_prompt(override) helper is gone. The
@@ -313,6 +333,7 @@ std::string summarize_transcript(
         Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
         return "";
     }
+    alarm_if_collapsed(source_chars, result.size());
 
     // Enforce the contract. If the model ignored the cap, prefer a
     // concatenation of the source turns (it's already shorter than the
@@ -375,6 +396,7 @@ std::string summarize_texts(
         Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
         return "";
     }
+    alarm_if_collapsed(source_chars, result.size());
 
     if (result.size() > hard_cap)
         return utf8_safe_prefix(result, hard_cap);
