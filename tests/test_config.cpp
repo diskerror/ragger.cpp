@@ -432,9 +432,9 @@ void p9a_test_shipped_defaults_applied() {
     ragger::Config d = ragger::default_config();
     CHECK(d.summarizer_model == "qwen3-4b-instruct-2507");
     CHECK(d.summarizer_api_url == "http://localhost:1234/v1");
-    CHECK(d.summarizer_max_tokens == 1024);
-    CHECK(d.summarizer_target_pct == 40);
-    CHECK(d.summarizer_max_pct == 60);
+    // P4 retired summarizer_max_tokens / summarizer_target_pct /
+    // summarizer_max_pct: the fields are gone, the length budget lives in
+    // lang:: constants and the max tokens are derived per call.
     CHECK(d.embedding_model == "sentence-transformers/all-MiniLM-L12-v2");
     CHECK(d.embedding_dimensions == 384);
     CHECK(d.embedding_vector_type == "f16");
@@ -507,22 +507,18 @@ void p9b_test_summarizer_prompt_validation() {
     std::println(" OK");
 }
 
-// S26 (C m12): the two percent knobs are documented 1-100 — values outside
-// that range are rejected at the door (same mechanism as the prompt check;
-// see the deviation note in the step report).
+// P4 retired summarizer_target_pct / summarizer_max_pct: the keys are gone
+// from the schema, so validation rejects them as unknown keys. The surviving
+// contract pinned here: other Integer keys keep accepting any int (no
+// accidental range creep).
 void p10_pct_validation() {
     std::print("  p10_pct_validation...\n");
     auto ok = [](std::string_view k, std::string_view v) {
         return ragger::validate_config_value(k, v).has_value();
     };
     for (const char* key : {"summarizer_target_pct", "summarizer_max_pct"}) {
-        CHECK(ok(key, "1"));
-        CHECK(ok(key, "100"));
-        CHECK(!ok(key, "0"));
-        CHECK(!ok(key, "101"));
-        CHECK(!ok(key, "-5"));
-        CHECK(!ok(key, "abc"));      // existing int-parse path
-        CHECK(ok(key, ""));          // empty = reset to default: always valid
+        CHECK(!ok(key, "50"));         // retired: unknown key, any value rejected
+        CHECK(!ok(key, ""));           // even the reset-to-default form
     }
     // Other Integer keys keep accepting any int (no accidental range creep).
     CHECK(ok("housekeeping_interval", "0"));

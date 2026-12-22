@@ -100,8 +100,7 @@ BackfillResult backfill_turn_summary(StorageBackend& backend, InferenceClient& i
 
     const std::string label = "turn-summary-" + kind;
     const bool overwrite = kind == "regenerate";
-    const size_t floor_words =
-        static_cast<size_t>(std::max(0, config().summarizer_min_words));
+    const size_t floor_words = static_cast<size_t>(lang::SUMMARY_MIN_WORDS);
     int done = 0;
     for (const auto& c : cands) {
         check_cancel(cancel, label, res, backend);

@@ -101,9 +101,9 @@ fts_literal_enabled = true  # exact stemmed-literal term matching. Disable for
 [summarizer]
 model      = qwen3-4b-instruct-2507   # model used for turn and episode summarization
 api_url    = http://localhost:1234/v1 # default: LM Studio convention
-max_tokens = 1024
-target_pct = 40    # target summary length as % of raw turn; 0 = 30%
-max_pct    = 60    # hard cap as % of raw turn; 0 = 60%
+# P4 retired max_tokens / target_pct / max_pct: the length budget lives in
+# lang:: constants and the summary max tokens are derived per call from the
+# hard cap.
 # The system prompt is NOT set here: an empty summarizer_prompt selects the
 # built-in default (lang::PROMPT_TURN_SUMMARY in include/lang/en.h); set it from the dashboard.
 

@@ -546,10 +546,6 @@ int reload_config() {
     RELOAD(summarizer_api_url);
     RELOAD(summarizer_api_key_env);
     RELOAD(summarizer_api_key);
-    RELOAD(summarizer_max_tokens);
-    RELOAD(summarizer_target_pct);
-    RELOAD(summarizer_max_pct);
-    RELOAD(summarizer_min_words);
     // Endpoints: replace entirely if different
     if (cfg.inference_endpoints.size() != fresh.inference_endpoints.size()) {
         cfg.inference_endpoints = fresh.inference_endpoints;

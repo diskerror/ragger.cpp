@@ -25,24 +25,29 @@ struct SummaryBudget {
 };
 
 SummaryBudget make_budget(std::size_t source_chars) {
-    // Defaults come from lang::SUMMARY_TARGET_PCT / SUMMARY_MAX_PCT (kept next
-    // to the prompts). Both are floored at 40 chars so trivially short
-    // exchanges are never squeezed to nothing.
-    // hard_cap is clamped to >= target_chars so the constraint is never
-    // impossible (e.g. if the user sets target_pct > max_pct by accident).
+    // Length budget comes only from lang::SUMMARY_TARGET_PCT / SUMMARY_MAX_PCT
+    // (kept next to the prompts). P4 retired the per-setting overrides, so
+    // there is no user value to defend against any more.
+    // The std::max on hard_cap is no longer a guard against target_pct >
+    // max_pct; it is what enforces the 40-char floor interaction — hard_cap can
+    // never fall below target_chars, and target_chars already carries kMinChars.
     constexpr std::size_t kMinChars = 40;
 
-    const int tpct = (config().summarizer_target_pct > 0)
-                         ? config().summarizer_target_pct : lang::SUMMARY_TARGET_PCT;
-    const int mpct = (config().summarizer_max_pct > 0)
-                         ? config().summarizer_max_pct    : lang::SUMMARY_MAX_PCT;
-
     SummaryBudget b;
-    b.target_chars =
-        std::max(kMinChars, source_chars * static_cast<std::size_t>(tpct) / 100);
-    b.hard_cap =
-        std::max(b.target_chars, source_chars * static_cast<std::size_t>(mpct) / 100);
+    b.target_chars = std::max(kMinChars,
+        source_chars * static_cast<std::size_t>(lang::SUMMARY_TARGET_PCT) / 100);
+    b.hard_cap = std::max(b.target_chars,
+        source_chars * static_cast<std::size_t>(lang::SUMMARY_MAX_PCT) / 100);
     return b;
+}
+
+// Derive a per-call max_tokens from a hard_cap (in characters): enough tokens
+// to express the cap, plus headroom so a summary that lands exactly at the cap
+// is never cut off by the token limit. 4 chars/token is a deliberate
+// approximation for English (not a real tokenizer); round up, then add 10%.
+int max_tokens_for_chars(std::size_t chars) {
+    const std::size_t tokens = (chars + 3) / 4;            // ceil(chars / 4)
+    return static_cast<int>(tokens + (tokens + 9) / 10);   // +10%, rounded up
 }
 
 // The turn-summary system prompt is always lang::PROMPT_TURN_SUMMARY. P3
@@ -302,7 +307,8 @@ std::string summarize_transcript(
 
     std::string result;
     try {
-        result = strip_thinking(inference.chat_memory(messages));
+        result = strip_thinking(
+            inference.chat_memory(messages, max_tokens_for_chars(hard_cap)));
     } catch (const std::exception& e) {
         Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
         return "";
@@ -363,7 +369,8 @@ std::string summarize_texts(
 
     std::string result;
     try {
-        result = strip_thinking(inference.chat_memory(messages));
+        result = strip_thinking(
+            inference.chat_memory(messages, max_tokens_for_chars(hard_cap)));
     } catch (const std::exception& e) {
         Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
         return "";
@@ -401,8 +408,7 @@ MemberSummary summarize_member_texts(
         if (!joined.empty()) joined += "\n\n";
         joined += t;
     }
-    if (count_words(joined) <=
-            static_cast<size_t>(std::max(0, config().summarizer_min_words))) {
+    if (count_words(joined) <= static_cast<size_t>(lang::SUMMARY_MIN_WORDS)) {
         return {joined, inference.memory_model};   // floor: no model call
     }
 

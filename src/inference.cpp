@@ -110,14 +110,16 @@ InferenceClient InferenceClient::from_config(const Config& cfg) {
     // Summarizer endpoint (optional). When [summarizer] gives its own
     // api_url, prepend an endpoint so the summarizer model's glob is matched
     // before the general endpoints (first match wins). When no api_url is
-    // given, the summarizer model is assumed served by one of the endpoints above.
+    // given, the summarizer model is assumed served by one of the endpoints
+    // above. max_tokens is 0 here (P4 retired the per-setting knob): the
+    // summarizer derives a per-call value from its length budget instead.
     if (!cfg.summarizer_api_url.empty()) {
         std::string mm = cfg.summarizer_model.empty()
                              ? std::string("*") : cfg.summarizer_model;
         endpoints.insert(endpoints.begin(),
                          Endpoint("memory", cfg.summarizer_api_url,
                                   cfg.summarizer_api_key, mm, "",
-                                  cfg.summarizer_max_tokens));
+                                  0));
     }
 
     InferenceClient client(endpoints, cfg.inference_model, cfg.inference_max_tokens);
@@ -418,12 +420,21 @@ std::vector<Endpoint::TypedModel> Endpoint::list_models_lmstudio_typed() const {
     return result;
 }
 
-std::string InferenceClient::chat_memory(const std::vector<Message>& messages) {
-    return chat(messages, memory_model);
+std::string InferenceClient::chat_memory(const std::vector<Message>& messages,
+                                         int max_tokens) {
+    return chat_impl(messages, memory_model, max_tokens);
 }
 
 std::string InferenceClient::chat(const std::vector<Message>& messages,
                                   const std::string& model_override) {
+    // chat()'s contract is unchanged: it passes no per-call token override (0),
+    // so it uses the endpoint/client default exactly as before.
+    return chat_impl(messages, model_override, 0);
+}
+
+std::string InferenceClient::chat_impl(const std::vector<Message>& messages,
+                                       const std::string& model_override,
+                                       int per_call_max_tokens) {
     std::string use_model = model_override.empty() ? model : model_override;
     auto& endpoint = resolve_endpoint(use_model);
 
@@ -438,8 +449,10 @@ std::string InferenceClient::chat(const std::vector<Message>& messages,
         api_messages.push_back({msg.role, msg.content});
     }
 
-    // Build request payload using format (endpoint max_tokens overrides global)
-    int use_max_tokens = endpoint.max_tokens > 0 ? endpoint.max_tokens : max_tokens;
+    // Per-call override wins; else endpoint max_tokens, else client default.
+    int use_max_tokens = per_call_max_tokens > 0
+                             ? per_call_max_tokens
+                             : (endpoint.max_tokens > 0 ? endpoint.max_tokens : max_tokens);
     nlohmann::json payload = build_request_body(fmt, api_messages, use_model, use_max_tokens, false);
     std::string body = payload.dump();
 

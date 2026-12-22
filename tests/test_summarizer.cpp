@@ -412,9 +412,12 @@ void lr63_test_pleasantries_real_rows(const std::string& base, const std::string
     svc.start();
 
     const std::string guid = "lr63-session";
-    int t = backend.store_turn("hi", "ok", "", false, guid);
+    // P4: the floor is lang::SUMMARY_MIN_WORDS = 1, so the pleasantry must be a
+    // ONE-word source to take the copy path. An empty user side leaves the
+    // assistant text as the whole source (summarizer_service.cpp:462).
+    int t = backend.store_turn("", "ok", "", false, guid);
     CHECK(t > 0);
-    svc.enqueue_turn(t, "hi", "ok", "turn-model-z", guid, "");
+    svc.enqueue_turn(t, "", "ok", "turn-model-z", guid, "");
 
     bool marked = false;
     for (int i = 0; i < 100 && !backend.turn_summary_exists(t); ++i)
@@ -422,7 +425,7 @@ void lr63_test_pleasantries_real_rows(const std::string& base, const std::string
     marked = backend.turn_summary_exists(t);
     CHECK(marked);   // consumed WITHOUT inference (floor needs no endpoint)
 
-    svc.enqueue_turn(t, "hi", "ok", "turn-model-z", guid, "");   // dup: no-op
+    svc.enqueue_turn(t, "", "ok", "turn-model-z", guid, "");   // dup: no-op
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     svc.stop();
 
@@ -437,7 +440,7 @@ void lr63_test_pleasantries_real_rows(const std::string& base, const std::string
     };
     // A REAL row, not a marker: text is the source, model is the turn's.
     CHECK(scalar("SELECT COUNT(*) FROM turn_summaries WHERE turn_id = " +
-                 std::to_string(t) + " AND text = 'hi | ok'") == 1);
+                 std::to_string(t) + " AND text = 'ok'") == 1);
     CHECK(scalar("SELECT COUNT(*) FROM turn_summaries WHERE turn_id = " +
                  std::to_string(t) + " AND text = ''") == 0);
     CHECK(scalar("SELECT COUNT(*) FROM turn_summaries ts JOIN models m "
@@ -456,7 +459,7 @@ void lr63_test_pleasantries_real_rows(const std::string& base, const std::string
     if (have_model) {
         auto cands = backend.episode_candidate_turns(guid, "");
         CHECK(cands.size() == 1);
-        CHECK(cands[0].summary_text == "hi | ok");
+        CHECK(cands[0].summary_text == "ok");
     } else {
         std::println("    (episode-candidate check skipped: no model)");
     }
@@ -597,12 +600,9 @@ void p10_summarizer_budget_prompt() {
         }
     });
 
-    // Deterministic config: default percentages (the prompt is always the
-    // built-in default now — P3 retired the override).
-    CHECK(ragger::update_config([](ragger::Config& c) {
-        c.summarizer_target_pct = 30;
-        c.summarizer_max_pct = 60;
-        return true; }));
+    // Deterministic config: the length percentages are lang:: constants now
+    // (P4 retired the settings) and the prompt is always the built-in default
+    // (P3 retired the override) — nothing to set.
 
     ragger::InferenceClient inf(
         {ragger::Endpoint("fake", "http://127.0.0.1:" + std::to_string(port) + "/v1")},
@@ -986,8 +986,8 @@ void lr62_test_choose_summary() {
     std::println(" ok");
 }
 
-// LR S62: the floor. A source at/below summarizer_min_words (default 20)
-// is copied with NO model call; one word over calls the model once. The
+// LR S62: the floor. A source at/below lang::SUMMARY_MIN_WORDS (= 1 since
+// P4) is copied with NO model call; one word over calls the model once. The
 // copy records the TURN's model (addendum 3), the model summary records the
 // summarizer's model.
 void lr62_test_floor_copies_without_model(const std::string& base) {
@@ -1004,23 +1004,26 @@ void lr62_test_floor_copies_without_model(const std::string& base) {
     ragger::SummarizerService svc(backend, [&stub] { return stub.client(); });
     svc.start();
 
-    // 9 + 10 words + the join's "|" token = exactly 20 -> floor.
+    // P4: the floor is lang::SUMMARY_MIN_WORDS = 1. The floor case is a
+    // one-word assistant-only source; the over case is 21 words — also over
+    // summarize_transcript's 120-char trivial shortcut, so the model really
+    // is reached.
     const std::string u = "one two three four five six seven eight nine";
-    const std::string a20 = "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen";
-    const std::string a21 = a20 + " twenty";
-    int t20 = backend.store_turn(u, a20);
-    int t21 = backend.store_turn(u, a21);
-    CHECK(t20 > 0 && t21 > 0);
-    svc.enqueue_turn(t20, u, a20, "turn-model-x", "", "");
-    for (int i = 0; i < 100 && !backend.turn_summary_exists(t20); ++i)
+    const std::string a1 = "Pleasantries";   // 1 word -> floor
+    const std::string a21 = "ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+    int tfloor = backend.store_turn("", a1);
+    int tover = backend.store_turn(u, a21);
+    CHECK(tfloor > 0 && tover > 0);
+    svc.enqueue_turn(tfloor, "", a1, "turn-model-x", "", "");
+    for (int i = 0; i < 100 && !backend.turn_summary_exists(tfloor); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    CHECK(backend.turn_summary_exists(t20));
+    CHECK(backend.turn_summary_exists(tfloor));
     CHECK(stub.calls.load() == 0);   // floor: NO model call
 
-    svc.enqueue_turn(t21, u, a21, "turn-model-x", "", "");
-    for (int i = 0; i < 100 && !backend.turn_summary_exists(t21); ++i)
+    svc.enqueue_turn(tover, u, a21, "turn-model-x", "", "");
+    for (int i = 0; i < 100 && !backend.turn_summary_exists(tover); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    CHECK(backend.turn_summary_exists(t21));
+    CHECK(backend.turn_summary_exists(tover));
     CHECK(stub.calls.load() == 1);   // 21 words: the model IS called
     svc.stop();
 
@@ -1041,12 +1044,12 @@ void lr62_test_floor_copies_without_model(const std::string& base) {
         sqlite3_finalize(st);
         return r;
     };
-    const auto r20 = row(t20);
-    CHECK(r20.first == u + " | " + a20);       // the source, verbatim
-    CHECK(r20.second == "turn-model-x");       // copy provenance: the TURN's model
-    const auto r21 = row(t21);
-    CHECK(r21.first == "SUMMARY");             // model's shorter summary won
-    CHECK(r21.second == "stub-model");         // model provenance: the summarizer
+    const auto rfloor = row(tfloor);
+    CHECK(rfloor.first == a1);                 // the source, verbatim
+    CHECK(rfloor.second == "turn-model-x");    // copy provenance: the TURN's model
+    const auto rover = row(tover);
+    CHECK(rover.first == "SUMMARY");           // model's shorter summary won
+    CHECK(rover.second == "stub-model");       // model provenance: the summarizer
     sqlite3_close(db);
     backend.close();
     std::println(" ok");

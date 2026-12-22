@@ -444,7 +444,7 @@ struct Server::Impl {
     /// calling the old model/endpoint until a restart or SIGHUP.
     static bool affects_inference(std::string_view key) {
         return key == "summarizer_model" || key == "summarizer_api_url" ||
-               key == "summarizer_api_key" || key == "summarizer_max_tokens" ||
+               key == "summarizer_api_key" ||
                key.starts_with("inference_");
     }
 

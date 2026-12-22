@@ -463,13 +463,13 @@ SummarizerService::TurnSummaryText SummarizerService::make_turn_summary_text(
         ? assistant
         : eff_user + " | " + assistant;
 
-    // LR S62 floor: a source at/below summarizer_min_words words is copied
+    // LR S62 floor: a source at/below lang::SUMMARY_MIN_WORDS words is copied
     // verbatim with NO model call — this path needs no endpoint at all, so
     // short turns still leave the unsummarized queue with inference down
     // (the PHASE6 3 invariant, now carried by the floor instead of the
     // trivial-skip marker). Provenance of a copy is the TURN's model
     // (addendum 3; NULL = unknown allowed).
-    if (count_words(source) <= static_cast<size_t>(std::max(0, config().summarizer_min_words)))
+    if (count_words(source) <= static_cast<size_t>(lang::SUMMARY_MIN_WORDS))
         return {source, turn_model_name, source, true};
 
     if (!inf) return {};  // not configured: nothing to summarize against

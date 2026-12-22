@@ -7246,15 +7246,16 @@ void lr66_test_backfill_turn_summary(ragger::Embedder& emb) {
         CHECK(again.candidates == 0);
     }
 
-    // Floor copy: NULL-text row at/below summarizer_min_words words -> copied
-    // verbatim with the TURN's model, ZERO model calls. The source is kept
-    // OVER summarize_transcript's 120-char trivial shortcut on purpose: with
-    // the floor disabled the model WOULD be called, so the stub.calls == 0
+    // Floor copy: NULL-text row at/below lang::SUMMARY_MIN_WORDS words (P4:
+    // the floor is 1) -> copied verbatim with the TURN's model, ZERO model
+    // calls. The source is one 130-char word, kept OVER summarize_transcript's
+    // 120-char trivial shortcut on purpose: with the floor disabled the model
+    // WOULD be called, so the stub.calls == 0
     // CHECK is a real pin (a shorter source is answered by the shortcut and
     // hides the difference — found by negative control).
     {
-        const std::string fu = "configuration authentication rotation configuration authentication rotation configuration authentication rotation";
-        const std::string fa = "please revisit";
+        const std::string fu = "";   // assistant-only: the source is ONE word
+        const std::string fa = std::string(130, 'r');
         const int t_short = db.store_turn(fu, fa, "turn-model", false, "bf-l2-b");
         {
             ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on) "
@@ -7269,7 +7270,7 @@ void lr66_test_backfill_turn_summary(ragger::Embedder& emb) {
         CHECK(res.candidates == 1);
         CHECK(res.applied == 1);
         CHECK(stub.calls == 0);   // floor: no model call at all
-        CHECK(p1_scalar_text(raw, "SELECT text FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_short)) == fu + " | " + fa);
+        CHECK(p1_scalar_text(raw, "SELECT text FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_short)) == fa);
         CHECK(p1_scalar_text(raw, "SELECT m.name FROM turn_summaries ts JOIN models m ON m.model_id = ts.summary_model_id WHERE ts.turn_summary_id = " + std::to_string(ts_short)) == "turn-model");
     }
 
@@ -7547,11 +7548,12 @@ void lr67_test_backfill_stranded(ragger::Embedder& emb) {
         CHECK(bf_dump(raw) == before);
     }
 
-    // X23: the sweep regenerates the episode text too. The member
-    // texts here are short (3 words each): the joined text is at/below the
-    // S62 floor, so the rebuild is a floor copy — NO model call — and the
-    // episode text becomes the member texts joined in turn_datetime order
-    // (m0 10:00, late 10:02, m1 10:05).
+    // X23: the sweep regenerates the episode text too. P4 lowered the S62
+    // floor to lang::SUMMARY_MIN_WORDS = 1, so this 9-word joined text is no
+    // longer a floor copy: the rebuild calls the model exactly once and the
+    // episode text becomes the model's summary. (The floor path itself is
+    // covered at the one-word boundary by lr62_test_floor_copies_without_model
+    // in test_summarizer.cpp.)
     {
         bf_stub stub("Stranded regen summary");
         auto client = stub.client();
@@ -7565,10 +7567,10 @@ void lr67_test_backfill_stranded(ragger::Embedder& emb) {
         CHECK(p1_scalar_int(raw, "SELECT episode_id FROM turn_summaries WHERE turn_summary_id = " + std::to_string(late[1])) == 0 /* NULL reads as 0 */);
         CHECK(p1_scalar_int(raw, "SELECT episode_id IS NULL FROM turn_summaries WHERE turn_summary_id = " + std::to_string(other[0])) == 1);
         // The episode text is REPLACED (derived text, no history) by the
-        // floor copy of the members in order.
+        // model's summary of the members.
         CHECK(p1_scalar_text(raw, "SELECT text FROM episodes WHERE episode_id = " + std::to_string(ep1))
-              == "p5 summary bf-strand-a0\n\np5 summary bf-strand-a0\n\np5 summary bf-strand-a1");
-        CHECK(stub.calls == 0);                // floor: no model call needed
+              == "Stranded regen summary");
+        CHECK(stub.calls == 1);                // above the floor: one model call
     }
 
     auto again = ragger::backfill_stranded(db, none, true);

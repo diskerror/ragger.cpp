@@ -90,7 +90,10 @@ public:
                      const std::string& model = "");
 
     /// Blocking chat using the memory model (summarization / routing).
-    std::string chat_memory(const std::vector<Message>& messages);
+    /// `max_tokens` is an optional per-call override (0 = keep the endpoint /
+    /// client default). The summarizer passes a value derived from its length
+    /// budget so a summary at the hard cap is never cut off by the token limit.
+    std::string chat_memory(const std::vector<Message>& messages, int max_tokens = 0);
 
     /// Ensure model is loaded in local inference engine (e.g. LM Studio).
     /// Returns empty string if loaded/not applicable, error message otherwise.
@@ -111,6 +114,13 @@ public:
 private:
     std::string forced_endpoint_;
     std::string payload_dump_dir_;  // if set, write raw request JSON here
+
+    /// Shared implementation behind chat() and chat_memory(). `per_call_max_tokens`
+    /// overrides the endpoint/client default when > 0 (0 = today's behaviour).
+    /// chat() always passes 0, so its signature and behaviour are unchanged.
+    std::string chat_impl(const std::vector<Message>& messages,
+                          const std::string& model_override,
+                          int per_call_max_tokens);
 };
 
 /// What the summarizer would use, for status reporting (no network I/O).

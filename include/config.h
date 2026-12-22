@@ -146,17 +146,6 @@ struct Config {
     std::string summarizer_api_url = "";
     std::string summarizer_api_key_env = "RAGGER_SUMMARIZER_API_KEY";  // env var NAME
     std::string summarizer_api_key = "";   // resolved from the env var; runtime-only
-    int         summarizer_max_tokens  = 0;  // 0 = inherit from [inference] max_tokens
-    // Target summary length as a percentage of the raw turn size (1-100).
-    // 0 = use built-in default of 30%.
-    int         summarizer_target_pct  = 0;
-    // Hard cap as a percentage of the raw turn size (1-100).
-    // 0 = use built-in default of 60%. Always >= target_pct after clamping.
-    int         summarizer_max_pct     = 0;
-    // LR S62 floor: a source with at most this many whitespace words is
-    // copied verbatim (turn summary / episode text) WITHOUT a model call.
-    // 0 disables the floor (only the empty source then copies trivially).
-    int         summarizer_min_words   = 20;
 
     // --- Logging ---
     std::string log_file;   //  hardcoded to ~/.ragger/logs/activity.log

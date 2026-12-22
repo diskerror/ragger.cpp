@@ -164,7 +164,7 @@ private:
 
     /// X22: the ONE block that turns {user, assistant} into a turn summary
     /// summary — system-injected blanking, the `user | assistant` source, the
-    /// summarizer_min_words floor copy (no model call), summarize_transcript +
+    /// lang::SUMMARY_MIN_WORDS floor copy (no model call), summarize_transcript +
     /// choose_summary. Shared by handle_turn_summary and handle_turn_summary_refresh so both
     /// produce byte-identical text and provenance. Empty text = inference
     /// failed or not configured (the caller decides what that means; poison

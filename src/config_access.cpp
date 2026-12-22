@@ -58,10 +58,6 @@ const std::unordered_map<std::string_view, int Config::*>& int_fields() {
         {"desired_embedding_dimensions", &Config::desired_embedding_dimensions},
         {"embedding_external_port",     &Config::embedding_external_port},
         {"default_limit",         &Config::default_search_limit},
-        {"summarizer_max_tokens", &Config::summarizer_max_tokens},
-        {"summarizer_target_pct", &Config::summarizer_target_pct},
-        {"summarizer_max_pct",    &Config::summarizer_max_pct},
-        {"summarizer_min_words",  &Config::summarizer_min_words},
         {"log_max_age_days",      &Config::log_max_age_days},
         {"housekeeping_interval", &Config::housekeeping_interval},
         {"episode_idle_minutes",  &Config::episode_idle_minutes},
@@ -270,12 +266,6 @@ std::expected<void, ConfigSetError> validate_config_value(std::string_view key,
         case CfgType::Integer: {
             long n;
             if (!parse_int_strict(value, n))
-                return std::unexpected(ConfigSetError::InvalidValue);
-            // S26 (C m12): the two percent knobs are documented 1-100;
-            // reject anything else at the door (no max>=target rule — not
-            // asked for).
-            if ((key == "summarizer_target_pct" || key == "summarizer_max_pct") &&
-                (n < 1 || n > 100))
                 return std::unexpected(ConfigSetError::InvalidValue);
             return {};
         }

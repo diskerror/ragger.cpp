@@ -36,7 +36,7 @@ std::string summarize_texts(
 /// `ragger backfill stranded` sweep produce byte-identical text:
 ///  - ONE member: copy that member's text, provenance = `single_model`
 ///    (the member's own summary model) — no model call at all;
-///  - joined text at/below the LR S62 `summarizer_min_words` floor: copy the
+///  - joined text at/below the LR S62 `lang::SUMMARY_MIN_WORDS` floor: copy the
 ///    joined text, provenance = the summarizer's model — no model call;
 ///  - otherwise `summarize_texts` + the strictly-shorter `choose_summary`
 ///    rule, provenance = the summarizer's model.
