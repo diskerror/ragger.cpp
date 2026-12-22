@@ -13,17 +13,36 @@ DB. See `src/config.cpp` (path helpers) and `src/util/fs.cpp`
 **Never touch `~/.ragger/memories.db` directly for testing.** Always copy it
 first.
 
+The flag is registered through `add_hidden_options()` and is deliberately
+absent from `--help`. That is intentional: it exists for development and
+migration rehearsal, not for end users, and documenting it on the help screen
+would invite exactly the production use it is meant to avoid. Keep it
+documented here and leave the help output alone.
+
+**Any change that rewrites user data — a migration, a settings cleanup, a
+reindex, a backfill — is rehearsed against a copy before it is run live.**
+Passing tests are not sufficient evidence for a data change, because the
+tests build their own throwaway databases and never see the shape of real
+data.
+
 ## Standard Setup
 
+Scratch copies go on `/Volumes/Intel2`, not `/tmp`: a real `memories.db` runs
+to hundreds of megabytes, a WAL can grow to many times that during a bulk
+verb, and `/tmp` is both small and cleared out from under you.
+
 ```bash
-mkdir -p /tmp/ragtest
-cp ~/.ragger/memories.db /tmp/ragtest/memories.db
+SCRATCH=/Volumes/Intel2/ragger-scratch
+mkdir -p "$SCRATCH"
+
+# .backup, not cp: consistent even while the live daemon is running
+semqlite ~/.ragger/memories.db ".backup $SCRATCH/memories.db"
 
 # REQUIRED: bump the port so this copy can never cross-talk with a live daemon
-semqlite /tmp/ragtest/memories.db \
-  "INSERT OR REPLACE INTO settings(key,value) VALUES('port','<some unused port>');"
+semqlite "$SCRATCH/memories.db" \
+  "INSERT OR REPLACE INTO settings(key,value) VALUES('port','18432');"
 
-ragger --ragger-base /tmp/ragtest <command>
+ragger --ragger-base "$SCRATCH" <command>
 ```
 
 Use Reid's `semqlite` (not plain `sqlite3`) when hand-inspecting a copy.
@@ -58,7 +77,7 @@ Confirm you're actually isolated before trusting any other test output:
 
 ```bash
 # Pick a value obviously not your real row count
-ragger --ragger-base /tmp/ragtest count
+ragger --ragger-base "$SCRATCH" count
 ```
 
 If this returns your live count instead of the copy's, the port bump didn't
@@ -76,3 +95,20 @@ still the standard/required setup so any command works consistently.
 Re-run the same command/migration against the same copy a second time and
 confirm no error and no double-application (row counts don't change,
 duplicate columns aren't added, etc.) before considering a step verified.
+
+## Verifying a Data Change
+
+Capture the before state, run the change, diff it. For a `settings` cleanup:
+
+```bash
+semqlite -readonly "$SCRATCH/memories.db" \
+  "SELECT key, length(value) FROM settings ORDER BY key;" > /Volumes/Intel2/ragger-scratch/before.txt
+```
+
+Run the new binary against the copy, dump the same query to `after.txt`, and
+`diff` them. Exactly the intended keys must disappear and nothing else may
+change. Confirm the binary under test is a build of the branch you think it
+is before trusting any of it.
+
+Delete the scratch copy when done and check free space; a bulk verb can leave
+a `-wal` far larger than the database.
