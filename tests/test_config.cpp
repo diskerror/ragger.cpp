@@ -438,15 +438,23 @@ void p9a_test_shipped_defaults_applied() {
     CHECK(d.embedding_model == "sentence-transformers/all-MiniLM-L12-v2");
     CHECK(d.embedding_dimensions == 384);
     CHECK(d.embedding_vector_type == "f16");
-    CHECK(d.summarizer_prompt.empty());   // empty = built-in default prompt
     std::println(" ok");
 }
 
 // PHASE9A: config() is an immutable snapshot; writers publish a new one.
+// P3 retired summarizer_prompt, so this now uses summarizer_model as its
+// sample string field — the snapshot/threading contract under test is the same.
+// The field is seeded to a uniform value first so the torn-read check below
+// only trips on a genuine torn read, never on the field's mixed-character
+// shipped default.
 void p9a_test_config_snapshots() {
     std::print("  p9a_test_config_snapshots...");
+    const std::string original = ragger::config().summarizer_model;  // shipped value, restored at the end
+    CHECK(ragger::update_config([](ragger::Config& c) {
+        c.summarizer_model = std::string(); return true; }));   // uniform seed
+
     const ragger::Config* before = &ragger::config();
-    const std::string& held = ragger::config().summarizer_prompt;  // taken BEFORE the updates
+    const std::string& held = ragger::config().summarizer_model;  // taken BEFORE the stress updates
     const std::string held_copy = held;
 
     std::atomic<bool> stop{false};
@@ -455,49 +463,42 @@ void p9a_test_config_snapshots() {
     for (int t = 0; t < 4; ++t)
         readers.emplace_back([&] {
             while (!stop.load()) {
-                const std::string& s = ragger::config().summarizer_prompt;
+                const std::string& s = ragger::config().summarizer_model;
                 for (size_t i = 1; i < s.size(); ++i)
                     if (s[i] != s[0]) { ++torn; break; }   // a torn read mixes characters
             }
         });
     for (int i = 0; i < 300; ++i)
         CHECK(ragger::update_config([&](ragger::Config& c) {
-            c.summarizer_prompt = (i & 1) ? std::string(5, 'a') : std::string(5000, 'b');
+            c.summarizer_model = (i & 1) ? std::string(5, 'a') : std::string(5000, 'b');
             return true;
         }));
     stop = true;
     for (auto& r : readers) r.join();
 
     CHECK(torn.load() == 0);
-    CHECK(held == held_copy);                      // the old snapshot is untouched and still valid
+    CHECK(held == held_copy);                      // the seed snapshot is untouched and still valid
     CHECK(&ragger::config() != before);            // a new snapshot was published
-    CHECK(ragger::config().summarizer_prompt == std::string(5, 'a'));   // i = 299 is odd
+    CHECK(ragger::config().summarizer_model == std::string(5, 'a'));   // i = 299 is odd
 
     const ragger::Config* cur = &ragger::config();
-    CHECK(!ragger::update_config([](ragger::Config& c) { c.summarizer_prompt = "zzz"; return false; }));
+    CHECK(!ragger::update_config([](ragger::Config& c) { c.summarizer_model = "zzz"; return false; }));
     CHECK(&ragger::config() == cur);               // false = nothing published
 
-    ragger::update_config([&](ragger::Config& c) { c.summarizer_prompt = held_copy; return true; });
+    ragger::update_config([&](ragger::Config& c) { c.summarizer_model = original; return true; });
     std::println(" ok");
 }
 
-// PHASE9B step 3b: summarizer_prompt must be a valid vformat pattern with
-// two args; other Text keys are untouched.
+// P3 retired the summarizer_prompt placeholder validation (the setting is
+// gone), so this now pins only what that change must NOT have disturbed: a
+// plain Text key still accepts any value, and a static Enum key still accepts
+// only its listed values.
 void p9b_test_summarizer_prompt_validation() {
     std::print("  p9b_test_summarizer_prompt_validation...\n");
     auto ok = [](std::string_view k, std::string_view v) {
         return ragger::validate_config_value(k, v).has_value();
     };
-    CHECK(ok("summarizer_prompt", ""));   // empty = reset to default
-    CHECK(ok("summarizer_prompt", " "));
-    CHECK(ok("summarizer_prompt", "summarize in {} words, max {}"));
-    CHECK(ok("summarizer_prompt", "{0} {1}"));
-    CHECK(ok("summarizer_prompt", "{{literal braces}}"));
-    CHECK(!ok("summarizer_prompt", "{"));
-    CHECK(!ok("summarizer_prompt", "}"));
-    CHECK(!ok("summarizer_prompt", "{2}"));
-    CHECK(!ok("summarizer_prompt", "{:d"));
-    // Other Text keys keep accepting anything.
+    // A plain Text key keeps accepting anything.
     CHECK(ok("default_recipe", "plain"));
     // auto_recall_mode is a static enum: only its listed values.
     CHECK(ok("auto_recall_mode", "decisions"));
@@ -534,66 +535,6 @@ void p10_pct_validation() {
 // the other float knobs). Pin the contract: 0.30, 0, 1 accepted; abc rejected;
 // empty = reset-to-default always valid. Also pin that the struct default and
 // the schema default string agree (both 0.30).
-// The episode prompt is validated like the turn prompt, after {N} is
-// substituted: any number of {N}-free text with exactly two {} slots or none.
-void x28_episode_prompt_validation() {
-    std::print("  x28_episode_prompt_validation...\n");
-    auto ok = [](std::string_view k, std::string_view v) {
-        return ragger::validate_config_value(k, v).has_value();
-    };
-    CHECK(ok("summarizer_episode_prompt", ""));
-    CHECK(ok("summarizer_episode_prompt", "Merge {N} summaries; aim {} cap {}"));
-    CHECK(ok("summarizer_episode_prompt", "no placeholders at all"));
-    CHECK(!ok("summarizer_episode_prompt", "{"));
-    CHECK(!ok("summarizer_episode_prompt", "{2}"));
-    const auto* meta = ragger::lang::config_meta("summarizer_episode_prompt");
-    CHECK(meta != nullptr);
-    if (meta) {
-        CHECK(meta->default_value == std::string_view(""));
-        CHECK(meta->section == std::string_view("summarizer"));
-    }
-    // Dashboard order: turn, episode, session title, knowledge trigger.
-    const char* want[] = {"summarizer_prompt", "summarizer_episode_prompt",
-                          "summarizer_title_prompt", "summarizer_trigger_prompt"};
-    std::size_t idx = 0, last = 0;
-    const auto schema = ragger::lang::config_schema();
-    for (std::size_t i = 0; i < schema.size() && idx < 4; ++i)
-        if (schema[i].key == want[idx]) { last = i; ++idx; }
-    CHECK(idx == 4);
-    (void)last;
-    std::println(" OK");
-}
-
-// X27: the two one-line-job prompts are plain Text: any value is accepted
-// (no placeholder rules, unlike summarizer_prompt: braces are literal here),
-// empty = built-in, and the defaults are empty.
-void x27_summarizer_job_prompts() {
-    std::print("  x27_summarizer_job_prompts...\n");
-    auto ok = [](std::string_view k, std::string_view v) {
-        return ragger::validate_config_value(k, v).has_value();
-    };
-    for (const char* key : {"summarizer_title_prompt", "summarizer_trigger_prompt"}) {
-        CHECK(ok(key, ""));
-        CHECK(ok(key, "A short title, no quotes."));
-        CHECK(ok(key, "{ literal braces } are fine here"));
-        CHECK(ok(key, "Title of 3 to 8 words"));
-        const auto* meta = ragger::lang::config_meta(key);
-        CHECK(meta != nullptr);
-        if (meta) {
-            CHECK(meta->default_value == std::string_view(""));
-            CHECK(meta->section == std::string_view("summarizer"));
-            CHECK(meta->type == ragger::lang::CfgType::Text);
-            CHECK(meta->edit == ragger::lang::CfgEdit::Live);
-        }
-    }
-    // The title length lives in the prompt text, not in separate keys.
-    CHECK(ragger::lang::config_meta("summarizer_title_min_words") == nullptr);
-    CHECK(ragger::lang::config_meta("summarizer_title_max_words") == nullptr);
-    CHECK(ragger::lang::PROMPT_SESSION_TITLE.find("3 to 8 words") != std::string_view::npos);
-    CHECK(ragger::default_config().summarizer_title_prompt.empty());
-    CHECK(ragger::default_config().summarizer_trigger_prompt.empty());
-    std::println(" OK");
-}
 
 void x26_auto_recall_min_similarity() {
     std::print("  x26_auto_recall_min_similarity...\n");
@@ -785,8 +726,6 @@ int main() {
     p9b_test_summarizer_prompt_validation();
     p10_pct_validation();
     x26_auto_recall_min_similarity();
-    x27_summarizer_job_prompts();
-    x28_episode_prompt_validation();
     x2_schema_no_blank_entries();
     p9b_test_reload_config_episode_keys();
     x68_soft_close_minutes_default_and_override();

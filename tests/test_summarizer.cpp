@@ -597,9 +597,9 @@ void p10_summarizer_budget_prompt() {
         }
     });
 
-    // Deterministic config: built-in default prompt, default percentages.
+    // Deterministic config: default percentages (the prompt is always the
+    // built-in default now — P3 retired the override).
     CHECK(ragger::update_config([](ragger::Config& c) {
-        c.summarizer_prompt = "";
         c.summarizer_target_pct = 30;
         c.summarizer_max_pct = 60;
         return true; }));
@@ -946,103 +946,6 @@ void p9b_test_utf8_safe_prefix() {
     std::println(" OK");
 }
 
-// PHASE9B step 3a: a prompt that vformat rejects must behave like an
-// inference failure (warn + return ""), never escape the function.
-void p9b_test_bad_prompt_no_escape(const std::string& base) {
-    std::print("  p9b_test_bad_prompt_no_escape...\n");
-    // A malformed prompt is published straight into the live Config: the
-    // sanctioned doors (validate_config_value, step 3b) now reject it, which
-    // is the point — but a row that predates that guard can still be live,
-    // and the summarizer must survive it regardless.
-    (void)base;
-    ragger::Embedder emb;  // disabled; embedding not needed on this path
-    {
-        CHECK(ragger::update_config([](ragger::Config& c) { c.summarizer_prompt = "{"; return true; }));
-        ragger::InferenceClient inf({}, "", 4096);  // no endpoints
-        const std::vector<std::pair<std::string, std::string>> turns = {
-            {"question about harpsichord concertos",
-             std::string(120, 'x') + " answer about baroque music"},
-        };
-        bool threw = false;
-        try {
-            const auto out = summarize_transcript(inf, turns);
-            CHECK(out.empty());
-        } catch (...) { threw = true; }
-        CHECK(!threw);
-        threw = false;
-        try {
-            const auto out = ragger::summarize_texts(inf, {"some long text ", std::string(120, 'y')});
-            CHECK(out.empty());
-        } catch (...) { threw = true; }
-        CHECK(!threw);
-
-        // A valid prompt still reaches the (failing) inference path.
-        CHECK(ragger::update_config([](ragger::Config& c) {
-            c.summarizer_prompt = "summarize in {} chars, max {}"; return true; }));
-        threw = false;
-        try {
-            const auto out = summarize_transcript(inf, turns);
-            CHECK(out.empty());   // inference failure -> ""
-        } catch (...) { threw = true; }
-        CHECK(!threw);
-    }
-    std::println(" OK");
-}
-
-// X10 (M13) pinned that a malformed `summarizer_prompt` must behave EXACTLY
-// like an inference failure, because build_system_prompt ran std::vformat and
-// a format error must not escape. P2 removed the formatting entirely (the
-// round-2 prompts carry no placeholders), so there is nothing that can throw:
-// an override is now passed to the model VERBATIM, braces included. The
-// surviving half of the contract: the built-in default is never empty, so a
-// system message always reaches the model.
-void x10_test_bad_prompt_sends_no_request() {
-    std::println("  x10_test_bad_prompt_sends_no_request...");
-    StubChat stub("SUMMARY");
-    auto inf = stub.client();
-
-    // Long enough to clear summarize_transcript's 120-char trivial shortcut
-    // (that path returns before any prompt is built, by design).
-    const std::string u = "question about the schema migration and its terms table";
-    const std::string a = std::string(120, 'x') + " answer about baroque music";
-    const std::vector<std::pair<std::string, std::string>> turns = {{u, a}};
-
-    auto set_prompt = [](const std::string& p) {
-        CHECK(ragger::update_config([&](ragger::Config& c) {
-            c.summarizer_prompt = p; return true; }));
-    };
-
-    // P2: braces are literal text now — the override reaches the model
-    // unchanged and exactly one request goes out with it.
-    for (const std::string& raw : {std::string("{"), std::string("{9}"),
-                                   std::string("summarize in {} chars, max {}")}) {
-        set_prompt(raw);
-        const int before = stub.calls.load();
-        bool threw = false;
-        std::string out;
-        try { out = summarize_transcript(*inf, turns); }
-        catch (...) { threw = true; }
-        CHECK(!threw);                              // nothing can throw anymore
-        CHECK(out == "SUMMARY");                    // the request went out
-        CHECK(stub.calls.load() == before + 1);
-        CHECK(stub.system_of(static_cast<size_t>(before)) == raw);
-    }
-
-    // summarize_texts carries its OWN built-in episode prompt (LR S64), which
-    // config cannot malform: pin that it still sends exactly one request with
-    // a system message.
-    const int e_before = stub.calls.load();
-    const auto ok2 = ragger::summarize_texts(*inf, {
-        "First summary about the Beelink deployment and its Vulkan builds.",
-        "Second summary about llama.cpp server flags and ctx sizes."});
-    CHECK(ok2 == "SUMMARY");
-    CHECK(stub.calls.load() == e_before + 1);
-    CHECK(!stub.system_of(static_cast<size_t>(e_before)).empty());
-
-    set_prompt("");   // built-in default for whatever runs after this
-    std::println(" ok");
-}
-
 // ---------------------------------------------------------------------------
 // LR S62: shorter-text rule.
 // ---------------------------------------------------------------------------
@@ -1238,45 +1141,6 @@ void lr64_test_episode_prompt() {
     // P2: no placeholders of any kind — nothing to fill, none may survive.
     CHECK(p.find('{') == std::string::npos);
     CHECK(p.find('}') == std::string::npos);
-    std::println(" ok");
-}
-
-// summarizer_episode_prompt overrides the built-in episode prompt. P2 removed
-// the {N}/{} formatting: an override is passed through verbatim (braces are
-// literal text); empty goes back to the round-2 default.
-void x28_test_episode_prompt_override() {
-    std::println("  x28_test_episode_prompt_override...");
-    const std::vector<std::string> texts = {
-        "First summary about the Beelink deployment and its Vulkan builds.",
-        "Second summary about llama.cpp server flags and ctx sizes."};
-    CHECK(ragger::update_config([](ragger::Config& c) {
-        c.summarizer_episode_prompt = "X28EPISODE of {N} items, aim {} cap {}"; return true; }));
-    {
-        StubChat stub("SUMMARY");
-        auto inf = stub.client();
-        CHECK(ragger::summarize_texts(*inf, texts) == "SUMMARY");
-        const std::string p = stub.system_of(0);
-        CHECK(p == "X28EPISODE of {N} items, aim {} cap {}");   // verbatim (P2)
-    }
-    // P2: braces are literal — a value that used to malform the format call is
-    // now sent as-is (nothing throws, so the inference-failure path is gone).
-    CHECK(ragger::update_config([](ragger::Config& c) {
-        c.summarizer_episode_prompt = "{"; return true; }));
-    {
-        StubChat stub("SUMMARY");
-        auto inf = stub.client();
-        CHECK(ragger::summarize_texts(*inf, texts) == "SUMMARY");
-        CHECK(stub.calls.load() == 1);
-        CHECK(stub.system_of(0) == "{");
-    }
-    CHECK(ragger::update_config([](ragger::Config& c) {
-        c.summarizer_episode_prompt = ""; return true; }));
-    {
-        StubChat stub("SUMMARY");
-        auto inf = stub.client();
-        (void)ragger::summarize_texts(*inf, texts);
-        CHECK(stub.system_of(0).find("worth looking up") != std::string::npos);
-    }
     std::println(" ok");
 }
 
@@ -2906,7 +2770,6 @@ int main() {
     lr62_test_floor_copies_without_model(env.base());
     lr62_test_copy_provenance(env.base());
     lr64_test_episode_prompt();
-    x28_test_episode_prompt_override();
     lr65_test_abandon_marker(env.base());
     p6_test_single_scan(env.base());
     x22_test_turn_summary_refresh_after_merge(env.base(), env.model_dir());
@@ -2922,8 +2785,6 @@ int main() {
     x31_test_stranded_locked_episode_selection(env.base());
     x27_test_response_truncated();
     p9b_test_utf8_safe_prefix();
-    p9b_test_bad_prompt_no_escape(env.base());
-    x10_test_bad_prompt_sends_no_request();
     p9a_test_chat_times_out();
     x69_run_session_now_full_chain(env.base(), env.model_dir());
     x69_run_session_now_not_started(env.base());

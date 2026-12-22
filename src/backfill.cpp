@@ -47,10 +47,10 @@ std::string turn_summary_source(const std::string& user_text, const std::string&
 
 /// Drafting call for the two kinds the turn and episode prompts do not fit:
 /// a trigger is phrased in the future query's vocabulary (design §5.3a),
-/// and a session title is a few words. The prompts are settings
-/// (summarizer_trigger_prompt / summarizer_title_prompt) with built-in
-/// defaults in Config; same strip_thinking + strictly-shorter contract as
-/// every other summarizer output.
+/// and a session title is a few words. The prompts are the lang/en.h
+/// constants (PROMPT_KNOWLEDGE_TRIGGER / PROMPT_SESSION_TITLE); P3 retired
+/// the settings that used to override them. Same strip_thinking +
+/// strictly-shorter contract as every other summarizer output.
 std::string draft_with_prompt(InferenceClient& inference,
                               const std::string& system_prompt,
                               const std::string& input) {
@@ -67,14 +67,6 @@ std::string draft_with_prompt(InferenceClient& inference,
     } catch (const std::exception&) {
         return {};  // unreachable endpoint / bad config -> caller counts failure
     }
-}
-
-/// The configured prompt, or the built-in one when the setting is empty or
-/// blank. Copies at once: config() may be swapped by a live reload.
-std::string prompt_or_default(const std::string& configured, std::string_view builtin) {
-    if (configured.find_first_not_of(" \t\r\n") == std::string::npos)
-        return std::string(builtin);
-    return configured;
 }
 
 
@@ -165,7 +157,7 @@ BackfillResult backfill_triggers(StorageBackend& backend,
         tick(progress, "triggers", done, res.candidates);
         try {
             const std::string draft = draft_with_prompt(
-                inference, prompt_or_default(config().summarizer_trigger_prompt, lang::PROMPT_KNOWLEDGE_TRIGGER),
+                inference, std::string(lang::PROMPT_KNOWLEDGE_TRIGGER),
                 c.text);
             if (draft.empty()) { ++res.failed; continue; }
             // The draft must be a real trigger: strictly shorter than the
@@ -298,7 +290,7 @@ BackfillResult backfill_session_names(StorageBackend& backend,
                 corpus += t;
             }
             const std::string title = draft_with_prompt(
-                inference, prompt_or_default(config().summarizer_title_prompt, lang::PROMPT_SESSION_TITLE),
+                inference, std::string(lang::PROMPT_SESSION_TITLE),
                 corpus);
             if (title.empty()) { ++res.failed; continue; }
             if (backend.apply_session_name(c.session_id, title, "summarizer"))

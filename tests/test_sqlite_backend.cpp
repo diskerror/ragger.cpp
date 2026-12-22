@@ -7467,8 +7467,8 @@ void lr66_test_backfill_triggers(ragger::Embedder& emb) {
     }
 
     // A reply cut off at the token limit is a failure, not a trigger; the
-    // row stays a candidate. Then the configured prompt replaces the built-in
-    // one, and a blank setting falls back to it.
+    // row stays a candidate. The built-in prompt is used (P3 retired the
+    // configured-prompt override).
     {
         const auto d3 = db.store_decision("trigger prompt override pin text for the third decision", "current", "tech", "");
         CHECK(d3 > 0);
@@ -7481,15 +7481,6 @@ void lr66_test_backfill_triggers(ragger::Embedder& emb) {
         CHECK(res.failed == 1);
         CHECK(p1_scalar_text(raw, "SELECT COALESCE(trigger,'') FROM knowledge WHERE knowledge_id = " + std::to_string(d3)) == "");
         CHECK(cut.body_seen().find("Write a TRIGGER") != std::string::npos);   // built-in prompt
-
-        ragger::update_config([](ragger::Config& c) { c.summarizer_trigger_prompt = "X27TRIGGERPROMPT"; return true; });
-        bf_stub ok("whentriggerdraft short");
-        auto client2 = ok.client();
-        auto res2 = ragger::backfill_triggers(db, client2, false);
-        CHECK(res2.applied == 1);
-        CHECK(ok.body_seen().find("X27TRIGGERPROMPT") != std::string::npos);
-        CHECK(ok.body_seen().find("Write a TRIGGER") == std::string::npos);
-        ragger::update_config([](ragger::Config& c) { c.summarizer_trigger_prompt = ""; return true; });
     }
 
     sqlite3_close(raw);
@@ -7936,7 +7927,7 @@ void lr67_test_backfill_session_names(ragger::Embedder& emb) {
         CHECK(p1_scalar_text(raw, "SELECT name FROM sessions WHERE guid = 'bf-name-b'") == "user-given-title");
     }
     // Truncated reply: no name written, counted failed, still a candidate.
-    // Then the configured title prompt replaces the built-in one.
+    // The built-in title prompt is used (P3 retired the configured override).
     {
         const int t4 = db.store_turn("bf-name4 q", "bf-name4 a", "test-model", false, "bf-name-d");
         CHECK(db.finalize_turn_summary(t4, "bf-name4 summary", "summarizer-model"));
@@ -7949,14 +7940,6 @@ void lr67_test_backfill_session_names(ragger::Embedder& emb) {
         CHECK(res.failed == 1);
         CHECK(p1_scalar_int(raw, "SELECT name IS NULL FROM sessions WHERE guid = 'bf-name-d'") == 1);
         CHECK(cut.body_seen().find("3 to 8 words") != std::string::npos);   // built-in prompt, default range
-
-        ragger::update_config([](ragger::Config& c) { c.summarizer_title_prompt = "X27TITLEPROMPT {} 2-5 words"; return true; });
-        bf_stub ok("Whole title");
-        auto client2 = ok.client();
-        auto res2 = ragger::backfill_session_names(db, client2, false);
-        CHECK(res2.applied == 1);
-        CHECK(ok.body_seen().find("X27TITLEPROMPT {} 2-5 words") != std::string::npos);
-        ragger::update_config([](ragger::Config& c) { c.summarizer_title_prompt = ""; return true; });
     }
 
     sqlite3_close(raw);

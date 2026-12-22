@@ -157,18 +157,6 @@ struct Config {
     // copied verbatim (turn summary / episode text) WITHOUT a model call.
     // 0 disables the floor (only the empty source then copies trivially).
     int         summarizer_min_words   = 20;
-    // System prompts for the four summarizer jobs. Empty or blank = the
-    // built-in default, which lives in lang/en.h (PROMPT_* constants) with the
-    // rest of the English text. A single space in summarizer_prompt suppresses
-    // the system prompt entirely. Placeholders:
-    //   summarizer_prompt          two {} : target chars, hard cap (required)
-    //   summarizer_episode_prompt  {N} member count, then two {} as above
-    //   summarizer_title_prompt    none; state the title length in the text
-    //   summarizer_trigger_prompt  none
-    std::string summarizer_prompt = "";
-    std::string summarizer_episode_prompt = "";
-    std::string summarizer_title_prompt = "";
-    std::string summarizer_trigger_prompt = "";
 
     // --- Logging ---
     std::string log_file;   //  hardcoded to ~/.ragger/logs/activity.log

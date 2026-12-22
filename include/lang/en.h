@@ -802,18 +802,6 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     {"summarizer_min_words", "summarizer", "Min Words Floor", CfgType::Integer, CfgEdit::Live,
      "20", "",
      "A source with at most this many words is copied verbatim into the summary store without calling the summarizer model (LR S62). 0 disables the floor."},
-    {"summarizer_prompt", "summarizer", "Turn Prompt", CfgType::Text, CfgEdit::Live,
-     "", "",
-     "System prompt for summarizing each turn. Empty uses the built-in default (PROMPT_TURN_SUMMARY in lang/en.h). A single space suppresses the system prompt entirely. Two {} placeholders are required (target chars, hard cap)."},
-    {"summarizer_episode_prompt", "summarizer", "Episode Prompt", CfgType::Text, CfgEdit::Live,
-     "", "",
-     "System prompt for summarizing an episode from its turn summaries. Empty uses the built-in default (PROMPT_EPISODE_SUMMARY). Placeholders: {N} is replaced by the number of summaries given, then two {} are required (target chars, hard cap)."},
-    {"summarizer_title_prompt", "summarizer", "Session Title Prompt", CfgType::Text, CfgEdit::Live,
-     "", "",
-     "System prompt for naming a session from its turn summaries (the Name sessions job). Empty uses the built-in default (PROMPT_SESSION_TITLE). No placeholders: the summaries are sent as the user message. State the wanted title length (for example 3 to 8 words) in the prompt text itself; the built-in default asks for 3 to 8 words."},
-    {"summarizer_trigger_prompt", "summarizer", "Knowledge Trigger Prompt", CfgType::Text, CfgEdit::Live,
-     "", "",
-     "System prompt for drafting a decision's or insight's trigger (the Back-fill triggers job). Empty uses the built-in default (PROMPT_KNOWLEDGE_TRIGGER). No placeholders: the memory text is sent as the user message."},
 
     // ---- logging ----
     {"log_level", "logging", "Log Level", CfgType::Enum, CfgEdit::RestartRequired,

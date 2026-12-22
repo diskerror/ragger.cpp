@@ -16,20 +16,6 @@ namespace ragger {
 
 namespace {
 
-// Resolve the system prompt: INI/config `summarizer_prompt` overrides the
-// built-in default. Empty (or missing) uses the default; any non-empty value
-// is passed to the model as-is, including a single space to suppress it.
-// The round-2 prompts carry no {} placeholders (length is enforced
-// caller-side), so there is nothing to format and nothing that can throw: the
-// old try/catch around the format call (PHASE9B 3a) is gone. The built-in is
-// always non-empty, so this never returns ""; callers keep their empty-check
-// only as a defensive guard (X10: an empty system prompt must never reach the
-// model).
-std::string build_system_prompt(const std::string& raw_prompt) {
-    return raw_prompt.empty() ? std::string(lang::PROMPT_TURN_SUMMARY)
-                              : raw_prompt;
-}
-
 // S26 (C m12): the summary size contract in ONE place (it used to be copied
 // verbatim into summarize_transcript and summarize_texts). The arithmetic is
 // the original, copied — no number changed.
@@ -59,8 +45,15 @@ SummaryBudget make_budget(std::size_t source_chars) {
     return b;
 }
 
+// The turn-summary system prompt is always lang::PROMPT_TURN_SUMMARY. P3
+// retired the turn-prompt override setting, so there is no override to choose
+// between and the old build_system_prompt(override) helper is gone. The
+// round-2 prompt carries no {} placeholders (length is enforced caller-side),
+// so there is nothing to format and nothing that can throw. The built-in is
+// always non-empty; callers keep their empty-check only as a defensive guard
+// (X10: an empty system prompt must never reach the model).
 std::string system_prompt() {
-    return build_system_prompt(config().summarizer_prompt);
+    return std::string(lang::PROMPT_TURN_SUMMARY);
 }
 
 // LR S64: summarize_texts gets its OWN template (R9 / new gap 8). The turn summary
@@ -70,11 +63,10 @@ std::string system_prompt() {
 // prompt carries no placeholders (no {N}, no target/cap pair): length is
 // enforced caller-side, so there is nothing to format and nothing that can
 // throw, so the old try/catch around the format call (PHASE9B 3a) is gone.
-// The default template is lang::PROMPT_EPISODE_SUMMARY; summarizer_episode_prompt
-// overrides it (empty = default).
+// P3 retired the episode-prompt override setting: the prompt is always
+// lang::PROMPT_EPISODE_SUMMARY, with no override.
 std::string build_episode_prompt() {
-    const std::string& raw = config().summarizer_episode_prompt;
-    return raw.empty() ? std::string(lang::PROMPT_EPISODE_SUMMARY) : raw;
+    return std::string(lang::PROMPT_EPISODE_SUMMARY);
 }
 
 // Stable bracketed markers Hermes prepends to system-injected user turns.
@@ -296,12 +288,12 @@ std::string summarize_transcript(
     const std::size_t hard_cap = budget.hard_cap;
 
     const std::string system_text = system_prompt();
-    // X10 (M13): build_system_prompt's promise is "on a bad prompt behave
-    // exactly like an inference failure" — so the caller must NOT send the
-    // request. Dropping the empty system message instead let the call go out
-    // with no system prompt, and its result was accepted (and stored) as a
-    // good summary while the caller's failure bookkeeping never ran. Return
-    // the same failure value an inference failure returns, before any I/O.
+    // X10 (M13): an empty system prompt must never reach the model — it would
+    // turn the summary into an unguarded request whose result gets stored while
+    // the caller's failure bookkeeping never runs. The built-in prompt is always
+    // non-empty (P3 removed the override that could be blank), so this guard is
+    // purely defensive; return the same failure value an inference failure
+    // returns, before any I/O.
     if (system_text.empty()) return "";
 
     std::vector<Message> messages;
@@ -360,10 +352,9 @@ std::string summarize_texts(
     const std::size_t hard_cap = budget.hard_cap;
 
     const std::string system_text = build_episode_prompt();
-    // X10 (M13): same rule as summarize_transcript — an episode prompt that
-    // cannot be built is an inference failure, not a prompt-less request. The
-    // built-in template is always well-formed, so this guard is unreachable
-    // from config; it is here so the promise holds for both entry points.
+    // X10 (M13): same rule as summarize_transcript. The built-in episode prompt
+    // is always non-empty (P3 removed the override), so this guard is purely
+    // defensive; it holds the same promise for both entry points.
     if (system_text.empty()) return "";
 
     std::vector<Message> messages;
