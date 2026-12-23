@@ -525,15 +525,27 @@ void p10_summarizer_no_endpoint(const std::string& base) {
 // and removed the budget fill from the text (no {} slots, no {N}: length is
 // enforced caller-side), so these expectations are the lang/en.h constants
 // verbatim — the budget formula no longer appears in the prompt.
+//
+// The literals are duplicated here on purpose rather than referenced from
+// lang/en.h: that is what makes this a tripwire. Every clause in the turn
+// prompt was bought with a measured failure (see the comment on
+// PROMPT_TURN_SUMMARY), so a casual edit must fail a test and not merely
+// change behaviour in the field. The transcript prompt below is the round-5
+// "exemplar" wording.
 void p10_summarizer_budget_prompt() {
     std::println("  p10_summarizer_budget_prompt...");
 
     // --- canned expectations ------------------------------------------------
     static const std::string EXPECTED_TRANSCRIPT_PROMPT =
-        "Summarize the following text. Begin with the subject. Retain specific "
-        "information: file names, identifiers, numbers, and decisions. Say "
-        "whether something was decided, proposed, or rejected. Stay in third "
-        "person. Do not invent anything.";
+        "Summarize the following text. Open the first sentence with the main "
+        "thing itself - a file, identifier, component, or decision. Never open "
+        "with a phrase about the text, such as \"The subject is\", \"This "
+        "summary\", or \"The discussion\". Retain specific information: file "
+        "names, identifiers, numbers, and decisions. Write outcomes that are in "
+        "force as plain statements. Use the word proposed or rejected only where "
+        "it applies. Example: \"Report.php now emits two tables; chunked "
+        "embeddings were proposed.\" Stay in third person. Do not invent "
+        "anything.";
     static const std::string EXPECTED_TEXTS_PROMPT =
         "Summarize the following text. Begin with the subject. Retain only "
         "enough specific information so that the reader will know if the source "

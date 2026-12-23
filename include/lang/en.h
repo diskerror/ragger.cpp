@@ -604,26 +604,83 @@ inline constexpr int SUMMARY_MIN_WORDS  = 1;   // a source of at most this many 
 
 // Turn summary. No placeholders: length is enforced caller-side, not asked
 // for in the text, because the tested models ignored word and character
-// targets outright (the budget lives in summarizer.cpp). Round-2 wording,
-// tested in InferLab against 7 local models x 6 real episodes at temperature
-// 0 (~/Desktop/InferLab-episode-sources/runs/prompts-round2). Two choices are
-// deliberate. No actor attribution: naming who said a thing produced confident
-// wrong attributions, while omitting it cannot be wrong and the raw turns hold
-// the exact wording; what survives is the *status* of an idea, which cannot be
-// recovered without re-reading the whole exchange. And "Begin with the subject"
-// is load-bearing, not style: the embedder truncates at 128 tokens (~500
-// characters), so a summary that opens with preamble embeds the preamble.
+// targets outright (the budget lives in summarizer.cpp). No actor
+// attribution: naming who said a thing produced confident wrong
+// attributions, while omitting it cannot be wrong and the raw turns hold the
+// exact wording; what survives is the *status* of an idea, which cannot be
+// recovered without re-reading the whole exchange.
+//
+// Round-5 wording ("exemplar"), chosen from five InferLab rounds over 35 real
+// turns at temperature 0, 3B Q6_K (runs/prompts-r3-turn, r4-turn, r5-turn).
+// Every clause here is load-bearing, and each one is scar tissue from a
+// measured failure of this model class:
+//
+//   "Begin with the subject" (round 2) came back as the literal words "The
+//   subject is" in 94% of outputs. The embedder truncates at 128 tokens
+//   (~500 characters), so a stock opening in every summary both wastes the
+//   window and carries zero discriminating signal. Hence the explicit ban.
+//
+//   "a file, identifier, component, or decision" looks like filler but is
+//   not: it gives the model an abstract target. Drop it and the model falls
+//   back on copying the Example sentence as a template -- leakage went 1/35
+//   to 9/35. It costs a tic ("A file named X...", 5/35, sometimes calling a
+//   column a file), which is the cheaper of the two defects.
+//
+//   The Example teaches the opening SHAPE, which no abstract instruction
+//   managed to convey; it cut the "A file named" tic from 16/35 to 5/35.
+//   But examples LEAK: this one appears as invented content in 1/35
+//   summaries, and a second example pushed that to 33/35. One example only,
+//   and its wording must be harmless if it ever shows up verbatim.
+//
+//   Status vocabulary is two words, not three. A plain declarative already
+//   asserts that a thing is so, and "proposed" already implies "not
+//   adopted", so marking the default case is pure filler: the round-3
+//   wording "Say whether something was decided, proposed, or rejected"
+//   produced 21 limp "was decided" tags and zero useful ones. Marking only
+//   the exception retained MORE content (+6.9 pts). The clause cannot be
+//   dropped, though -- without it the model states proposals as shipped
+//   fact ("model_id contains two values" for a change that was only
+//   suggested), which is the one failure mode worse than wordiness.
+//
+// The runner-up, "minimal", is this prompt with the Example sentence removed
+// and no other change:
+//
+//   "Summarize the following text. Open the first sentence with the main
+//   thing itself - a file, identifier, component, or decision. Never open
+//   with a phrase about the text, such as \"The subject is\", \"This
+//   summary\", or \"The discussion\". Retain specific information: file
+//   names, identifiers, numbers, and decisions. Write outcomes that are in
+//   force as plain statements. Use the word proposed or rejected only where
+//   it applies. Stay in third person. Do not invent anything."
+//
+// It scored slightly higher on identifier retention (54% vs 51%, a tie:
+// +2.9 pts [-3.0,+10.1]) and leaks nothing, but misclassifies things as
+// files in 16/35 outputs instead of 5/35. Swap to it if example leakage ever
+// matters more than false "A file named" openings; the two were chosen on
+// defect counts, not on retention, which could not separate them.
 inline constexpr std::string_view PROMPT_TURN_SUMMARY =
-    "Summarize the following text. Begin with the subject. Retain specific "
-    "information: file names, identifiers, numbers, and decisions. Say "
-    "whether something was decided, proposed, or rejected. Stay in third "
-    "person. Do not invent anything.";
+    "Summarize the following text. Open the first sentence with the main "
+    "thing itself - a file, identifier, component, or decision. Never open "
+    "with a phrase about the text, such as \"The subject is\", \"This "
+    "summary\", or \"The discussion\". Retain specific information: file "
+    "names, identifiers, numbers, and decisions. Write outcomes that are in "
+    "force as plain statements. Use the word proposed or rejected only where "
+    "it applies. Example: \"Report.php now emits two tables; chunked "
+    "embeddings were proposed.\" Stay in third person. Do not invent "
+    "anything.";
 
 // Episode summary. No placeholders (same caller-side length rule as the turn
 // summary). An episode is an index into its member turn summaries, so it
-// carries enough hooks to decide whether to open them, and no more. Round-2
-// wording, tested alongside PROMPT_TURN_SUMMARY: see its comment for the
-// InferLab run and the no-attribution / begin-with-subject reasoning.
+// carries enough hooks to decide whether to open them, and no more.
+//
+// STILL THE ROUND-2 WORDING, and known to be weak: it opens with the literal
+// "The subject is" in 62% of outputs and marks the default case the same way
+// the old turn prompt did. The turn-prompt rewrite above is not simply
+// transplantable -- an episode prompt that retained identifiers as well as
+// "exemplar" pushed 30/35 episodes over the 70% length cap, because half of
+// all episodes have a single member turn summary and there is nothing left
+// to compress. That is a structural problem, not a wording one. See the
+// no-attribution reasoning on PROMPT_TURN_SUMMARY, which still applies.
 inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
     "Summarize the following text. Begin with the subject. Retain only "
     "enough specific information so that the reader will know if the source "
