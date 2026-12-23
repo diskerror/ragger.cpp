@@ -1,7 +1,9 @@
 #include "sqlite/backend_impl.h"
 #include "lang.h"
+#include "util/fs.h"
 #include "util/time.h"
 #include "Logger.h"
+#include <fstream>
 
 
 
@@ -109,19 +111,44 @@ namespace fs = std::filesystem;
         // One-time, idempotent delete of the retired summarizer settings rows
         // — same shape as the move above: gated on the rows existing, not on
         // db_version, so it is safe on every open including an already-clean
-        // database. A non-empty value is logged at info before the DELETE:
-        // the live database holds four hand-customized prompts (~1,500 chars
-        // total) and this log line is the only surviving copy of that wording.
-        for (const char* key : kRetiredSettingKeys) {
-            Stmt s(db, "SELECT value FROM settings WHERE key = ?");
-            s.bind(1, key);
-            if (auto sv = s.step() ? s.column_text_opt(0) : std::nullopt) {
-                if (!sv->empty()) {
-                    Diskerror::Logger::info(std::format(
-                        "deleting retired setting {} (value: {})", key, *sv));
+        // database.
+        //
+        // Non-empty values are written to a FILE beside the database, not to
+        // the log. This runs inside init_config(), which is what produces the
+        // Config the Logger is later constructed from (main.cpp), so no log
+        // sink exists yet and anything logged here is discarded — a rehearsal
+        // on a DB copy showed zero log lines while the rows were really
+        // deleted. The values are a user's hand-customized prompt wording and
+        // this file is their only surviving copy, so it must not depend on
+        // logging being up. A failed write must never block the open: the
+        // rows are dead data either way.
+        {
+            std::vector<std::pair<const char*, std::string>> dropped;
+            for (const char* key : kRetiredSettingKeys) {
+                Stmt s(db, "SELECT value FROM settings WHERE key = ?");
+                s.bind(1, key);
+                if (auto sv = s.step() ? s.column_text_opt(0) : std::nullopt) {
+                    if (!sv->empty()) dropped.emplace_back(key, *sv);
+                }
+                exec(std::format("DELETE FROM settings WHERE key = '{}'", key));
+            }
+            if (!dropped.empty()) {
+                const std::string path =
+                    ragger_base_dir() + "/retired-settings-" +
+                    file_stamp() + ".txt";
+                try {
+                    std::ofstream out(path, std::ios::app);
+                    if (out) {
+                        out << "# summarizer settings retired at "
+                            << db_timestamp() << "\n"
+                            << "# their values now live in include/lang/en.h\n";
+                        for (const auto& [key, value] : dropped)
+                            out << key << '\n' << value << "\n---\n";
+                    }
+                } catch (const std::exception&) {
+                    // Deliberately ignored: see above.
                 }
             }
-            exec(std::format("DELETE FROM settings WHERE key = '{}'", key));
         }
     }
 
