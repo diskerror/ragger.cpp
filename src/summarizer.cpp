@@ -9,6 +9,7 @@
 #include "util/utf8.h"
 #include "Logger.h"
 
+#include <algorithm>   // std::max in max_tokens_for_chars
 #include <format>
 #include <string_view>
 
@@ -45,9 +46,32 @@ SummaryBudget make_budget(std::size_t source_chars) {
 // to express the cap, plus headroom so a summary that lands exactly at the cap
 // is never cut off by the token limit. 4 chars/token is a deliberate
 // approximation for English (not a real tokenizer); round up, then add 10%.
+//
+// kMinTokens is load-bearing, not a safety nicety. The cap is a fraction of
+// the SOURCE, so a short turn produces a tiny cap: a 616-char source caps at
+// 369 chars = 103 tokens. The model does not obey the cap — it writes its
+// usual ~250 tokens regardless — so the token limit bites first, the reply
+// comes back with finish_reason "length", and chat_memory discards it as
+// unusable. The row then fails outright instead of being summarized.
+//
+// Measured: a full regeneration of 5,072 live turn summaries failed on 551 of
+// them (11%), and the failures were the SHORT sources (mean 616 chars, versus
+// 1,974 for the rows that succeeded) — the exact opposite of what a token
+// limit is normally expected to hit. The pairing with SUMMARY_MIN_WORDS = 1 is
+// what exposed it: short turns used to be floor-copied and never reached the
+// model at all.
+//
+// So the token budget must be large enough for the model to FINISH, and the
+// cap is then enforced on the finished text by the caller (which prefers a
+// copy of the source when the model overshoots — the right answer for a short
+// turn anyway). A token limit is a transport constraint; the length contract
+// is a text constraint, and conflating them throws away usable work.
+constexpr int kMinTokens = 512;
+
 int max_tokens_for_chars(std::size_t chars) {
     const std::size_t tokens = (chars + 3) / 4;            // ceil(chars / 4)
-    return static_cast<int>(tokens + (tokens + 9) / 10);   // +10%, rounded up
+    const int derived = static_cast<int>(tokens + (tokens + 9) / 10);
+    return std::max(derived, kMinTokens);
 }
 
 // P6 collapse alarm: this exists to MEASURE how often large sources collapse
