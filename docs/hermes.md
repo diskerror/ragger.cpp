@@ -104,6 +104,24 @@ Ragger decides to proactively trim (no production caller yet):
    └─ _self_triggered.flag = False  (finally)
 ```
 
+## Two Hermes integrations — do not confuse them
+
+Ragger ships two separate Hermes plugins in two separate directories. Both
+can be installed at the same time.
+
+| | `hermes-plugin/` | `hermes-context-engine/` |
+|---|---|---|
+| What it is | A **hook** plugin | A **context engine** |
+| Surface | `pre_llm_call` inject, `post_llm_call` commit, `post_compaction` close | `on_session_start`, `update_from_response`, `should_compress`, `compress` |
+| Relationship to context | Hooks observe and add — they never replace the message list | Whatever `compress()` returns **becomes** the context |
+| Lifecycle | Hermes calls its hooks when they fire | Hermes owns the engine's lifecycle and hands it the session id at session start |
+| Selected by | `plugins.enabled` (discovery path) | `context.engine: ragger_context` in `config.yaml` |
+
+`hermes-context-engine/` is currently a Stage 1 probe: it proves discovery,
+selection, session-id delivery and per-session isolation. It compacts nothing
+and calls no daemon. See `hermes-context-engine/README.md` for the operator
+deploy procedure.
+
 ## Related
 
 - [Agent integration](agent-integration.md) — per-host install table
