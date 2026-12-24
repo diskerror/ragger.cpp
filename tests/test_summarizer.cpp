@@ -547,10 +547,14 @@ void p10_summarizer_budget_prompt() {
         "embeddings were proposed.\" Stay in third person. Do not invent "
         "anything.";
     static const std::string EXPECTED_TEXTS_PROMPT =
-        "Summarize the following text. Begin with the subject. Retain only "
-        "enough specific information so that the reader will know if the source "
-        "summaries are worth looking up. Say whether something was decided, "
-        "proposed, or rejected. Stay in third person. Do not invent anything.";
+        "Summarize the following text. Open the first sentence with the main thing "
+        "itself - a topic, component, or decision. Never open with a phrase about "
+        "the text, such as \"The subject is\", \"This summary\", or \"The "
+        "discussion\". Name what was worked on and what came of it, not the "
+        "particulars: leave out file names, identifiers, and numbers. Write no "
+        "more than five sentences. Write outcomes that are in force as plain "
+        "statements. Use the word proposed or rejected only where it applies. "
+        "Stay in third person. Do not invent anything.";
 
     // --- fake OpenAI endpoint: captures request bodies, replies SUMMARY ---
     int ls = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1145,10 +1149,15 @@ void lr64_test_episode_prompt() {
     const std::string p = stub.system_of(0);
     // Not the turn-summary prompt: its distinctive clause must be absent.
     CHECK(p.find("Retain specific information") == std::string::npos);
-    // The round-2 clauses.
-    CHECK(p.find("Begin with the subject") != std::string::npos);
-    CHECK(p.find("worth looking up") != std::string::npos);
-    CHECK(p.find("decided") != std::string::npos);
+    // ...and neither prompt carries the other's example; episodes have none.
+    CHECK(p.find("Example:") == std::string::npos);
+    // The round-8 clauses: topic-level opening and the length budget that is
+    // the only thing measured to actually drop particulars.
+    CHECK(p.find("a topic, component, or decision") != std::string::npos);
+    CHECK(p.find("Write no more than five sentences") != std::string::npos);
+    // "decided" is deliberately gone: a plain statement already asserts a thing
+    // is in force, so only the exceptions are named.
+    CHECK(p.find("decided") == std::string::npos);
     CHECK(p.find("proposed") != std::string::npos);
     CHECK(p.find("rejected") != std::string::npos);
     CHECK(p.find("third person") != std::string::npos);

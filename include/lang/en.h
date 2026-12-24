@@ -671,21 +671,59 @@ inline constexpr std::string_view PROMPT_TURN_SUMMARY =
 
 // Episode summary. No placeholders (same caller-side length rule as the turn
 // summary). An episode is an index into its member turn summaries, so it
-// carries enough hooks to decide whether to open them, and no more.
+// carries enough hooks to decide whether to open them, and no more. The
+// particulars deliberately live one level down: a reader who needs the file
+// name reads the turn summary the episode pointed them at.
 //
-// STILL THE ROUND-2 WORDING, and known to be weak: it opens with the literal
-// "The subject is" in 62% of outputs and marks the default case the same way
-// the old turn prompt did. The turn-prompt rewrite above is not simply
-// transplantable -- an episode prompt that retained identifiers as well as
-// "exemplar" pushed 30/35 episodes over the 70% length cap, because half of
-// all episodes have a single member turn summary and there is nothing left
-// to compress. That is a structural problem, not a wording one. See the
-// no-attribution reasoning on PROMPT_TURN_SUMMARY, which still applies.
+// Round-8 wording, measured over three rounds against 35 multi-member episodes
+// built from rebuilt turn summaries (runs/prompts-r6/r7/r8-episode). Scored on
+// MEMBER COVERAGE, not identifier retention: for each member, the words unique
+// to it within its episode, counted covered if the summary uses one. Identifier
+// retention is the wrong metric here and would rank these backwards, because
+// keeping file names is the failure mode, not the goal.
+//
+// Three results shaped this text, and two of them contradict what the turn
+// round concluded -- do not port turn findings here without re-measuring:
+//
+//   NO EXAMPLE. The turn prompt keeps one because it cut false "A file named"
+//   openings 16/35 -> 5/35. On episodes the same construct bought nothing
+//   (coverage -2.5 pts, CI crossing zero; "A file named" only 2/35 without it)
+//   and leaked into 11/35 outputs as fabricated fact -- an episode opening
+//   "The export tool was rewritten; a nightly run was proposed" about a corpus
+//   containing neither. Abstract input makes the model lean on an example far
+//   harder than raw turns do. An example earns its place per prompt, not once.
+//
+//   THE LENGTH BUDGET IS THE ONLY THING THAT REMOVES DETAIL. Told to leave out
+//   file names and numbers, the model emitted MORE identifiers than the control
+//   (220 vs 156). Five sentences halved that to ~101. A category cannot be
+//   suppressed by instruction; the model drops detail only when it runs out of
+//   room. This is also what finally cleared the length cap: 3/35 over it here
+//   against 20/35 for the best round-3 candidate.
+//
+//   FIVE SENTENCES IS THE KNEE. Coverage by budget: four 75%, five 81%, six
+//   82% (+0.7, ns). Six buys nothing and costs length and identifiers.
+//
+// The "leave out file names, identifiers, and numbers" clause stays even though
+// it does not do what it says. Deleting it cost 8 points of coverage (ns, CI
+// [-17.5, +1.5]) and RAISED identifiers slightly: it fails to suppress
+// particulars but does steer the model toward topic-level content. Kept on the
+// direction of the effect, not on significance -- re-test it if the model
+// changes.
+//
+// Known structural limit, not fixable by wording: half of all episodes have a
+// single member turn summary, so they are a summary of a summary with nothing
+// left to compress. Those should reuse the member text rather than call the
+// model at all. See the no-attribution reasoning on PROMPT_TURN_SUMMARY, which
+// still applies.
 inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
-    "Summarize the following text. Begin with the subject. Retain only "
-    "enough specific information so that the reader will know if the source "
-    "summaries are worth looking up. Say whether something was decided, "
-    "proposed, or rejected. Stay in third person. Do not invent anything.";
+    "Summarize the following text. Open the first sentence with the main thing "
+    "itself - a topic, component, or decision. Never open with a phrase about "
+    "the text, such as \"The subject is\", \"This summary\", or \"The "
+    "discussion\". Name what was worked on and what came of it, not the "
+    "particulars: leave out file names, identifiers, and numbers. Write no "
+    "more than five sentences. Write outcomes that are in force as plain "
+    "statements. Use the word proposed or rejected only where it applies. "
+    "Stay in third person. Do not invent anything.";
 
 // Session title. No placeholders: the length is stated in the text.
 inline constexpr std::string_view PROMPT_SESSION_TITLE =
