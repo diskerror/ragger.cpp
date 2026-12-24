@@ -7222,8 +7222,10 @@ void lr66_test_backfill_turn_summary(ragger::Embedder& emb) {
         CHECK(p1_scalar_text(raw, "SELECT m.name FROM turn_summaries ts JOIN models m ON m.model_id = ts.summary_model_id WHERE ts.turn_summary_id = " + std::to_string(ts_null)) == "stub-model");
         CHECK(p1_scalar_int(raw, "SELECT embedding IS NOT NULL FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_null)) == 1);
         CHECK(p1_scalar_int(raw, "SELECT COUNT(*) FROM turn_summaries_terms WHERE turn_summary_id = " + std::to_string(ts_null)) > 0);
-        // In-place rules: summarized_on untouched (D-8), turn_datetime kept.
-        CHECK(p1_scalar_int(raw, "SELECT summarized_on FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_null)) == 1700000000);
+        // In-place rules: summarized_on IS restamped (D-8, revised) because the
+        // text being replaced is new work; turn_datetime stays with the turn.
+        CHECK(p1_scalar_int(raw, "SELECT summarized_on FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_null)) > 1700000000);
+        CHECK(p1_scalar_int(raw, "SELECT strftime('%s','now') - summarized_on FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_null)) < 120);
         CHECK(p1_scalar_int(raw, "SELECT ts.turn_datetime == t.created_at FROM turn_summaries ts JOIN turns t ON t.turn_id = ts.turn_id WHERE ts.turn_summary_id = " + std::to_string(ts_null)) == 1);
 
         // Rerun: nothing left to fix.

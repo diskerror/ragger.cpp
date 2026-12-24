@@ -2100,9 +2100,15 @@ static std::string tags_from_metadata(const json& metadata) {
         const int model_id = get_or_create_model(summary_model_name);
         // Encode outside the transaction (model call must not hold the lock).
         auto emb = require_embedder().encode(t);
+        // D-8 (revised): restamp summarized_on. The text being written is new
+        // work by a possibly different model under a possibly different prompt,
+        // so the column must say when THAT happened, not when the row's first
+        // summary did. turn_datetime is deliberately NOT touched: it belongs to
+        // the turn.
         Stmt u(db,
             "UPDATE turn_summaries SET text = ?, embedding_version = ?, embedding = ?, "
-            "summary_model_id = ? WHERE turn_summary_id = ? "
+            "summary_model_id = ?, summarized_on = strftime('%s','now') "
+            "WHERE turn_summary_id = ? "
             "AND (? OR text IS NULL OR text = '')");
         u.bind(1, t);
         bind_embedding_version(u.raw(), 2, emb);

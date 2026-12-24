@@ -7,9 +7,16 @@
  * (the library never prints), and invalidate the caches ONCE at the end.
  *
  * In-place rules (logic-review step doc, rule 18/19):
- *  - turn_summaries: only text, embedding, embedding_version, terms and
- *    summary_model_id change. turn_datetime, turn_id, session_id,
- *    episode_id never change; summarized_on is untouched (D-8).
+ *  - turn_summaries: only text, embedding, embedding_version, terms,
+ *    summary_model_id and summarized_on change. turn_datetime, turn_id,
+ *    session_id, episode_id never change.
+ *  - summarized_on is restamped with the write time (D-8, revised). It
+ *    originally held "untouched" so a back-fill looked like a no-op, but the
+ *    column answers "when was this text produced", and a regenerate produces
+ *    NEW text under a different model and prompt. Leaving the old value made
+ *    the whole rebuilt corpus claim it was written months before the prompt
+ *    that wrote it existed. turn_datetime keeps the ORIGINAL rule: it belongs
+ *    to the turn, not to the summary, and must never move.
  *  - knowledge (triggers): only trigger + embedding/embedding_version +
  *    terms change; text, status, supersedes never change (fill-NULL).
  *  - S62 applies everywhere (floor copy, shorter-text rule); an empty
