@@ -2102,7 +2102,8 @@ static std::string tags_from_metadata(const json& metadata) {
         auto emb = require_embedder().encode(t);
         Stmt u(db,
             "UPDATE turn_summaries SET text = ?, embedding_version = ?, embedding = ?, "
-            "summary_model_id = ? WHERE turn_summary_id = ? "
+            "summary_model_id = ?, summarized_on = strftime('%s','now') "
+            "WHERE turn_summary_id = ? "
             "AND (? OR text IS NULL OR text = '')");
         u.bind(1, t);
         bind_embedding_version(u.raw(), 2, emb);
