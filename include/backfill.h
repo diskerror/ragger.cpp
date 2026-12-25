@@ -72,6 +72,31 @@ BackfillResult backfill_triggers(StorageBackend& backend,
                                  const CancelFlag* cancel = nullptr);
 
 /// Kind stranded (S67, X23/Q5): attach turn-summary rows that lie inside an
+/// Re-summarize whole episodes from their CURRENT members, for a prompt or
+/// model change. Picked by an explicit filter (`model_name` = the episode's
+/// own summary model, and/or explicit `ids`); with neither it throws, the
+/// same refusal turn-summary-regenerate uses. `locked` episodes are skipped
+/// by the candidate query.
+///
+/// Rebuild ORDER matters: turn summaries first, then episodes. An episode is
+/// summarized FROM its members, so regenerating episodes over stale members
+/// just carries the old text up a layer.
+///
+/// Members are read in turn_datetime order and summarized with the shared
+/// `summarize_member_texts` — the same helper the live close and the regen
+/// job use, so a batch rebuild and a live close cannot drift. No member is
+/// rewritten here (that is turn-summary-regenerate's job) and no stale
+/// counter is cleared, so `replace_episode_text` is called with empty
+/// `cleared` and empty `attach`.
+BackfillResult backfill_episode_regenerate(StorageBackend& backend,
+                                           InferenceClient& inference,
+                                           bool dry_run,
+                                           const std::string& model_name,
+                                           const std::vector<int>& ids,
+                                           bool all,
+                                           const ProgressFn& progress = {},
+                                           const CancelFlag* cancel = nullptr);
+
 /// already-closed episode span of their session AND regenerate that episode's
 /// DERIVED text with the new membership (Reid, 2026-11-14: the sweep
 /// regenerates too). Grouped by episode: one `replace_episode_text` per

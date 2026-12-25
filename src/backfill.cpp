@@ -138,6 +138,56 @@ BackfillResult backfill_turn_summary(StorageBackend& backend, InferenceClient& i
     return res;
 }
 
+BackfillResult backfill_episode_regenerate(StorageBackend& backend,
+                                           InferenceClient& inference,
+                                           bool dry_run,
+                                           const std::string& model_name,
+                                           const std::vector<int>& ids,
+                                           bool all,
+                                           const ProgressFn& progress,
+                                           const CancelFlag* cancel) {
+    // Same refusal as turn-summary-regenerate: eligible, never run by default.
+    // --all is an explicit choice, so it satisfies the rule.
+    if (!all && model_name.empty() && ids.empty())
+        throw std::invalid_argument(
+            "episode-regenerate requires an explicit filter "
+            "(--all, --model <name> or --ids)");
+    if (!dry_run) require_inference_configured(inference);
+
+    BackfillResult res;
+    const auto eps = backend.episode_backfill_candidates(model_name, ids, all);
+    res.candidates = static_cast<int>(eps.size());
+    res.episodes   = static_cast<int>(eps.size());
+    if (dry_run) return res;
+
+    int done = 0;
+    for (const int episode_id : eps) {
+        check_cancel(cancel, "episode-regenerate", res, backend);
+        ++done;
+        tick(progress, "episode-regenerate", done, res.episodes);
+        try {
+            // Step 4 of handle_episode_regen only: the members as they stand,
+            // in turn_datetime order. Nothing here refreshes a member.
+            const auto members = backend.episode_members(episode_id);
+            if (members.empty()) { ++res.skipped; continue; }   // nothing to summarize
+            std::vector<std::string> texts;
+            texts.reserve(members.size());
+            for (const auto& m : members) texts.push_back(m.text);
+            const auto ms = summarize_member_texts(inference, texts);
+            if (ms.text.empty()) { ++res.failed; continue; }    // inference down: row untouched
+            if (backend.replace_episode_text(episode_id, ms.text, ms.model, {}, {}))
+                ++res.applied;
+            else
+                ++res.skipped;
+        } catch (const std::exception&) {
+            ++res.failed;
+        }
+    }
+    tick(progress, "episode-regenerate", -1, res.episodes);
+    if (res.applied > 0) backend.invalidate_all_caches();
+    return res;
+}
+
 BackfillResult backfill_triggers(StorageBackend& backend,
                                  InferenceClient& inference, bool dry_run,
                                  const ProgressFn& progress,

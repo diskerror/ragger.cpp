@@ -688,6 +688,9 @@ struct Backend::Impl {
     // X31: read-only lock probe (see storage_backend.h).
     bool episode_is_locked(int episode_id);
     // X23: episode-regeneration primitives (see storage_backend.h).
+    std::vector<int> episode_backfill_candidates(const std::string& model_name,
+                                                 const std::vector<int>& ids,
+                                                 bool all);
     std::vector<EpisodeMember> episode_members(int episode_id);
     std::optional<EpisodeMember> turn_summary_member_by_id(int turn_summary_id);
     bool replace_episode_text(int episode_id, const std::string& text,

@@ -562,6 +562,20 @@ public:
         const std::string& kind, const std::string& model_name,
         const std::vector<int>& ids) = 0;
 
+    /// Episodes eligible for re-summarizing, oldest first, picked by an
+    /// explicit filter: model name (the episode's OWN summary model, the one
+    /// that wrote its text) and/or explicit episode_ids. NO filter = empty
+    /// result, same rule as turn-summary-regenerate (addendum 5: regeneration
+    /// is eligible, never run by default).
+    /// `locked` episodes are never returned: a curated episode text is not
+    /// derived data and a bulk pass must not overwrite it.
+    /// `all` = every unlocked episode, whatever model wrote it: the live
+    /// corpus was summarized by many models over time, so a model filter
+    /// cannot express "rebuild everything" after a prompt change.
+    virtual std::vector<int> episode_backfill_candidates(
+        const std::string& model_name, const std::vector<int>& ids,
+        bool all) = 0;
+
     /// Rewrite one turn-summary row in place: text, embedding, embedding_version,
     /// summary_model_id, terms. `overwrite=false` (kinds null/empty) guards
     /// `text IS NULL OR text = ''` so a concurrent real write is never

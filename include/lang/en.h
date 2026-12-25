@@ -433,6 +433,13 @@ Commands:
                      turn-summary-empty       fill legacy '' rows whose turn has content
                      turn-summary-regenerate  re-summarize rows selected by --model or --ids
                                     (refuses with no filter)
+                     episode-regenerate       re-summarize whole episodes from their current
+                                    members: --all (every unlocked episode), --model (the
+                                    episode's own summary model) or --ids. Refuses with no
+                                    filter; locked episodes are always skipped. Run AFTER
+                                    turn-summary-regenerate: an episode is summarized from
+                                    its members, so rebuilding it over stale members just
+                                    carries the old text up a layer
                      triggers       draft missing decision/insight triggers
                      stranded       attach turn-summary rows lying inside a closed episode span
                      session-names  draft titles for unnamed sessions

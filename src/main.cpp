@@ -221,9 +221,11 @@ int main(int argc, char **argv) {
                 "backup: explicit target path, no .gz suffix (default: memories_<local-ISO stamp>.db "
                 "beside memories.db; an existing target is refused)")
             ("model", Diskerror::po::value<std::string>(),
-                "backfill turn-summary-regenerate: only rows whose turn or summary model has this name")
+                "backfill turn-summary-regenerate: only rows whose turn or summary model has "
+                "this name; episode-regenerate: only episodes whose own summary model has it")
             ("ids", Diskerror::po::value<std::string>(),
-                "backfill turn-summary-regenerate: comma-separated turn_summary_ids to regenerate")
+                "backfill turn-summary-regenerate: comma-separated turn_summary_ids to "
+                "regenerate; episode-regenerate: comma-separated episode_ids")
             ("browser,b", "dashboard: open the URL in the default browser")
             ("embeddings,e", CLI_EMBEDDINGS)
             ("output,o", Diskerror::po::value<std::string>(), "Output file");
@@ -1721,7 +1723,7 @@ int main(int argc, char **argv) {
             auto args = opts.getParams("args");
             static const std::vector<std::string> kKinds = {
                 "turn-summary-null", "turn-summary-empty", "turn-summary-regenerate",
-                "triggers", "stranded", "session-names"};
+                "episode-regenerate", "triggers", "stranded", "session-names"};
             if (args.size() != 1 ||
                 std::find(kKinds.begin(), kKinds.end(), args[0]) == kKinds.end()) {
                 std::string names;
@@ -1775,6 +1777,10 @@ int main(int argc, char **argv) {
                 if (kind == "turn-summary-null" || kind == "turn-summary-empty" || kind == "turn-summary-regenerate")
                     res = ragger::backfill_turn_summary(*backend, inference, kind.substr(std::string("turn-summary-").size()),
                                               dry_run, model, ids, progress);
+                else if (kind == "episode-regenerate")
+                    res = ragger::backfill_episode_regenerate(*backend, inference, dry_run,
+                                                              model, ids,
+                                                              opts.count("all") > 0, progress);
                 else if (kind == "triggers")
                     res = ragger::backfill_triggers(*backend, inference, dry_run, progress);
                 else if (kind == "stranded")

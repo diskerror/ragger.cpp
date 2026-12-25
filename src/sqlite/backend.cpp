@@ -196,6 +196,13 @@ Backend::turn_summary_backfill_candidates(const std::string& kind,
     return pImpl->turn_summary_backfill_candidates(kind, model_name, ids);
 }
 
+std::vector<int>
+Backend::episode_backfill_candidates(const std::string& model_name,
+                                     const std::vector<int>& ids, bool all) {
+    std::lock_guard<std::mutex> lk(pImpl->mu);
+    return pImpl->episode_backfill_candidates(model_name, ids, all);
+}
+
 bool Backend::apply_turn_summary_text(int turn_summary_id, const std::string& text,
                             const std::string& summary_model_name, bool overwrite) {
     std::lock_guard<std::mutex> lk(pImpl->mu);

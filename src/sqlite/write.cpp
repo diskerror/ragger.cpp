@@ -2042,6 +2042,42 @@ static std::string tags_from_metadata(const json& metadata) {
     // The writers follow the repo's established order: embed OUTSIDE the
     // transaction, UPDATE + index_record INSIDE it, so a failed index never
     // leaves a committed row with stale terms (S37 contract).
+    std::vector<int>
+    Backend::Impl::episode_backfill_candidates(const std::string& model_name,
+                                               const std::vector<int>& ids,
+                                               bool all) {
+        std::vector<int> out;
+        // Belt for a direct call: the verb refuses earlier when nothing is set.
+        if (!all && model_name.empty() && ids.empty()) return out;
+        std::string sql =
+            "SELECT e.episode_id FROM episodes e "
+            "LEFT JOIN models em ON em.model_id = e.model_id "
+            "WHERE e.locked = 0";
+        if (all) {
+            sql += " ORDER BY e.episode_id ASC";
+            Stmt sa(db, sql);
+            while (sa.step()) out.push_back(sa.column_int(0));
+            return out;
+        }
+        sql += " AND (";
+        std::vector<std::string> conds;
+        if (!model_name.empty()) conds.push_back("ifnull(em.name,'') = ?");
+        if (!ids.empty()) {
+            std::string ph;
+            for (size_t i = 0; i < ids.size(); ++i) ph += (i ? ",?" : "?");
+            conds.push_back("e.episode_id IN (" + ph + ")");
+        }
+        sql += conds[0];
+        for (size_t i = 1; i < conds.size(); ++i) sql += " OR " + conds[i];
+        sql += ") ORDER BY e.episode_id ASC";
+        Stmt s(db, sql);
+        int p = 1;
+        if (!model_name.empty()) { s.bind(p, model_name); ++p; }
+        for (int id : ids) { s.bind(p, id); ++p; }
+        while (s.step()) out.push_back(s.column_int(0));
+        return out;
+    }
+
     std::vector<Backend::Impl::TurnSummaryBackfillCandidate>
     Backend::Impl::turn_summary_backfill_candidates(const std::string& kind,
                                           const std::string& model_name,
