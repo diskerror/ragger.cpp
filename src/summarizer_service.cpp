@@ -470,7 +470,7 @@ SummarizerService::TurnSummaryText SummarizerService::make_turn_summary_text(
     // trivial-skip marker). Provenance of a copy is the TURN's model
     // (addendum 3; NULL = unknown allowed).
     if (count_words(source) <= static_cast<size_t>(lang::SUMMARY_MIN_WORDS))
-        return {source, turn_model_name, source, true};
+        return {source, kVerbatimModel, source, true};
 
     if (!inf) return {};  // not configured: nothing to summarize against
 
@@ -483,7 +483,7 @@ SummarizerService::TurnSummaryText SummarizerService::make_turn_summary_text(
     // (ties included) is rejected in favor of a verbatim copy — and a copy
     // records the TURN's model, not the summarizer's (addendum 3).
     const auto choice = choose_summary(source, summary);
-    return {choice.text, choice.copied ? turn_model_name : inf->memory_model,
+    return {choice.text, choice.copied ? kVerbatimModel : inf->memory_model,
             source, false};
 }
 

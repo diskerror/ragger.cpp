@@ -7354,7 +7354,7 @@ void lr66_test_backfill_turn_summary(ragger::Embedder& emb) {
     }
 
     // Floor copy: NULL-text row at/below lang::SUMMARY_MIN_WORDS words (P4:
-    // the floor is 1) -> copied verbatim with the TURN's model, ZERO model
+    // the floor is 1) -> copied verbatim, stamped 'verbatim', ZERO model
     // calls. The source is one 130-char word, kept OVER summarize_transcript's
     // 120-char trivial shortcut on purpose: with the floor disabled the model
     // WOULD be called, so the stub.calls == 0
@@ -7378,7 +7378,7 @@ void lr66_test_backfill_turn_summary(ragger::Embedder& emb) {
         CHECK(res.applied == 1);
         CHECK(stub.calls == 0);   // floor: no model call at all
         CHECK(p1_scalar_text(raw, "SELECT text FROM turn_summaries WHERE turn_summary_id = " + std::to_string(ts_short)) == fa);
-        CHECK(p1_scalar_text(raw, "SELECT m.name FROM turn_summaries ts JOIN models m ON m.model_id = ts.summary_model_id WHERE ts.turn_summary_id = " + std::to_string(ts_short)) == "turn-model");
+        CHECK(p1_scalar_text(raw, "SELECT m.name FROM turn_summaries ts JOIN models m ON m.model_id = ts.summary_model_id WHERE ts.turn_summary_id = " + std::to_string(ts_short)) == "verbatim");
     }
 
     // turn-summary-regenerate: refuses with no filter; --ids and --model select.
@@ -8114,7 +8114,9 @@ void lr68_test_time_invariants(ragger::Embedder& emb) {
     }
     CHECK(p1_scalar_text(raw,
         "SELECT m.name FROM turn_summaries ts JOIN models m ON m.model_id = ts.summary_model_id "
-        "WHERE ts.turn_id = " + std::to_string(t_short)) == "turn-model-x");
+        // A floor copy is stamped 'verbatim', not the turn's model: the text
+        // is the source itself, so no model summarized it.
+        "WHERE ts.turn_id = " + std::to_string(t_short)) == "verbatim");
     CHECK(p1_scalar_int(raw,
         "SELECT ts.turn_datetime == t.created_at FROM turn_summaries ts JOIN turns t ON t.turn_id = ts.turn_id "
         "WHERE ts.turn_id = " + std::to_string(t_short)) == 1);

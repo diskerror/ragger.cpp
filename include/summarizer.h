@@ -64,6 +64,14 @@ struct SummaryChoice {
     std::string text;
     bool        copied;   // true = the source was kept, not the model's text
 };
+/// Synthetic model name stamped on a turn summary that is a VERBATIM COPY of
+/// its source rather than model output — the LR S62 word floor, or
+/// choose_summary keeping the source because the model returned something
+/// longer. The turn's own model is NOT used: it is already on the turn row,
+/// and stamping it here makes a rule-made copy indistinguishable from a real
+/// summary by that model (which reads as an unfinished rebuild).
+inline constexpr const char* kVerbatimModel = "verbatim";
+
 SummaryChoice choose_summary(const std::string& source, const std::string& summary);
 
 /// True when the user side of a turn is *entirely* a Hermes system-injected

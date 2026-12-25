@@ -445,9 +445,11 @@ void lr63_test_pleasantries_real_rows(const std::string& base, const std::string
                  std::to_string(t) + " AND text = ''") == 0);
     CHECK(scalar("SELECT COUNT(*) FROM turn_summaries ts JOIN models m "
                  "ON m.model_id = ts.summary_model_id WHERE m.name = '(skipped)'") == 0);
+    // Short source: the live path copies it under the word floor and stamps
+    // 'verbatim' rather than the turn's own model.
     CHECK(scalar("SELECT COUNT(*) FROM turn_summaries ts JOIN models m "
                  "ON m.model_id = ts.summary_model_id WHERE ts.turn_id = " +
-                 std::to_string(t) + " AND m.name = 'turn-model-z'") == 1);
+                 std::to_string(t) + " AND m.name = 'verbatim'") == 1);
     sqlite3_close(db);
 
     // Leaves the unsummarized queue (PHASE6 3 invariant).
@@ -1062,7 +1064,7 @@ void lr62_test_floor_copies_without_model(const std::string& base) {
     };
     const auto rfloor = row(tfloor);
     CHECK(rfloor.first == a1);                 // the source, verbatim
-    CHECK(rfloor.second == "turn-model-x");    // copy provenance: the TURN's model
+    CHECK(rfloor.second == "verbatim");        // a copy, not a summary by a model
     const auto rover = row(tover);
     CHECK(rover.first == "SUMMARY");           // model's shorter summary won
     CHECK(rover.second == "stub-model");       // model provenance: the summarizer
@@ -1121,7 +1123,7 @@ void lr62_test_copy_provenance(const std::string& base) {
     sqlite3_finalize(st);
     sqlite3_close(db);
     CHECK(text == u + " | " + a);       // bloated summary rejected: source kept
-    CHECK(model == "turn-model-y");     // copy provenance: the TURN's model
+    CHECK(model == "verbatim");         // a copy, not a summary by a model
     backend.close();
     std::println(" ok");
 }

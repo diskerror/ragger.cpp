@@ -118,7 +118,7 @@ BackfillResult backfill_turn_summary(StorageBackend& backend, InferenceClient& i
             if (count_words(source) <= floor_words) {
                 // S62 floor: copy, no model call (works with inference down).
                 text  = source;
-                model = c.turn_model_name;   // copy provenance = the turn's model
+                model = kVerbatimModel;      // a copy, not a summary by any model
             } else {
                 const std::string summary =
                     summarize_transcript(inference, {{
@@ -127,7 +127,7 @@ BackfillResult backfill_turn_summary(StorageBackend& backend, InferenceClient& i
                 if (summary.empty()) { ++res.failed; continue; }
                 const auto choice = choose_summary(source, summary);
                 text  = choice.text;
-                model = choice.copied ? c.turn_model_name : inference.memory_model;
+                model = choice.copied ? kVerbatimModel : inference.memory_model;
             }
             if (backend.apply_turn_summary_text(c.turn_summary_id, text, model, overwrite))
                 ++res.applied;

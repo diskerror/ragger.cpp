@@ -549,7 +549,7 @@ public:
         int         turn_id;
         std::string user_text;
         std::string assistant_text;
-        std::string turn_model_name;  // provenance for a floor/shorter copy
+        std::string turn_model_name;  // the turn's own model (NOT the copy stamp)
     };
     /// kind 'null': text IS NULL whose turn still exists.
     /// kind 'empty': text = '' AND model not 'bad' AND the turn has real
@@ -607,7 +607,7 @@ public:
         int         stale;
         std::string user_text;
         std::string assistant_text;
-        std::string turn_model_name;  // provenance for a floor/shorter copy
+        std::string turn_model_name;  // the turn's own model (NOT the copy stamp)
         std::string session_guid;     // "" when the row has no session
         int         episode_id;       // 0 when episode_id IS NULL
     };
