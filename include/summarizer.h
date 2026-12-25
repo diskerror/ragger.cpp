@@ -34,8 +34,6 @@ std::string summarize_texts(
 /// the rules `handle_episode_close` has always used, moved VERBATIM into one
 /// place so the live close, the episode-regeneration job and the
 /// `ragger backfill stranded` sweep produce byte-identical text:
-///  - ONE member: copy that member's text, provenance = `single_model`
-///    (the member's own summary model) — no model call at all;
 ///  - joined text at/below the LR S62 `lang::SUMMARY_MIN_WORDS` floor: copy the
 ///    joined text, provenance = the summarizer's model — no model call;
 ///  - otherwise `summarize_texts` + the strictly-shorter `choose_summary`
@@ -48,8 +46,7 @@ struct MemberSummary {
 };
 MemberSummary summarize_member_texts(
     InferenceClient& inference,
-    const std::vector<std::string>& texts,
-    const std::string& single_model);
+    const std::vector<std::string>& texts);
 
 /// LR S62 (shorter-text rule): whitespace-token count of the trimmed
 /// string. A single-token source measures 1.

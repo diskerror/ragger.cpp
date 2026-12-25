@@ -721,23 +721,22 @@ void SummarizerService::handle_episode_close(const Job& j) {
 
         std::vector<std::string> texts;
         texts.reserve(end - start);
-        std::string single_model;
         for (size_t k = start; k < end; ++k)
-            if (!candidates[k].summary_text.empty()) {
+            if (!candidates[k].summary_text.empty())
                 texts.push_back(candidates[k].summary_text);
-                single_model = candidates[k].summary_model_name;
-            }
         if (texts.empty()) continue;
 
-        // LR S62 (shorter-text rule, addenda 2/3), episode side: the ONE-
-        // member copy, the joined-text floor and the summarize_texts +
-        // choose_summary path. X23 moved that block VERBATIM into
+        // LR S62 (shorter-text rule, addenda 2/3), episode side: the
+        // joined-text floor and the summarize_texts + choose_summary path.
+        // X23 revised drops the one-member copy: every episode is summarized,
+        // because a verbatim copy adds nothing to a compacted context.
+        // X23 moved that block VERBATIM into
         // summarize_member_texts so the episode-regeneration job and the
         // `backfill stranded` sweep rebuild an episode exactly the way a
         // close writes one; behavior here is bit-for-bit unchanged (an empty
         // summary is the inference-failure signal that aborts the whole
         // close for a retry next pass).
-        auto ms = summarize_member_texts(*inf, texts, single_model);
+        auto ms = summarize_member_texts(*inf, texts);
         if (ms.text.empty()) return;  // inference failed — retry ALL next pass
 
         segments.push_back({std::move(ms.text), std::move(ms.model),
@@ -893,12 +892,8 @@ void SummarizerService::handle_episode_regen(const Job& j) {
     // turn_datetime order.
     std::vector<std::string> texts;
     texts.reserve(members.size());
-    std::string single_model;
-    for (const auto& m : members) {
-        texts.push_back(m.text);
-        single_model = m.model_name;
-    }
-    const auto ms = summarize_member_texts(*inf, texts, single_model);
+    for (const auto& m : members) texts.push_back(m.text);
+    const auto ms = summarize_member_texts(*inf, texts);
 
     // (5) An empty summary is inference failure: no episode write, retried
     // next tick (the refreshed members keep their counters).

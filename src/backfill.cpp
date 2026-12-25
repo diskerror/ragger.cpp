@@ -239,12 +239,8 @@ BackfillResult backfill_stranded(StorageBackend& backend, InferenceClient& infer
 
             std::vector<std::string> texts;
             texts.reserve(members.size());
-            std::string single_model;
-            for (const auto& m : members) {
-                texts.push_back(m.text);
-                single_model = m.model_name;
-            }
-            const auto ms = summarize_member_texts(inference, texts, single_model);
+            for (const auto& m : members) texts.push_back(m.text);
+            const auto ms = summarize_member_texts(inference, texts);
             if (ms.text.empty()) { ++res.failed; continue; }
 
             // cleared = {} : the sweep never refreshes a member, so it clears

@@ -546,14 +546,15 @@ void p10_summarizer_budget_prompt() {
         "statements. Use the word proposed or rejected only where it "
         "applies. Stay in third person. Do not invent anything.";
     static const std::string EXPECTED_TEXTS_PROMPT =
-        "Summarize the following text. Open the first sentence with the main thing "
-        "itself - a topic, component, or decision. Never open with a phrase about "
-        "the text, such as \"The subject is\", \"This summary\", or \"The "
-        "discussion\". Name what was worked on and what came of it, not the "
-        "particulars: leave out file names, identifiers, and numbers. Write no "
-        "more than five sentences. Write outcomes that are in force as plain "
-        "statements. Use the word proposed or rejected only where it applies. "
-        "Stay in third person. Do not invent anything.";
+        "Summarize the following text. Open the first sentence with the main "
+        "thing itself - a topic, component, or decision. Never open with a "
+        "phrase about the text, such as \"The subject is\", \"This summary\", or "
+        "\"The discussion\". Name what was worked on and what came of it, not "
+        "the particulars: leave out file names, identifiers, and numbers. "
+        "Write one sentence for each distinct thing the text covers. Write "
+        "outcomes that are in force as plain statements. Use the word "
+        "proposed or rejected only where it applies. Stay in third person. "
+        "Do not invent anything.";
 
     // --- fake OpenAI endpoint: captures request bodies, replies SUMMARY ---
     int ls = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1150,10 +1151,14 @@ void lr64_test_episode_prompt() {
     CHECK(p.find("Retain specific information") == std::string::npos);
     // ...and neither prompt carries the other's example; episodes have none.
     CHECK(p.find("Example:") == std::string::npos);
-    // The round-8 clauses: topic-level opening and the length budget that is
-    // the only thing measured to actually drop particulars.
+    // Round 15: topic-level opening, and a budget that SCALES with the input
+    // instead of a fixed sentence count. A fixed five sentences covered 51%
+    // of members at 6-12 members and 33% at 13+, where per-member reached
+    // 80% and 52% for the same prompt family; banding by member count was
+    // measured too and beat neither.
     CHECK(p.find("a topic, component, or decision") != std::string::npos);
-    CHECK(p.find("Write no more than five sentences") != std::string::npos);
+    CHECK(p.find("one sentence for each distinct thing") != std::string::npos);
+    CHECK(p.find("no more than five sentences") == std::string::npos);
     // "decided" is deliberately gone: a plain statement already asserts a thing
     // is in force, so only the exceptions are named.
     CHECK(p.find("decided") == std::string::npos);
@@ -1485,9 +1490,11 @@ void x22_test_turn_summary_refresh_skips_in_episode(const std::string& base) {
     // rebuild its episode), but the same tick now runs the episode-regeneration
     // job, which refreshes the member and rebuilds the episode with it. The
     // episode-text assertion is what proves the row went through the regen
-    // path — a bare TurnSummaryRefresh would have left the episode text alone. The
-    // merged source is 14 words, at/below the summarizer_min_words floor (20),
-    // so both writes are floor copies: still NO model call.
+    // path — a bare TurnSummaryRefresh would have left the episode text alone.
+    // The turn summary itself is a floor copy, but X23 revised no longer
+    // copies a one-member episode: it is summarized like any other, so the
+    // episode holds the model text (choose_summary keeps it, being shorter
+    // than the merged member) and the tick makes exactly one model call.
     svc.enqueue_catch_up();
     for (int i = 0; i < 200 && scalar("SELECT stale" + w) != 0; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1496,8 +1503,8 @@ void x22_test_turn_summary_refresh_skips_in_episode(const std::string& base) {
     CHECK(scalar("SELECT stale" + w) == 0);
     CHECK(text("SELECT text" + w) == refreshed);
     CHECK(text("SELECT text FROM episodes WHERE episode_id = " + std::to_string(ep))
-          == refreshed);
-    CHECK(stub.calls.load() == 0);                                 // floor: no model call
+          == "X22SHOULDRUN");
+    CHECK(stub.calls.load() == 1);              // X23 revised: the episode IS summarized
     sqlite3_close(db);
     svc.stop();
     backend.close();

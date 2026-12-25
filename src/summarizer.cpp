@@ -439,15 +439,17 @@ std::string summarize_texts(
 // ---------------------------------------------------------------------------
 MemberSummary summarize_member_texts(
     InferenceClient& inference,
-    const std::vector<std::string>& texts,
-    const std::string& single_model)
+    const std::vector<std::string>& texts)
 {
     if (texts.empty()) return {};
 
-    // A ONE-member segment copies that turn summary's summary_model_id (no model call
-    // at all — summarizing a single summary is waste).
-    if (texts.size() == 1)
-        return {texts.front(), single_model};
+    // X23 revised: a ONE-member segment is summarized like any other. The old
+    // rule copied the member verbatim to save a call, but a copy adds nothing
+    // to a compacted context — the same text is already there as the turn
+    // summary — and it left ~655 duplicate rows across two searched layers.
+    // choose_summary below still keeps the source when the model returns
+    // something longer, so an incompressible member degrades to the old
+    // behaviour instead of growing.
 
     std::string joined;
     for (const auto& t : texts) {

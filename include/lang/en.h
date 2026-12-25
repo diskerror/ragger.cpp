@@ -715,14 +715,15 @@ inline constexpr std::string_view PROMPT_TURN_SUMMARY =
 // model at all. See the no-attribution reasoning on PROMPT_TURN_SUMMARY, which
 // still applies.
 inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
-    "Summarize the following text. Open the first sentence with the main thing "
-    "itself - a topic, component, or decision. Never open with a phrase about "
-    "the text, such as \"The subject is\", \"This summary\", or \"The "
-    "discussion\". Name what was worked on and what came of it, not the "
-    "particulars: leave out file names, identifiers, and numbers. Write no "
-    "more than five sentences. Write outcomes that are in force as plain "
-    "statements. Use the word proposed or rejected only where it applies. "
-    "Stay in third person. Do not invent anything.";
+"Summarize the following text. Open the first sentence with the main "
+    "thing itself - a topic, component, or decision. Never open with a "
+    "phrase about the text, such as \"The subject is\", \"This summary\", or "
+    "\"The discussion\". Name what was worked on and what came of it, not "
+    "the particulars: leave out file names, identifiers, and numbers. "
+    "Write one sentence for each distinct thing the text covers. Write "
+    "outcomes that are in force as plain statements. Use the word "
+    "proposed or rejected only where it applies. Stay in third person. "
+    "Do not invent anything.";
 
 // Session title. No placeholders: the length is stated in the text.
 inline constexpr std::string_view PROMPT_SESSION_TITLE =
