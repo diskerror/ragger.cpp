@@ -149,7 +149,10 @@ inline std::string knowledge_document_evidence_indexes() {
 // episodes (PHASE5) — narrative segments over consecutive turn summaries.
 // Episodes are derived text and are replaced in place (no supersede chain).
 // modified_on is the time the text was last written (stamped on insert and
-// on every in-place replace). New at 0.17 (never rebuilt), so no name
+// on every in-place replace) -- and ONLY then. A member turn summary changing
+// underneath does not move it; turn_summaries.stale carries that. The only
+// meaningful content of an episode is its text, so re-summarizing under a new
+// model updates text, model_id and modified_on together. New at 0.17 (never rebuilt), so no name
 // parameter. span_start/span_end are epoch seconds of first/last member. The
 // unique index allows only ONE episode per (session, span_start).
 // locked = 1 means the episode can no longer be rebuilt from its source (its

@@ -1013,8 +1013,12 @@ static std::string tags_from_metadata(const json& metadata) {
             //   * the turn's summary `stale` counter is INCREMENTED (never
             //     set to 1), so a merge during a refresh is not lost; content
             //     rows only — a '' marker is never refreshed;
-            //   * the containing episode's modified_on is bumped; span_start/
-            //     span_end do NOT move (membership did not change).
+            //   * the containing episode is NOT touched at all. X48 used to
+            //     bump its modified_on here; that was withdrawn because the
+            //     episode's text did not change and modified_on means only
+            //     "when this episode's text was last written" (ddl.h).
+            //     span_start/span_end never moved either (membership is the
+            //     same), so the row is left exactly as it was.
             // Only on a rebuild: a first assembly has no summary/episode row
             // for this turn yet, and the `same` guard above means a tick that
             // would write identical text reaches none of this — a tick loop
@@ -1027,13 +1031,12 @@ static std::string tags_from_metadata(const json& metadata) {
                 if (!st.exec())
                     throw std::runtime_error(std::format(
                         "assemble_one_group stale: {}", sqlite3_errmsg(db)));
-                Stmt ep(db, "UPDATE episodes SET modified_on = unixepoch() WHERE episode_id IN "
-                            "(SELECT episode_id FROM turn_summaries "
-                            " WHERE turn_id = ? AND episode_id IS NOT NULL)");
-                ep.bind(1, turn_id);
-                if (!ep.exec())
-                    throw std::runtime_error(std::format(
-                        "assemble_one_group episode: {}", sqlite3_errmsg(db)));
+                // The containing episode is deliberately NOT touched. Its text
+                // did not change; only a member's did, and turn_summaries.stale
+                // above is the signal for that. modified_on means "when this
+                // episode's text was last written" (ddl.h) and nothing reads it
+                // for staleness -- bumping it here only falsified the one field
+                // search results and the timeline display it to the user.
             }
         }
         if (close_group) {
@@ -3478,13 +3481,9 @@ static std::string tags_from_metadata(const json& metadata) {
         if (!st.exec())
             throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
 
-        // span_start/span_end are untouched: membership did not change.
-        Stmt ep(db, "UPDATE episodes SET modified_on = unixepoch() WHERE episode_id IN "
-                    "(SELECT episode_id FROM turn_summaries "
-                    " WHERE turn_id = ? AND episode_id IS NOT NULL)");
-        ep.bind(1, turn_id);
-        if (!ep.exec())
-            throw std::runtime_error(std::format(lang::ERR_STORE_FAILED, sqlite3_errmsg(db)));
+        // span_start/span_end are untouched: membership did not change. The
+        // episode row is left entirely alone -- see assemble_one_group: its
+        // text did not change, so its modified_on must not move.
 
         text_index_->index_record("turns", turn_id, final_u + "\n" + final_a);
         tx.commit();

@@ -10159,10 +10159,13 @@ void x48_test_two_rebuilds_stale_2(ragger::Embedder& emb) {
     cleanup();
 }
 
-// Rebuild with an episode containing the turn: the episode's modified_on
-// is newer; span_start/span_end are identical (membership did not change).
-void x48_test_rebuild_episode_touch(ragger::Embedder& emb) {
-    std::println("  x48_test_rebuild_episode_touch...");
+// Rebuild with an episode containing the turn: the episode row is NOT touched.
+// X48 originally bumped modified_on here; withdrawn because the episode's text
+// did not change, and modified_on means only "when the text was last written".
+// turn_summaries.stale carries "a member moved under me". span_start/span_end
+// are identical as they always were (membership did not change).
+void x48_test_rebuild_episode_untouched(ragger::Embedder& emb) {
+    std::println("  x48_test_rebuild_episode_untouched...");
     cleanup();
     ragger::sqlite::Backend db(emb, TEMP_DB);
     x48_assemble_once(db, "guid-x48-ep");
@@ -10185,8 +10188,8 @@ void x48_test_rebuild_episode_touch(ragger::Embedder& emb) {
     // X74 retarget: the user message now leaves an OPEN episode behind, so
     // the bare `FROM episodes` reads were ambiguous — scope everything to
     // the fixture episode.
-    CHECK(p1_scalar_int(raw, "SELECT modified_on > 1000000000 FROM episodes "
-                             "WHERE episode_id = 2") == 1);
+    CHECK(p1_scalar_int(raw, "SELECT modified_on FROM episodes "
+                             "WHERE episode_id = 2") == 1000000000);
     CHECK(p1_scalar_int(raw, "SELECT span_start FROM episodes WHERE episode_id = 2") == 1000);
     CHECK(p1_scalar_int(raw, "SELECT span_end FROM episodes WHERE episode_id = 2") == 2000);
     sqlite3_close(raw);
@@ -10237,7 +10240,7 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
     }
     sqlite3_close(raw);
     x47_stage(db, "assistant", "a2", "guid-x48-same", x47_T - 100000, x47_T - 610000);
-    CHECK(db.soft_close_idle_groups(x47_T) == 1);   // rebuild: stale 1, episode touched
+    CHECK(db.soft_close_idle_groups(x47_T) == 1);   // rebuild: stale 1, episode untouched
     raw = p1_open_raw();
     const long long stale1 = p1_scalar_int(raw, "SELECT stale FROM turn_summaries");
     // X74 retarget: scope to the fixture episode (the user message now also
@@ -10248,7 +10251,10 @@ void x48_test_identical_rebuild_no_churn(ragger::Embedder& emb) {
         "|| '|' || IFNULL(started_on,-1) FROM turns");
     sqlite3_close(raw);
     CHECK(stale1 == 1);
-    CHECK(mod1 > 1000000000);
+    // The rebuild changed the TURN, not the episode text, so modified_on
+    // stays at the fixture value; the second check below still proves the
+    // identical rebuild writes nothing.
+    CHECK(mod1 == 1000000000);
     CHECK(db.soft_close_idle_groups(x47_T) == 0);   // identical rebuild: writes nothing
     raw = p1_open_raw();
     CHECK(p1_scalar_int(raw, "SELECT stale FROM turn_summaries") == stale1);
@@ -12821,7 +12827,7 @@ int main() {
     x48_test_rebuild_timestamps(emb);
     x48_test_rebuild_bumps_stale(emb);
     x48_test_two_rebuilds_stale_2(emb);
-    x48_test_rebuild_episode_touch(emb);
+    x48_test_rebuild_episode_untouched(emb);
     x48_test_rebuild_embedding_queued(emb);
     x48_test_identical_rebuild_no_churn(emb);
 
