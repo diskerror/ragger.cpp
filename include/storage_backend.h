@@ -558,9 +558,15 @@ public:
     ///   (matches turn_model OR summary_model) and/or explicit
     ///   turn_summary_ids. NO filter = empty result (the verb refuses;
     ///   addendum 5: regeneration is eligible, not run by default).
+    /// kind 'regenerate', `all` = every row whose turn still has content,
+    /// whatever model is recorded. summary_model_id was only populated from
+    /// 2026-12, so the stored model is NOT a reliable description of what
+    /// wrote a row and a model filter cannot express "rebuild everything".
+    /// Rows whose summary model is 'bad' are excluded in EVERY regenerate
+    /// mode (D6 poison-abandon markers keep their '').
     virtual std::vector<TurnSummaryBackfillCandidate> turn_summary_backfill_candidates(
         const std::string& kind, const std::string& model_name,
-        const std::vector<int>& ids) = 0;
+        const std::vector<int>& ids, bool all = false) = 0;
 
     /// Episodes eligible for re-summarizing, oldest first, picked by an
     /// explicit filter: model name (the episode's OWN summary model, the one

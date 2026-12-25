@@ -208,7 +208,7 @@ void JobRunner::run(const std::string& name, bool dry_run) {
         BackfillResult res;
         if (kind == "turn-summary-null" || kind == "turn-summary-empty" || kind == "turn-summary-regenerate")
             res = backfill_turn_summary(*backend, inf, kind.substr(std::string("turn-summary-").size()), dry_run, {}, {},
-                              progress, cancel.get());
+                              false, progress, cancel.get());
         else if (kind == "triggers")
             res = backfill_triggers(*backend, inf, dry_run, progress, cancel.get());
         else if (kind == "stranded")

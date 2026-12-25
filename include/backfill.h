@@ -55,10 +55,15 @@ struct BackfillResult {
 /// default selection is empty and running with no filter refuses.
 /// Throws std::invalid_argument on an unknown kind or an unfiltered
 /// regenerate. `dry_run` selects and counts only — nothing is written.
+/// `all` (kind regenerate only): every row whose turn still has content,
+/// ignoring the recorded model — summary_model_id was only populated from
+/// 2026-12, so it describes the stamping pass, not what wrote the text.
+/// 'bad' rows are excluded in every regenerate mode (D6).
 BackfillResult backfill_turn_summary(StorageBackend& backend, InferenceClient& inference,
                            const std::string& kind, bool dry_run,
                            const std::string& model_name = {},
                            const std::vector<int>& ids = {},
+                           bool all = false,
                            const ProgressFn& progress = {},
                            const CancelFlag* cancel = nullptr);
 

@@ -671,7 +671,7 @@ struct Backend::Impl {
     // ---- LR S66/S67 back-fill primitives (see storage_backend.h) --------
     std::vector<TurnSummaryBackfillCandidate> turn_summary_backfill_candidates(
         const std::string& kind, const std::string& model_name,
-        const std::vector<int>& ids);
+        const std::vector<int>& ids, bool all);
     bool apply_turn_summary_text(int turn_summary_id, const std::string& text,
                        const std::string& summary_model_name,
                        bool overwrite);

@@ -2087,7 +2087,8 @@ static std::string tags_from_metadata(const json& metadata) {
     std::vector<Backend::Impl::TurnSummaryBackfillCandidate>
     Backend::Impl::turn_summary_backfill_candidates(const std::string& kind,
                                           const std::string& model_name,
-                                          const std::vector<int>& ids) {
+                                          const std::vector<int>& ids,
+                                          bool all) {
         std::vector<TurnSummaryBackfillCandidate> out;
         std::string sql =
             "SELECT ts.turn_summary_id, ts.turn_id, t.user_text, t.assistant_text, "
@@ -2111,7 +2112,25 @@ static std::string tags_from_metadata(const json& metadata) {
             // Addendum 5: eligible, never selected by default. The caller
             // (backfill_turn_summary) refuses before reaching here when both filters
             // are empty; the belt below keeps a direct call honest.
-            if (model_name.empty() && ids.empty()) return out;
+            if (!all && model_name.empty() && ids.empty()) return out;
+            // D6: 'bad' marks a poison-abandoned turn whose summary must stay
+            // ''. Excluded in EVERY regenerate mode, including an explicit
+            // --ids, the same way an open episode is never regenerable.
+            const std::string kNotBad = "ifnull(sm.name,'') != 'bad'";
+            if (all) {
+                // Every row whose turn still has content. The recorded model
+                // is NOT a filter here: summary_model_id was only populated
+                // from 2026-12, so it describes the stamping pass, not what
+                // actually wrote the text.
+                sql += "WHERE " + kNotBad +
+                       "  AND (ifnull(t.user_text,'') != '' OR ifnull(t.assistant_text,'') != '') "
+                       "ORDER BY ts.turn_summary_id ASC";
+                Stmt sa(db, sql);
+                while (sa.step())
+                    out.push_back({sa.column_int(0), sa.column_int(1),
+                                   sa.column_text(2), sa.column_text(3), sa.column_text(4)});
+                return out;
+            }
             std::vector<std::string> conds;
             if (!model_name.empty())
                 conds.push_back("(ifnull(sm.name,'') = ? OR ifnull(tm.name,'') = ?)");
@@ -2120,9 +2139,9 @@ static std::string tags_from_metadata(const json& metadata) {
                 for (size_t i = 0; i < ids.size(); ++i) ph += (i ? ",?" : "?");
                 conds.push_back("ts.turn_summary_id IN (" + ph + ")");
             }
-            sql += "WHERE " + conds[0];
+            sql += "WHERE " + kNotBad + " AND (" + conds[0];
             for (size_t i = 1; i < conds.size(); ++i) sql += " OR " + conds[i];
-            sql += " ORDER BY ts.turn_summary_id ASC";
+            sql += ") ORDER BY ts.turn_summary_id ASC";
         } else {
             throw std::invalid_argument("turn_summary_backfill_candidates: unknown kind '" + kind + "'");
         }

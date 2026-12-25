@@ -83,18 +83,22 @@ BackfillResult backfill_turn_summary(StorageBackend& backend, InferenceClient& i
                            const std::string& kind, bool dry_run,
                            const std::string& model_name,
                            const std::vector<int>& ids,
+                           bool all,
                            const ProgressFn& progress,
                            const CancelFlag* cancel) {
     if (kind != "null" && kind != "empty" && kind != "regenerate")
         throw std::invalid_argument("unknown turn-summary backfill kind '" + kind + "'");
     // Addendum 5: regeneration is eligible, never run by default.
-    if (kind == "regenerate" && model_name.empty() && ids.empty())
+    // --all is an explicit choice, so it satisfies addendum 5.
+    if (kind == "regenerate" && !all && model_name.empty() && ids.empty())
         throw std::invalid_argument(
-            "turn-summary-regenerate requires an explicit filter (--model <name> or --ids)");
+            "turn-summary-regenerate requires an explicit filter "
+            "(--all, --model <name> or --ids)");
     if (!dry_run) require_inference_configured(inference);
 
     BackfillResult res;
-    const auto cands = backend.turn_summary_backfill_candidates(kind, model_name, ids);
+    const auto cands = backend.turn_summary_backfill_candidates(kind, model_name, ids,
+                                                                all && kind == "regenerate");
     res.candidates = static_cast<int>(cands.size());
     if (dry_run) return res;
 

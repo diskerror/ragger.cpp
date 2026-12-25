@@ -1776,7 +1776,8 @@ int main(int argc, char **argv) {
             try {
                 if (kind == "turn-summary-null" || kind == "turn-summary-empty" || kind == "turn-summary-regenerate")
                     res = ragger::backfill_turn_summary(*backend, inference, kind.substr(std::string("turn-summary-").size()),
-                                              dry_run, model, ids, progress);
+                                              dry_run, model, ids,
+                                              opts.count("all") > 0, progress);
                 else if (kind == "episode-regenerate")
                     res = ragger::backfill_episode_regenerate(*backend, inference, dry_run,
                                                               model, ids,

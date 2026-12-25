@@ -7160,6 +7160,64 @@ int bf_ts_id(sqlite3* raw, int turn_id) {
 
 } // namespace
 
+// turn-summary-regenerate --all: every row whose turn still has content,
+// whatever model is recorded (summary_model_id only became meaningful in
+// 2026-12, so it describes the stamping pass, not the writer). Rows marked
+// 'bad' are poison-abandon markers and must keep their '' (D6) — excluded
+// even when named explicitly with --ids.
+void x54_test_turn_summary_regenerate_all(ragger::Embedder& emb) {
+    std::println("  x54_test_turn_summary_regenerate_all...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+
+    // store_turn does NOT create a turn_summaries row (the summarizer does),
+    // so the rows are inserted here the way lr66_test_backfill_turn_summary
+    // does it.
+    const int t_ok   = db.store_turn("question one", "answer one", "turn-model", false, "x54-a");
+    const int t_bad  = db.store_turn("question two", "answer two", "turn-model", false, "x54-b");
+    const int t_void = db.store_turn("", "", "turn-model", false, "x54-c");
+    auto mk_ts = [&](int turn_id, const char* text) {
+        ragger::Stmt s(raw, "INSERT INTO turn_summaries (turn_id, text, turn_datetime, summarized_on) "
+                            "VALUES (?, ?, (SELECT created_at FROM turns WHERE turn_id = ?), 1700000002)");
+        s.bind(1, turn_id).bind(2, std::string(text)).bind(3, turn_id);
+        CHECK(s.exec());
+        return bf_ts_id(raw, turn_id);
+    };
+    const int ts_ok   = mk_ts(t_ok,   "old summary one");
+    const int ts_bad  = mk_ts(t_bad,  "old summary two");
+    const int ts_void = mk_ts(t_void, "orphan summary of an empty turn");
+    // Mark one row poison-abandoned. apply_turn_summary_text refuses empty
+    // text, so the marker is written the way the row actually looks on disk:
+    // text '' with summary_model 'bad'.
+    CHECK(sqlite3_exec(raw, "INSERT OR IGNORE INTO models (name) VALUES ('bad')",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+    {
+        ragger::Stmt s(raw, "UPDATE turn_summaries SET text = '', "
+                            "summary_model_id = (SELECT model_id FROM models WHERE name = 'bad') "
+                            "WHERE turn_summary_id = ?");
+        s.bind(1, ts_bad);
+        CHECK(s.exec());
+    }
+
+    const auto all = db.turn_summary_backfill_candidates("regenerate", "", {}, true);
+    const auto has = [&](int id) {
+        return std::any_of(all.begin(), all.end(),
+                           [id](const auto& c) { return c.turn_summary_id == id; });
+    };
+    CHECK(has(ts_ok));
+    CHECK(!has(ts_bad));    // D6 marker
+    CHECK(!has(ts_void));   // turn has no content: nothing to summarize from
+
+    // 'bad' survives an explicit id, too.
+    CHECK(db.turn_summary_backfill_candidates("regenerate", "", {ts_bad}, false).empty());
+    // No filter and no --all still selects nothing.
+    CHECK(db.turn_summary_backfill_candidates("regenerate", "", {}, false).empty());
+
+    sqlite3_close(raw);
+    std::println(" ok");
+}
+
 // episode-regenerate candidates: --all returns CLOSED, unlocked episodes
 // whatever model wrote them; it must exclude OPEN episodes (no final
 // membership — the close would overwrite the text) and locked ones (curated
@@ -9158,7 +9216,7 @@ void lr90_test_maintenance_verbs(ragger::Embedder& emb) {
             if (done >= 1) cancel.store(true);
         };
         bool threw = false;
-        try { ragger::backfill_turn_summary(db, client, "null", false, "", {}, prog, &cancel); }
+        try { ragger::backfill_turn_summary(db, client, "null", false, "", {}, false, prog, &cancel); }
         catch (const ragger::cancelled_error&) { threw = true; }
         CHECK(threw);
         CHECK(p1_scalar_int(raw,
@@ -12708,6 +12766,7 @@ int main() {
     test_turn_summary_search_metadata(emb);
     test_store_turn(emb);
     x53_test_episode_backfill_candidates(emb);
+    x54_test_turn_summary_regenerate_all(emb);
     test_store_turn_dedup(emb);
     test_store_turn_dedup_same_session(emb);
     test_store_turn_creates_no_turn_summaries_row(emb);

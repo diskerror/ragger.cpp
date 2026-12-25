@@ -431,8 +431,12 @@ Commands:
   backfill <kind>    Repair/back-fill stored data (each kind supports --dry-run):
                      turn-summary-null        summarize turn_summaries rows with NULL text
                      turn-summary-empty       fill legacy '' rows whose turn has content
-                     turn-summary-regenerate  re-summarize rows selected by --model or --ids
-                                    (refuses with no filter)
+                     turn-summary-regenerate  re-summarize rows: --all (every row whose turn
+                                    still has content), --model or --ids. Refuses with no
+                                    filter. The recorded model is not a reliable filter —
+                                    summary_model_id was only populated from 2026-12 — so
+                                    --all is the selector for a prompt change. Rows marked
+                                    'bad' (poison-abandoned turns) are never touched
                      episode-regenerate       re-summarize whole episodes from their current
                                     members: --all (every unlocked episode), --model (the
                                     episode's own summary model) or --ids. Refuses with no

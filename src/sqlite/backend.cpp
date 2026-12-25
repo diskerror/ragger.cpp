@@ -191,9 +191,9 @@ int Backend::reset_abandoned_turn_summaries(int limit) {
 std::vector<StorageBackend::TurnSummaryBackfillCandidate>
 Backend::turn_summary_backfill_candidates(const std::string& kind,
                                 const std::string& model_name,
-                                const std::vector<int>& ids) {
+                                const std::vector<int>& ids, bool all) {
     std::lock_guard<std::mutex> lk(pImpl->mu);
-    return pImpl->turn_summary_backfill_candidates(kind, model_name, ids);
+    return pImpl->turn_summary_backfill_candidates(kind, model_name, ids, all);
 }
 
 std::vector<int>
