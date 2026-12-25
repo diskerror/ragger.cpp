@@ -152,6 +152,22 @@ embedding model explicitly in LM Studio first, or point the external engine at a
 populated by a subset of models that either have the "embed" flag or who's name contains words
 common to embedding models.
 
+## Summarizer model
+
+Summarizing is a separate job from embedding, and it needs a chat model on an OpenAI-compatible
+`/v1/chat/completions` endpoint (llama.cpp, llama-swap, LM Studio, or a remote API). Set it from the
+dashboard or `ragger config set`.
+
+Ragger's built-in prompts were tuned against **Llama 3.2 3B Instruct at Q6_K**, which is the
+recommended starting point: it is small enough to stay resident beside an embedding model on a
+32 GB machine and fast enough that a turn is summarized in seconds. Other models work — the prompts
+are plain instructions with no model-specific syntax — and so do other sizes and quantizations.
+Measured on this workload, quality plateaus at about 5 bits, so Q5_K_M through Q8_0 are
+interchangeable and there is little reason to run Q8 of a small model; 4-bit quants measurably drop
+file names and numbers from summaries. A larger model is not automatically better at this narrow
+task. Avoid reasoning models: their thinking output inflates latency and the prompts do not expect
+it.
+
 ## Build dependencies
 
 - **System:** Eigen3, Boost (program_options), OpenSSL, libcurl, Rust (for tokenizers-cpp;
