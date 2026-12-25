@@ -538,14 +538,13 @@ void p10_summarizer_budget_prompt() {
     // --- canned expectations ------------------------------------------------
     static const std::string EXPECTED_TRANSCRIPT_PROMPT =
         "Summarize the following text. Open the first sentence with the main "
-        "thing itself - a file, identifier, component, or decision. Never open "
-        "with a phrase about the text, such as \"The subject is\", \"This "
-        "summary\", or \"The discussion\". Retain specific information: file "
-        "names, identifiers, numbers, and decisions. Write outcomes that are in "
-        "force as plain statements. Use the word proposed or rejected only where "
-        "it applies. Example: \"Report.php now emits two tables; chunked "
-        "embeddings were proposed.\" Stay in third person. Do not invent "
-        "anything.";
+        "thing itself - a file, identifier, component, or decision - naming "
+        "it exactly as the text names it. Never open with a phrase about the "
+        "text, such as \"The subject is\", \"This summary\", or \"The "
+        "discussion\". Retain specific information: file names, identifiers, "
+        "numbers, and decisions. Write outcomes that are in force as plain "
+        "statements. Use the word proposed or rejected only where it "
+        "applies. Stay in third person. Do not invent anything.";
     static const std::string EXPECTED_TEXTS_PROMPT =
         "Summarize the following text. Open the first sentence with the main thing "
         "itself - a topic, component, or decision. Never open with a phrase about "
