@@ -190,7 +190,7 @@ void SummarizerService::enqueue_catch_up() {
 
         for (auto& [ep_id, attach] : regen_jobs) {
             if (regen_n >= static_cast<size_t>(catch_up_cap)) break;
-            Job j{JobKind::EpisodeRegen, .episode_id = ep_id,
+            Job j{.kind = JobKind::EpisodeRegen, .episode_id = ep_id,
                   .attach_ids = std::move(attach)};
             {
                 std::lock_guard<std::mutex> lk(mutex_);
