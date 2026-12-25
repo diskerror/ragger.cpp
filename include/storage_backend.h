@@ -568,7 +568,9 @@ public:
     /// result, same rule as turn-summary-regenerate (addendum 5: regeneration
     /// is eligible, never run by default).
     /// `locked` episodes are never returned: a curated episode text is not
-    /// derived data and a bulk pass must not overwrite it.
+    /// derived data and a bulk pass must not overwrite it. OPEN episodes
+    /// (span_end IS NULL) are never returned either, in any mode: membership
+    /// is not final until the close, which would overwrite the text.
     /// `all` = every unlocked episode, whatever model wrote it: the live
     /// corpus was summarized by many models over time, so a model filter
     /// cannot express "rebuild everything" after a prompt change.

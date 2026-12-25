@@ -436,7 +436,7 @@ Commands:
                      episode-regenerate       re-summarize whole episodes from their current
                                     members: --all (every unlocked episode), --model (the
                                     episode's own summary model) or --ids. Refuses with no
-                                    filter; locked episodes are always skipped. Run AFTER
+                                    filter; locked and still-open episodes are always skipped. Run AFTER
                                     turn-summary-regenerate: an episode is summarized from
                                     its members, so rebuilding it over stale members just
                                     carries the old text up a layer

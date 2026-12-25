@@ -75,8 +75,8 @@ BackfillResult backfill_triggers(StorageBackend& backend,
 /// Re-summarize whole episodes from their CURRENT members, for a prompt or
 /// model change. Picked by an explicit filter (`model_name` = the episode's
 /// own summary model, and/or explicit `ids`); with neither it throws, the
-/// same refusal turn-summary-regenerate uses. `locked` episodes are skipped
-/// by the candidate query.
+/// same refusal turn-summary-regenerate uses. `locked` and OPEN episodes are
+/// skipped by the candidate query in every mode.
 ///
 /// Rebuild ORDER matters: turn summaries first, then episodes. An episode is
 /// summarized FROM its members, so regenerating episodes over stale members

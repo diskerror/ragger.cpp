@@ -7160,6 +7160,53 @@ int bf_ts_id(sqlite3* raw, int turn_id) {
 
 } // namespace
 
+// episode-regenerate candidates: --all returns CLOSED, unlocked episodes
+// whatever model wrote them; it must exclude OPEN episodes (no final
+// membership — the close would overwrite the text) and locked ones (curated
+// text is not derived data). A closed row with EMPTY text stays eligible on
+// purpose: that is a failed close this verb should repair, so the filter is
+// span_end IS NOT NULL, never text != ''.
+void x53_test_episode_backfill_candidates(ragger::Embedder& emb) {
+    std::println("  x53_test_episode_backfill_candidates...");
+    cleanup();
+    ragger::sqlite::Backend db(emb, TEMP_DB);
+    sqlite3* raw = p1_open_raw();
+
+    auto mk = [&](const char* text, bool closed, int locked) {
+        ragger::Stmt s(raw,
+            "INSERT INTO episodes (text, span_start, span_end, locked, modified_on) "
+            "VALUES (?, 1700000000, ?, ?, 1700000000)");
+        s.bind(1, std::string(text));
+        if (closed) s.bind(2, 1700000100); else s.bind_null(2);
+        s.bind(3, locked);
+        CHECK(s.exec());
+        return static_cast<int>(sqlite3_last_insert_rowid(raw));
+    };
+    const int closed_ok    = mk("closed episode text", true,  0);
+    const int closed_empty = mk("",                    true,  0);
+    const int open_ep      = mk("",                    false, 0);
+    const int locked_ep    = mk("curated text",        true,  1);
+
+    const auto all = db.episode_backfill_candidates("", {}, true);
+    const auto has = [&](int id) {
+        return std::find(all.begin(), all.end(), id) != all.end();
+    };
+    CHECK(has(closed_ok));
+    CHECK(has(closed_empty));   // a failed close is repairable, not hidden
+    CHECK(!has(open_ep));       // open: membership not final
+    CHECK(!has(locked_ep));     // curated
+
+    // An explicit id cannot override either exclusion.
+    const auto by_id = db.episode_backfill_candidates("", {open_ep, locked_ep}, false);
+    CHECK(by_id.empty());
+
+    // No filter at all selects nothing (the verb refuses before this point).
+    CHECK(db.episode_backfill_candidates("", {}, false).empty());
+
+    sqlite3_close(raw);
+    std::println(" ok");
+}
+
 // S66 kinds turn-summary-null / turn-summary-empty / turn-summary-regenerate: counts, written values, the
 // in-place column rules (turn_datetime/session_id/episode_id/summarized_on
 // never change), floor copy without a model call, guard behavior, rerun
@@ -12660,6 +12707,7 @@ int main() {
     test_search_merges_three_corpora(emb);
     test_turn_summary_search_metadata(emb);
     test_store_turn(emb);
+    x53_test_episode_backfill_candidates(emb);
     test_store_turn_dedup(emb);
     test_store_turn_dedup_same_session(emb);
     test_store_turn_creates_no_turn_summaries_row(emb);

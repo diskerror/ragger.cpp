@@ -2052,7 +2052,13 @@ static std::string tags_from_metadata(const json& metadata) {
         std::string sql =
             "SELECT e.episode_id FROM episodes e "
             "LEFT JOIN models em ON em.model_id = e.model_id "
-            "WHERE e.locked = 0";
+            // span_end IS NOT NULL = CLOSED. An OPEN episode has no final
+            // membership, so re-summarizing it is meaningless in every mode:
+            // the close would overwrite the text anyway. Deliberately NOT
+            // "text != ''": a closed episode whose text came out empty
+            // (inference died mid-close) is exactly the row this verb should
+            // repair, and a text filter would hide it forever.
+            "WHERE e.locked = 0 AND e.span_end IS NOT NULL";
         if (all) {
             sql += " ORDER BY e.episode_id ASC";
             Stmt sa(db, sql);
