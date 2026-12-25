@@ -303,6 +303,7 @@ add_library(ragger_core STATIC
     src/auth.cpp
     src/mcp.cpp
     src/daemon_control.cpp
+    src/vendor_info.cpp
 )
 target_include_directories(ragger_core PUBLIC
     "${CMAKE_SOURCE_DIR}/include"

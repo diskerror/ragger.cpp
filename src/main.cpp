@@ -5,6 +5,7 @@
  * No verb or 'help' prints usage.
  */
 #include "build_info.h"
+#include "vendor_info.h"
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -249,15 +250,20 @@ int main(int argc, char **argv) {
 
     auto command = opts["command"].as<std::string>();
 
+    // -V/--version BEFORE help: the `command` positional defaults to "help",
+    // so `ragger -V` with no command would otherwise print the help screen.
+    if (opts.count("version") || command == "version") {
+        std::cout << std::format(ragger::lang::VERSION_FORMAT,
+                                 RAGGER_VERSION, RAGGER_COMMIT, RAGGER_BUILD_DATE) << "\n";
+        for (const auto& [name, ver] : ragger::vendor_versions())
+            std::println("  {:<12} {}", name, ver);
+        return 0;
+    }
+
     if (opts.count("help") || command == "help") {
         std::println(ragger::lang::HELP_VERSION_HEADER, RAGGER_VERSION);
         std::cout << ragger::lang::HELP_SCREEN;
         std::cout << opts.to_string() << "\n";
-        return 0;
-    }
-
-    if (opts.count("version") || command == "version") {
-        std::cout << std::format(ragger::lang::VERSION_FORMAT, RAGGER_VERSION, RAGGER_COMMIT, RAGGER_BUILD_DATE) << "\n";
         return 0;
     }
 
