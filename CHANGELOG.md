@@ -1,8 +1,71 @@
 # Changelog
 
-## Unreleased
-- Summarizer prompts and length knobs retired as settings: the four summarizer prompts (turn, episode, session title, trigger) and the four length numbers (target 30%, hard cap 70%, collapse alarm 10%, min-words floor 1) are now fixed in `lang/en.h`; the eight `summarizer_*` settings are retired and their rows are deleted from existing databases at next open. Because the cleanup runs while the database is being opened — before the logger exists — each non-empty value is written to `<base>/retired-settings-<timestamp>.txt` instead of being logged. The Summarizer tab keeps Model, API URL and API Key Variable. A finished summary under 10% of its source is now logged at warn — measurement only; the fix for a collapsed large source is splitting the source, not regenerating.
-- Turn summaries are generated from a new prompt, chosen over five measured rounds against 35 real turns: it names the subject first, bans openings that describe the text, and marks only the exceptional outcome (`proposed`, `rejected`) rather than tagging every statement. The derived per-call token budget now has a 512-token floor — a short source produced a cap so small that replies came back truncated and were discarded, failing 11% of a full regeneration.
+## v0.17.1
+A summarizer release: new turn and episode prompts, length handling that no longer
+discards work, verbs to re-summarize what is already stored, and an embedding window
+that matches the model instead of the file it shipped with.
+
+**Agent-plugin code in this release is present but NOT yet supported.** The Hermes
+plugin rewrite, the Hermes context engine, the OpenClaw reconnect and the
+OpenAI-compatible compaction endpoint are all included so the tree is one testable
+whole, but none is announced or supported here: they are groundwork for **0.17.2**
+(Hermes and OpenClaw plugins), with conversation importing to follow in **0.17.3**.
+The new Hermes plugin is inert by default — `inject_recipe` defaults to `empty` —
+and the integrations are stub-tested only, not run against a live host. Treat them
+as unreleased code that happens to be in the tarball.
+
+### Summarizer
+- Turn summaries are generated from a new prompt, chosen over five measured rounds
+  against 35 real turns: it names the subject first, bans openings that describe the
+  text, and marks only the exceptional outcome (`proposed`, `rejected`) rather than
+  tagging every statement. The prompt it replaces carried an example that the model
+  copied into its answers — fabricated content reached **10.4%** of live rows, and
+  16.5% of rows whose source ran past 4,000 characters.
+- Episode summaries use a new topic-level prompt with a five-sentence budget and a
+  per-member token budget. The rule that copied a one-member episode's text verbatim
+  is withdrawn: every episode is now summarized.
+- **A reply cut off at the token limit is retried instead of discarded.** The old
+  behaviour threw the text away and failed the row — 788 such entries sit in the
+  activity log. The summarizer now retries once, re-sending the original source (never
+  the truncated draft) with a sentence budget derived from the character cap. The cap
+  is never stated to the model, so asking for fewer sentences is the only lever that
+  works; a smaller `max_tokens` would truncate sooner. Only truncation is retried —
+  a connection failure or an API error still fails on the first attempt. Verified
+  against a live model on four rows that had failed: all four produced complete
+  summaries under the cap.
+- The derived per-call token budget has a 512-token floor. A short source produced a
+  cap so small that replies came back truncated and were discarded, failing 11% of a
+  full regeneration.
+- **Re-summarize verbs.** `ragger backfill turn-summary-regenerate` and the new
+  `episode-regenerate` each take `--all`, `--model <name>` or `--ids`. An explicit
+  filter is required; neither runs by default. Rows marked `bad` are excluded in every
+  mode, and `episode-regenerate` skips open episodes, whose membership is not final.
+- Rule-made verbatim copies are stamped with the model name `verbatim` rather than the
+  turn's model, so a copy is no longer indistinguishable from generated text. The
+  rebuild verb restamps `summarized_on` as each row is written (rule D-8), and an
+  episode's `modified_on` now moves only when its text actually changes.
+- A finished summary under 10% of its source is logged at warn. Measurement only — it
+  never fails a row; the fix for a collapsed large source is splitting it.
+- `-V` prints the version and vendor library versions instead of the help screen.
+- README: how to choose and set up a summarizer model, with measured guidance (quality
+  plateaus near 5 bits; 4-bit quants drop file names and numbers; avoid reasoning
+  models).
+
+- Summarizer prompts and length knobs retired as settings: the four summarizer prompts (turn, episode, session title, trigger) and the four length numbers (target 30%, hard cap 70%, collapse alarm 10%, min-words floor 1) are now fixed in `lang/en.h`; the eight `summarizer_*` settings are retired and their rows are deleted from existing databases at next open. Because the cleanup runs while the database is being opened — before the logger exists — each non-empty value is written to `<base>/retired-settings-<timestamp>.txt` instead of being logged. The Summarizer tab keeps Model, API URL and API Key Variable.
+
+### Embeddings
+- **The model's full trained window is used, not the 128 tokens the tokenizer file
+  ships with.** The window and padding are now set in memory at load time from the
+  model's own `config.json` (`max_position_embeddings`), so re-downloading a model
+  cannot silently revert it, and a different embedder adopts its own real limit.
+  Padding becomes `BatchLongest`, a no-op at the batch size of 1 this code uses. If
+  the model's config cannot be read, the shipped settings are left alone.
+- **Re-embed after upgrading** (`ragger re-embed all`). On a live corpus 65.7% of turn
+  summaries and 70.1% of episodes ran past 128 tokens and were being matched on a
+  truncated prefix. Text that already fit re-embeds to bit-identical vectors, so only
+  the clipped rows change.
+
+### Also in this release
 - Hermes context engine: `hermes-context-engine/` is a new Hermes **context engine** shipped as a Stage 1 probe. It proves Hermes discovers and selects the engine, delivers the session id at session start, and keeps one engine instance per session. It compacts nothing and calls no daemon: `should_compress` always returns False and `compress()` returns the messages unchanged, logging only. It is selected by `context.engine: ragger_context` in `~/.hermes/config.yaml` — not by `plugins.enabled` — and is a separate integration from the `hermes-plugin/` hook plugin; both can be installed at once. Deploy and revert steps: `hermes-context-engine/README.md`; how the two differ: `docs/hermes.md`.
 - OpenClaw plugin: reconnected to the OpenClaw 2026.12.15 plugin API (the 2026.5.20 API the plugin was written against is removed on that host). The manifest declares `contracts.tools` (all nine registered tools) and `contracts.conversationAccess: ["read"]`. Capture fixes: the turn's model (`ctx.modelId`) rides on every `/message` payload; `run_stopped` marks interrupted runs so the stopped run's later `agent_end` is still captured; `session_end` can repair missed captures from the host's ended transcript (bounded `readTail`; skipped entirely on shutdown/restart). On hosts >= 2026.12.15 the plugin registers the native memory capability: provider runtime (`search` honours `minScore` before returning; `get` never turns a failure into an empty success; `health` maps ready/degraded/unavailable; `store` rejects empty or over-64 KiB text locally; `close` releases only the caller's lease), read-only `recallToolNames`, trigger candidates from active decisions, and a tools-arm pre-compaction memory flush plan (skipped when capture is off or no transport is connected). The plugin feature-detects the capability API and still loads tools+hooks only on older hosts. New config keys `registerMemoryCapability` and `memoryFlush` (both boolean, default true). Operator steps after upgrading OpenClaw — `openclaw plugins registry --refresh`, re-install the plugin, restart the gateway — are the operator's, not automation's; see `docs/openclaw.md`.
 - Hermes plugin: hook-only architecture. The plugin no longer registers as a Hermes memory provider; capture, recall and compaction all flow through Hermes's hook surface. `pre_llm_call` stashes the turn and injects recipe-based context (new `inject_recipe` setting, default `empty`, also provides `last_session_titles`); `post_llm_call` commits the completed turn (user + assistant assembled from the full `conversation_history`); `on_session_end` salvages interrupted/failed turns from the stash; `post_compaction` closes the old session's episode on manual compaction, guarded by a `_self_triggered` threading-local so a Ragger-initiated compaction does not double-close. New public API `trigger_compaction(session_id, *, focus)` uses Hermes's own `GatewayConnection.shared().call('session.mutate', operation='compress', …)` seam — same path a user `/compress` reaches Hermes with — sanity-tested only, no production caller yet.
