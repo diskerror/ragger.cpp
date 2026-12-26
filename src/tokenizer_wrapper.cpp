@@ -4,6 +4,8 @@
 #include "lang.h"
 #include "tokenizer_wrapper.h"
 #include <tokenizers_cpp.h>
+#include "nlohmann_json.hpp"
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <sstream>
@@ -12,6 +14,55 @@
 namespace ragger {
 
 namespace {
+
+// Retune a shipped tokenizer.json IN MEMORY before the tokenizer is built.
+//
+// Sentence-transformers ship `truncation.max_length` 128 and
+// `padding.strategy.Fixed` 128, but the model itself is trained for
+// `max_position_embeddings` (512 for MiniLM). At 128 every embedded text is
+// clipped to roughly the first paragraph, which silently caps recall: the
+// vector describes the opening of a summary, not the summary.
+//
+// Two reasons this is done here and not by editing the file:
+//  - the model directory is downloaded, so a re-fetch silently reverts a
+//    hand-edit and the corpus then embeds inconsistently with no error;
+//  - the window belongs to how Ragger uses the model, not to the model.
+//
+// Padding becomes BatchLongest (a no-op at our batch size of 1, see
+// embedder.cpp encode_onnx: shape is always {1, seq_len}). Padding only
+// exists to square off a batch, and we never batch, so a Fixed window just
+// pushes pad tokens through the network. Mean pooling masks them out either
+// way, so this changes cost, never the vector: verified bit-identical
+// (max|diff| 0.0) for texts that already fit.
+//
+// Conservative by design: if the model's config.json cannot be read or does
+// not state a position count, the file's own settings are left alone.
+std::string retune_tokenizer_json(const std::string& json_content,
+                                  const std::filesystem::path& model_dir) {
+    int window = 0;
+    try {
+        std::ifstream cfg(model_dir / "config.json");
+        if (cfg.is_open()) {
+            nlohmann::json c;
+            cfg >> c;
+            window = c.value("max_position_embeddings", 0);
+        }
+    } catch (const std::exception&) {
+        return json_content;   // unreadable config: keep the shipped settings
+    }
+    if (window <= 0) return json_content;
+
+    try {
+        nlohmann::json t = nlohmann::json::parse(json_content);
+        if (!t.contains("truncation") || !t["truncation"].is_object())
+            t["truncation"] = nlohmann::json{{"strategy", "LongestFirst"}, {"stride", 0}};
+        t["truncation"]["max_length"] = window;
+        t["padding"]["strategy"] = "BatchLongest";
+        return t.dump();
+    } catch (const std::exception&) {
+        return json_content;   // malformed JSON: let the tokenizer report it
+    }
+}
 
 // Scrub malformed UTF-8 before it ever reaches the Rust tokenizers-cpp FFI
 // boundary. HFTokenizer::Encode() panics inside Rust on invalid UTF-8
@@ -105,6 +156,10 @@ struct TokenizerWrapper::Impl {
             throw std::runtime_error(std::format(ragger::lang::ERR_TOKENIZER_EMPTY, tokenizer_json_path));
         }
         
+        // Use the model's full trained window, not the shipped 128.
+        json_content = retune_tokenizer_json(
+            json_content, std::filesystem::path(tokenizer_json_path).parent_path());
+
         // Create tokenizer from JSON blob
         tokenizer = tokenizers::Tokenizer::FromBlobJSON(json_content);
         if (!tokenizer) {
@@ -130,9 +185,11 @@ TokenizerWrapper::Encoded TokenizerWrapper::encode_with_mask(const std::string& 
     Encoded result;
     result.input_ids = encode(text);
     
-    // Attention mask: 1 for real tokens, 0 for [PAD]. The shipped tokenizer.json
-    // files pad every input to a fixed 128 tokens; an all-ones mask would let
-    // mean pooling average over ~115 pad positions and collapse every vector.
+    // Attention mask: 1 for real tokens, 0 for [PAD]. retune_tokenizer_json
+    // normally leaves nothing to pad (BatchLongest at batch size 1), but the
+    // mask stays honest for the fallback paths where a Fixed window survives:
+    // with a shipped Fixed 128, an all-ones mask would let mean pooling
+    // average over ~115 pad positions and collapse every vector.
     int32_t pad_id = pImpl->tokenizer->TokenToId("[PAD]");
     if (pad_id < 0) pad_id = 0;
     result.attention_mask.resize(result.input_ids.size());

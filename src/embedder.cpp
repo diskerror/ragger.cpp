@@ -107,7 +107,14 @@ struct Embedder::Impl {
 
         size_t seq_len = input_ids.size();
         if (seq_len == 0) {
-            throw std::runtime_error(lang::ERR_EMPTY_TOKENIZATION);
+            // Empty or whitespace-only text tokenizes to nothing once padding
+            // is BatchLongest. Under the old Fixed-128 padding the same input
+            // produced 128 pad tokens, an all-zero mask, and therefore a
+            // zero vector -- callers have always been able to embed "" and
+            // get a usable (if meaningless) vector back. Keep that contract:
+            // turning it into a throw would abort a whole re-embed on one
+            // empty row.
+            return std::vector<float>(static_cast<size_t>(onnx_dims), 0.0f);
         }
 
         Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
