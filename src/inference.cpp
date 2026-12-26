@@ -484,7 +484,7 @@ std::string InferenceClient::chat_impl(const std::vector<Message>& messages,
     // a failure so the caller retries instead of storing it.
     std::string finish;
     if (response_truncated(fmt, response, &finish))
-        throw std::runtime_error(std::format(lang::ERR_RESPONSE_TRUNCATED, finish));
+        throw truncated_response_error(std::format(lang::ERR_RESPONSE_TRUNCATED, finish));
     try {
         return extract_content(fmt, response);
     } catch (const std::exception& e) {

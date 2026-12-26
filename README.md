@@ -168,6 +168,8 @@ file names and numbers from summaries. A larger model is not automatically bette
 task. Avoid reasoning models: their thinking output inflates latency and the prompts do not expect
 it.
 
+See [this gist](https://gist.github.com/diskerror/2ee9944540971a682ef74ac5f5ff0c6f) for how the model was chosen.
+
 ## Build dependencies
 
 - **System:** Eigen3, Boost (program_options), OpenSSL, libcurl, Rust (for tokenizers-cpp;

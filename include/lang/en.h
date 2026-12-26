@@ -301,6 +301,8 @@ constexpr const char* WARN_SUMMARIZER_TURN_SUMMARY = "Summarizer turn summary fa
 constexpr const char* WARN_SUMMARIZER_L3      = "[summarizer] episode catch-up failed: {}";
 constexpr const char* MSG_SUMMARIZER_NO_ENDPOINT = "[summarizer] disabled: no inference endpoint configured";
 constexpr const char* WARN_SUMMARY            = "Warning: summary generation failed: {}";
+constexpr const char* WARN_SUMMARY_RETRY      = "Summary cut off at the token limit; retrying at {} sentences";
+constexpr const char* PROMPT_RETRY_SHORTER    = "That was too long and was cut off. Summarize the same text again in at most {} sentences.";
 
 // --- Generic CLI error wrapper ---
 constexpr const char* ERR_INFERENCE           = "Error: {}";
@@ -602,6 +604,14 @@ inline constexpr int SUMMARY_TARGET_PCT = 30;  // target summary length as % of 
 inline constexpr int SUMMARY_MAX_PCT    = 70;  // hard cap as % of source chars
 inline constexpr int SUMMARY_ALARM_PCT  = 10;  // below this the summary is suspected collapsed (P6 logs it)
 inline constexpr int SUMMARY_MIN_WORDS  = 1;   // a source of at most this many words is copied verbatim, never sent to the model
+// Retry after a truncated reply. The budget is otherwise never stated to the
+// model (length is enforced caller-side), so retrying with a smaller
+// max_tokens would only truncate sooner — the retry has to change the ASK.
+// A sentence budget is the lever the model actually responds to; chars per
+// sentence converts the character cap into one.
+inline constexpr int SUMMARY_RETRY_SENT_CHARS = 120;  // ~chars per sentence
+inline constexpr int SUMMARY_RETRY_MIN_SENT   = 2;
+inline constexpr int SUMMARY_RETRY_MAX_SENT   = 12;
 
 // ---- built-in summarizer prompts --------------------------------------------
 // Model instructions for the four summarizer jobs. P3 retired the

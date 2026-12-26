@@ -14,6 +14,13 @@
 namespace ragger {
 
 /// Chat message
+/// Thrown when the endpoint stopped at the token limit (finish_reason
+/// "length" / "max_tokens"). Its OWN type because the caller retries this and
+/// only this: a connect failure or a 400 must still fail the row immediately.
+struct truncated_response_error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct Message {
     std::string role;     // "system", "user", "assistant"
     std::string content;

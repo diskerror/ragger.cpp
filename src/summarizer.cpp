@@ -74,6 +74,42 @@ int max_tokens_for_chars(std::size_t chars) {
     return std::max(derived, kMinTokens);
 }
 
+// Generate one summary, retrying ONCE if the endpoint cut the reply off at the
+// token limit.
+//
+// A truncated reply used to be discarded outright ("so the caller retries" —
+// no caller ever did), losing a complete and usable summary because its last
+// sentence was clipped. Retrying needs care in two ways:
+//
+//  - The retry must change the ASK, not the cap. The character budget is
+//    enforced caller-side and never stated to the model, so re-sending the
+//    same messages with a smaller max_tokens would truncate sooner and fail
+//    again. A sentence budget is a lever the model does respond to.
+//  - It must re-summarize the ORIGINAL source, never the truncated draft. A
+//    second pass over the draft sees strictly less than the first did: it can
+//    delete, but cannot re-weigh what matters under the tighter constraint.
+//
+// Only truncation is retried. A connect failure or a 400 propagates on the
+// first attempt, because retrying it just doubles the wait before the same
+// failure.
+std::string generate_with_retry(InferenceClient& inference,
+                                const std::vector<Message>& messages,
+                                std::size_t hard_cap) {
+    const int budget = max_tokens_for_chars(hard_cap);
+    try {
+        return strip_thinking(inference.chat_memory(messages, budget));
+    } catch (const truncated_response_error&) {
+        const int sentences = std::clamp(
+            static_cast<int>(hard_cap / lang::SUMMARY_RETRY_SENT_CHARS),
+            lang::SUMMARY_RETRY_MIN_SENT, lang::SUMMARY_RETRY_MAX_SENT);
+        Diskerror::Logger::warn(
+            std::format(lang::WARN_SUMMARY_RETRY, sentences));
+        std::vector<Message> retry = messages;   // same source, tighter ask
+        retry.push_back({"user", std::format(lang::PROMPT_RETRY_SHORTER, sentences)});
+        return strip_thinking(inference.chat_memory(retry, budget));
+    }
+}
+
 // P6 collapse alarm: this exists to MEASURE how often large sources collapse
 // — a finished model summary under lang::SUMMARY_ALARM_PCT of its source is
 // logged once at warn (source length, summary length, percentage). Alarm
@@ -351,8 +387,7 @@ std::string summarize_transcript(
 
     std::string result;
     try {
-        result = strip_thinking(
-            inference.chat_memory(messages, max_tokens_for_chars(hard_cap)));
+        result = generate_with_retry(inference, messages, hard_cap);
     } catch (const std::exception& e) {
         Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
         return "";
@@ -414,8 +449,7 @@ std::string summarize_texts(
 
     std::string result;
     try {
-        result = strip_thinking(
-            inference.chat_memory(messages, max_tokens_for_chars(hard_cap)));
+        result = generate_with_retry(inference, messages, hard_cap);
     } catch (const std::exception& e) {
         Diskerror::Logger::warn(std::format(lang::WARN_SUMMARY, e.what()));
         return "";

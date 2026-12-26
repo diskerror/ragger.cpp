@@ -205,6 +205,7 @@ struct StubChat {
     std::atomic<int> calls{0};
     std::string reply;
     std::string finish;       // non-empty: sent as choices[0].finish_reason (set before use)
+    int truncate_first = 0;   // cut off the first N replies (finish_reason "length")
     // X69: sleep this long before answering each request (set before use) —
     // lets a test make the model path outlast run_session_now's timeout.
     std::chrono::milliseconds delay{0};
@@ -260,9 +261,12 @@ struct StubChat {
                 }
                 if (delay.count() > 0)
                     std::this_thread::sleep_for(delay);   // X69
+                const std::string fin =
+                    (truncate_first > 0 && calls.load() <= truncate_first)
+                        ? std::string("length") : finish;
                 const std::string body =
                     R"({"choices":[{"message":{"content":")" + reply + R"("})" +
-                    (finish.empty() ? std::string() : R"(,"finish_reason":")" + finish + R"(")") +
+                    (fin.empty() ? std::string() : R"(,"finish_reason":")" + fin + R"(")") +
                     R"(}]})";
                 const std::string resp =
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -286,6 +290,11 @@ struct StubChat {
         c->memory_model = "stub-model";
         c->timeout_sec = 5;
         return c;
+    }
+    // Raw body of the Nth captured chat request.
+    std::string body_of(size_t idx) const {
+        std::lock_guard<std::mutex> lk(bmu);
+        return idx < bodies.size() ? bodies[idx] : std::string{};
     }
     // System-message content of the Nth captured chat request.
     std::string system_of(size_t idx) const {
@@ -914,6 +923,51 @@ void x27_test_response_truncated() {
     StubChat stopped("whole answer");
     stopped.finish = "stop";
     CHECK(stopped.client()->chat_memory({{"user", "hi"}}) == "whole answer");
+    std::println(" ok");
+}
+
+// A reply cut off at the token limit is retried ONCE with a sentence budget,
+// against the ORIGINAL source — not discarded, and not re-summarized from the
+// truncated draft. Before this, a complete and usable summary was thrown away
+// because its last sentence was clipped (788 rows in one production log).
+void x55_test_truncation_retry() {
+    std::println("  x55_test_truncation_retry...");
+    // Long enough to clear the 120-char verbatim shortcut and the word floor.
+    const std::string u =
+        "Walk me through how the backfill verb picks its candidate rows and "
+        "what happens when the summarizer endpoint stops early.";
+    const std::string a =
+        "The candidate query filters on locked and span_end, then each row is "
+        "summarized in turn. A reply cut off at the token limit used to fail "
+        "the row outright, which is what this test pins down.";
+
+    {   // first attempt truncated -> one retry -> the retry's text is stored
+        StubChat cut("a complete summary of the exchange");
+        cut.truncate_first = 1;
+        auto client = cut.client();
+        const std::string out = ragger::summarize_transcript(*client, {{u, a}});
+        CHECK(out == "a complete summary of the exchange");
+        CHECK(cut.calls.load() == 2);              // exactly one retry
+        const std::string retry_body = cut.body_of(1);
+        CHECK(retry_body.find("at most") != std::string::npos);   // a sentence budget
+        // the ORIGINAL source was re-sent, not the truncated draft
+        CHECK(retry_body.find("candidate query filters") != std::string::npos);
+    }
+    {   // still truncated on the retry -> give up, do NOT loop
+        StubChat cut("never complete");
+        cut.truncate_first = 5;
+        auto client = cut.client();
+        const std::string out = ragger::summarize_transcript(*client, {{u, a}});
+        CHECK(out.empty());
+        CHECK(cut.calls.load() == 2);              // one attempt + one retry, no more
+    }
+    {   // a clean reply never retries
+        StubChat ok("one pass only");
+        auto client = ok.client();
+        const std::string out = ragger::summarize_transcript(*client, {{u, a}});
+        CHECK(out == "one pass only");
+        CHECK(ok.calls.load() == 1);
+    }
     std::println(" ok");
 }
 
@@ -2816,6 +2870,7 @@ int main() {
     x31_test_locked_episode_regen_handler_skips(env.base());
     x31_test_stranded_locked_episode_selection(env.base());
     x27_test_response_truncated();
+    x55_test_truncation_retry();
     p9b_test_utf8_safe_prefix();
     p9a_test_chat_times_out();
     x69_run_session_now_full_chain(env.base(), env.model_dir());
