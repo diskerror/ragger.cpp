@@ -1,6 +1,7 @@
 /**
- * episode_boundaries.cpp — see episode_boundaries.h. The loop body is the
- * one SummarizerService used inline through Phase 5, moved unchanged.
+ * episode_boundaries.cpp — see episode_boundaries.h. Two independent cut
+ * signals: the idle gap that ends a sitting, and the similarity drop that
+ * marks a change of subject.
  */
 #include "episode_boundaries.h"
 
@@ -41,22 +42,22 @@ std::vector<size_t> find_episode_boundaries(const std::vector<EpisodeCandidateTu
         float summ_sim = cosine_similarity(curr.summary_embedding, prev.summary_embedding);
         float avg_sim  = (turn_sim + summ_sim) / 2.0f;
 
-        // Compute time-scaled threshold. X32: the gap runs from the END of
-        // the previous turn to the START of the current one (an assistant
-        // reply can take a long time; the idle time between exchanges is
-        // what matters). begin(curr) falls back to curr.epoch when
-        // started_epoch is unknown (0), and the gap is clamped at 0.
+        // X32: the gap runs from the END of the previous turn to the START
+        // of the current one (an assistant reply can take a long time; the
+        // idle time between exchanges is what matters). begin(curr) falls
+        // back to curr.epoch when started_epoch is unknown (0), and the gap
+        // is clamped at 0.
         const int64_t begin_curr = curr.started_epoch > 0 ? curr.started_epoch : curr.epoch;
         int64_t gap_seconds = begin_curr - prev.epoch;
         if (gap_seconds < 0) gap_seconds = 0;
         float gap_minutes = static_cast<float>(gap_seconds) / 60.0f;
-        float threshold   = p.base;
-        if (p.step_minutes > 0.0f)
-            threshold += p.step * static_cast<float>(
-                static_cast<int>(gap_minutes / p.step_minutes));
-        threshold = std::min(threshold, p.cap);
 
-        if (avg_sim <= threshold)
+        // Two independent signals: a long enough idle gap ends the sitting,
+        // and low enough similarity marks a change of subject. Either cuts.
+        const bool new_sitting  = p.idle_minutes > 0.0f && gap_minutes >= p.idle_minutes;
+        const bool new_subject  = avg_sim <= p.threshold;
+
+        if (new_sitting || new_subject)
             boundary_indices.push_back(i);
     }
     return boundary_indices;

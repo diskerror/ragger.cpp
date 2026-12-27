@@ -81,10 +81,8 @@ const std::unordered_map<std::string_view, float Config::*>& float_fields() {
         {"fts_w_unigram",           &Config::fts_w_unigram},
         {"fts_w_bigram",            &Config::fts_w_bigram},
         {"fts_w_metaphone",         &Config::fts_w_metaphone},
-        {"episode_threshold_base",  &Config::episode_threshold_base},
-        {"episode_threshold_cap",   &Config::episode_threshold_cap},
-        {"episode_threshold_step",  &Config::episode_threshold_step},
-        {"episode_step_minutes",    &Config::episode_step_minutes},
+        {"episode_threshold",       &Config::episode_threshold},
+        {"episode_threshold_base",  &Config::episode_threshold},  // legacy key (pre-0.17.2 name), same field
     };
     return m;
 }
@@ -407,6 +405,20 @@ void overlay_settings_from_db(Config& cfg, const std::string& db_path) {
         // they must apply even for Locked keys (e.g. `port`). Locked only
         // gates USER writes (CLI/dashboard), not the DB->live overlay.
         (void)apply_config_value(cfg, meta.key, *v, /*allow_locked=*/true);
+    }
+
+    // 0.17.2 rename: episode_threshold_base -> episode_threshold. The loop
+    // above only reads keys in the CURRENT schema, so a DB written before the
+    // rename would silently lose a tuned value and fall back to the shipped
+    // default. Adopt the old row when the new key has no usable value.
+    {
+        auto cur = store.get_setting("episode_threshold");
+        if (!cur.has_value() || cur->empty()) {
+            auto legacy = store.get_setting("episode_threshold_base");
+            if (legacy.has_value() && !legacy->empty())
+                (void)apply_config_value(cfg, "episode_threshold", *legacy,
+                                         /*allow_locked=*/true);
+        }
     }
 
     // NOTE: no provider is prepended to a bare embedding_model.

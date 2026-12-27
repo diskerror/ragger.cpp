@@ -362,7 +362,7 @@ static std::expected<Config, ConfigError> parse_config(std::istream& file,
                 int v = std::stoi(val);
                 if (v >= 0) cfg.max_turn_failures = v;
             }
-            else set_raw(key, val);  // episode_threshold_*, episode_step_minutes
+            else set_raw(key, val);  // episode_threshold
         }
         else if (section == "llama") {
             // [llama] section removed — use external inference providers
@@ -594,10 +594,7 @@ int reload_config() {
 
     // Episode detection (PHASE9B step 7): summarizer_service reads these on
     // every pass, so they take effect on reload like the rest of the section.
-    RELOAD(episode_threshold_base);
-    RELOAD(episode_threshold_cap);
-    RELOAD(episode_threshold_step);
-    RELOAD(episode_step_minutes);
+    RELOAD(episode_threshold);
 
     // Sent per response by the HTTP server (read from config() per request).
     RELOAD(server_name);

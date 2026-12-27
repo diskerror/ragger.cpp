@@ -741,7 +741,8 @@ inline constexpr std::string_view PROMPT_EPISODE_SUMMARY =
     "phrase about the text, such as \"The subject is\", \"This summary\", or "
     "\"The discussion\". Name what was worked on and what came of it, not "
     "the particulars: leave out file names, identifiers, and numbers. "
-    "Write one sentence for each distinct thing the text covers. Write "
+    "Bring out the points that matter, merging related ones; never write "
+    "one sentence per item and never repeat a point. Write "
     "outcomes that are in force as plain statements. Use the word "
     "proposed or rejected only where it applies. Stay in third person. "
     "Do not invent anything.";
@@ -930,18 +931,9 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     {"manual_compaction_wait_seconds", "housekeeping", "Manual Compaction Wait (seconds)", CfgType::Integer, CfgEdit::Live,
      "300", "",
      "How long a manual compaction waits for the summarizer to summarize the newest turns and close the open episode before it builds the context with whatever exists."},
-    {"episode_threshold_base", "housekeeping", "Episode Threshold Base", CfgType::Float, CfgEdit::Live,
+    {"episode_threshold", "housekeeping", "Episode Topic Threshold", CfgType::Float, CfgEdit::Live,
      "0.2", "",
-     "Starting similarity threshold for mid-session episode boundaries. boundary fires when avg(turn_sim, summary_sim) <= threshold; threshold rises with idle time."},
-    {"episode_threshold_cap", "housekeeping", "Episode Threshold Cap", CfgType::Float, CfgEdit::Live,
-     "0.5", "",
-     "Maximum threshold after time scaling."},
-    {"episode_threshold_step", "housekeeping", "Episode Threshold Step", CfgType::Float, CfgEdit::Live,
-     "0.01", "",
-     "Threshold increment per step of idle time."},
-    {"episode_step_minutes", "housekeeping", "Episode Step Minutes", CfgType::Float, CfgEdit::Live,
-     "1.0", "",
-     "Minutes of idle per threshold increment."},
+     "Similarity below which a change of subject starts a new episode: the boundary fires when avg(turn_sim, summary_sim) <= this. An idle gap of Episode Idle Minutes also starts one, independently. This value is specific to the embedding model in use - cosine scales differ between models, so set it from a percentile of this corpus's own adjacent-turn similarities rather than copying a number from another model."},
     {"catch_up_batch_size", "housekeeping", "Catch-up Batch Size", CfgType::Integer, CfgEdit::Live,
      "8", "",
      "Per-tick cap on unsummarized turns / episode closes enqueued at once. Keeps a manual resummarize to a small deliberate slice per tick."},

@@ -562,7 +562,8 @@ void p10_summarizer_budget_prompt() {
         "phrase about the text, such as \"The subject is\", \"This summary\", or "
         "\"The discussion\". Name what was worked on and what came of it, not "
         "the particulars: leave out file names, identifiers, and numbers. "
-        "Write one sentence for each distinct thing the text covers. Write "
+        "Bring out the points that matter, merging related ones; never write "
+        "one sentence per item and never repeat a point. Write "
         "outcomes that are in force as plain statements. Use the word "
         "proposed or rejected only where it applies. Stay in third person. "
         "Do not invent anything.";
@@ -740,29 +741,34 @@ void p6_test_episode_boundaries() {
         c.epoch             = epoch;
         return c;
     };
-    const EpisodeBoundaryParams p{0.5f, 0.8f, 0.1f, 15.0f};
+    // 0.17.2: fixed threshold 0.5, sitting ends after 15 idle minutes.
+    const EpisodeBoundaryParams p{0.5f, 15.0f};
     auto cut = [&](float c, long long gap_min) {
         auto v = ragger::find_episode_boundaries(
             {cand(1.0f, 0), cand(c, gap_min * 60)}, p);
         return v.size() == 2;   // boundary at index 1?
     };
 
+    // Similar material inside the sitting stays together...
     CHECK(!cut(0.95f, 0));
-    CHECK(!cut(0.95f, 600));    // capped threshold 0.8
     CHECK(!cut(0.65f, 0));
-    CHECK(!cut(0.65f, 14));     // int(14/15) = 0 -> threshold stays 0.5
-    CHECK( cut(0.65f, 30));     // 0.5 + 0.1*2 = 0.7 >= 0.65
-    CHECK( cut(0.65f, 600));    // capped 0.8 >= 0.65
+    CHECK(!cut(0.65f, 14));     // still inside the 15-minute sitting
+    // ...and the idle gap cuts on its own, however similar the material.
+    CHECK( cut(0.95f, 600));    // was NOT a cut under the sliding rule
+    CHECK( cut(0.65f, 15));     // exactly at the gap: `>=`
+    CHECK( cut(0.65f, 30));
+    // A change of subject cuts with no gap at all.
     CHECK( cut(0.10f, 0));
+    CHECK( cut(0.50f, 0));      // `<=` threshold
 
     // Degenerate inputs.
     CHECK(ragger::find_episode_boundaries({}, p).empty());
     auto one = ragger::find_episode_boundaries({cand(0.9f, 0)}, p);
     CHECK(one.size() == 1 && one[0] == 0);
 
-    // step_minutes = 0 disables time scaling.
-    EpisodeBoundaryParams no_scale{0.5f, 0.8f, 0.1f, 0.0f};
-    auto v = ragger::find_episode_boundaries({cand(1.0f, 0), cand(0.65f, 600 * 60)}, no_scale);
+    // idle_minutes = 0 disables the gap rule, leaving similarity alone.
+    EpisodeBoundaryParams no_idle{0.5f, 0.0f};
+    auto v = ragger::find_episode_boundaries({cand(1.0f, 0), cand(0.65f, 600 * 60)}, no_idle);
     CHECK(v.size() == 1);
 
     // Three candidates -> ascending index list starting at 0. (Consecutive
@@ -782,10 +788,10 @@ void p6_test_episode_boundaries() {
     std::println(" OK");
 }
 
-// X32 pin (GREEN before AND after): with no started_epoch set the gap rule is
-// exactly the old one — row 1 of the X32 expected-value table (prev 1000,
-// curr 1600, started unknown -> gap 600 s = 10 min -> threshold 0.30 >=
-// avg_sim 0.295 -> boundary).
+// X32 pin: with no started_epoch set, begin(curr) falls back to curr.epoch —
+// prev 1000, curr 1600, started unknown -> gap 600 s = 10 min, which reaches
+// idle_minutes 10 and cuts. Similarity (0.295) stays above the 0.2 threshold
+// throughout, so this exercises the gap rule alone.
 void x32_pin_boundary_no_started_matches_old() {
     std::println("  x32_pin_boundary_no_started_matches_old...");
     using ragger::EpisodeBoundaryParams;
@@ -798,22 +804,23 @@ void x32_pin_boundary_no_started_matches_old() {
         c.epoch             = epoch;
         return c;
     };
-    const EpisodeBoundaryParams p{0.2f, 0.5f, 0.01f, 1.0f};
+    const EpisodeBoundaryParams p{0.2f, 10.0f};
     auto v = ragger::find_episode_boundaries({cand(1.0f, 1000), cand(0.295f, 1600)}, p);
     CHECK(v.size() == 2 && v[0] == 0 && v[1] == 1);
     std::println(" OK");
 }
 
-// X32: the five-row expected-value table from the spec. gap =
-// begin(curr) - prev.epoch with begin = started_epoch > 0 ? started_epoch :
-// epoch, clamped at 0; threshold = min(cap 0.5, 0.2 + 0.01 * int(gap_min/1.0)).
-// Both embeddings of the pair are v(0.295) against the previous candidate's
-// (1,0), so avg_sim = 0.295 exactly (not 0.30 — no float-equality cliff).
+// X32: the five-row expected-value table from the spec, re-pinned on the
+// 0.17.2 rule. gap = begin(curr) - prev.epoch with begin = started_epoch > 0 ?
+// started_epoch : epoch, clamped at 0; the cut fires when gap >= idle_minutes
+// (10). Both embeddings of the pair are v(0.295) against the previous
+// candidate's (1,0), so avg_sim = 0.295 exactly and stays ABOVE the 0.2
+// threshold — the gap rule is the only thing under test.
 void x32_test_episode_boundaries_started_on() {
     std::println("  x32_test_episode_boundaries_started_on...");
     using ragger::EpisodeBoundaryParams;
     using ragger::EpisodeCandidateTurn;
-    const EpisodeBoundaryParams p{0.2f, 0.5f, 0.01f, 1.0f};
+    const EpisodeBoundaryParams p{0.2f, 10.0f};
     auto pair_cut = [&](long long prev_epoch, long long curr_epoch, long long started) {
         EpisodeCandidateTurn a;
         a.turn_embedding    = {1.0f, 0.0f};
@@ -829,11 +836,11 @@ void x32_test_episode_boundaries_started_on() {
         auto v = ragger::find_episode_boundaries({a, b}, p);
         return v.size() == 2;   // boundary at index 1?
     };
-    CHECK( pair_cut(1000,  1600,     0));  // unknown -> gap 600 s = 10 min -> 0.30 >= 0.295
-    CHECK(!pair_cut(1000,  1600,  1580));  // gap 580 s = 9 min (int) -> 0.29 < 0.295
-    CHECK(!pair_cut(1000,  1600,  1000));  // gap 0 -> 0.20 < 0.295
-    CHECK(!pair_cut(1000,  1600,   900));  // negative clamped to 0 -> 0.20
-    CHECK( pair_cut(1000, 20000, 19990));  // gap 18990 s = 316 min -> cap 0.50 >= 0.295
+    CHECK( pair_cut(1000,  1600,     0));  // unknown -> gap 600 s = 10.00 min >= 10
+    CHECK(!pair_cut(1000,  1600,  1580));  // gap 580 s = 9.67 min < 10
+    CHECK(!pair_cut(1000,  1600,  1000));  // gap 0
+    CHECK(!pair_cut(1000,  1600,   900));  // negative clamped to 0
+    CHECK( pair_cut(1000, 20000, 19990));  // gap 18990 s = 316 min >= 10
     std::println(" OK");
 }
 
@@ -1207,13 +1214,16 @@ void lr64_test_episode_prompt() {
     CHECK(p.find("Retain specific information") == std::string::npos);
     // ...and neither prompt carries the other's example; episodes have none.
     CHECK(p.find("Example:") == std::string::npos);
-    // Round 15: topic-level opening, and a budget that SCALES with the input
-    // instead of a fixed sentence count. A fixed five sentences covered 51%
-    // of members at 6-12 members and 33% at 13+, where per-member reached
-    // 80% and 52% for the same prompt family; banding by member count was
-    // measured too and beat neither.
+    // Round 17: the per-item enumeration clause is GONE. Deleting it held
+    // member coverage level with the shipped prompt (+0.3, CI [-4.9,+5.8])
+    // while writing 25% less (1129 vs 1495 chars) and halving the defects
+    // (over-cap 10->5, repeated sentences 9->5, preamble and scaffold to 0).
+    // It produced the disconnected bag-of-sentences shape; merging related
+    // points replaces it.
     CHECK(p.find("a topic, component, or decision") != std::string::npos);
-    CHECK(p.find("one sentence for each distinct thing") != std::string::npos);
+    CHECK(p.find("one sentence for each distinct thing") == std::string::npos);
+    CHECK(p.find("merging related ones") != std::string::npos);
+    CHECK(p.find("never repeat a point") != std::string::npos);
     CHECK(p.find("no more than five sentences") == std::string::npos);
     // "decided" is deliberately gone: a plain statement already asserts a thing
     // is in force, so only the exceptions are named.

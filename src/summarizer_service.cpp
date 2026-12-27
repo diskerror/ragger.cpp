@@ -688,20 +688,18 @@ void SummarizerService::handle_episode_close(const Job& j) {
         return;
     }
 
-    // Config for the sliding threshold.
+    // Boundary config: a fixed similarity threshold and the idle gap that
+    // ends a sitting (0.17.2 — the sliding threshold was retired).
     const auto& cfg = config();
-    const float th_base = cfg.episode_threshold_base;
-    const float th_cap  = cfg.episode_threshold_cap;
-    const float th_step = cfg.episode_threshold_step;
-    const float step_min = cfg.episode_step_minutes;
+    const float threshold    = cfg.episode_threshold;
+    const float idle_minutes = static_cast<float>(cfg.episode_idle_minutes);
 
-    // Find episode boundaries via the sliding average-similarity threshold.
-    // PHASE6 7: the algorithm lives in episode_boundaries.cpp as a pure
-    // function (moved VERBATIM — behavior is bit-for-bit what Phase 5 ran);
-    // boundary_indices[k] means candidate[k] starts a new episode, and
-    // index 0 is always an implicit boundary (start of unclosed turns).
+    // Find episode boundaries. The algorithm lives in episode_boundaries.cpp
+    // as a pure function; boundary_indices[k] means candidate[k] starts a new
+    // episode, and index 0 is always an implicit boundary (start of unclosed
+    // turns).
     std::vector<size_t> boundary_indices = find_episode_boundaries(
-        candidates, EpisodeBoundaryParams{th_base, th_cap, th_step, step_min});
+        candidates, EpisodeBoundaryParams{threshold, idle_minutes});
 
     // Summarize each segment.
     struct EpisodeSegment {

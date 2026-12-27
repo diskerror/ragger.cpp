@@ -226,17 +226,20 @@ struct Config {
     // integer; default 300 (seconds).
     int   manual_compaction_wait_seconds = 300;
 
-    // ---- Episode boundary: sliding average-similarity threshold ----
-    // Mid-session episode boundaries are detected by comparing the average
-    // of turn-embedding similarity and turn-summary-embedding similarity
-    // against a threshold that rises with idle time between turns.
-    //   threshold = min(cap, base + step * int(gap_minutes / step_minutes))
-    //   boundary fires when  avg(turn_sim, summary_sim) <= threshold
+    // ---- Episode boundary: fixed similarity threshold + idle gap ----
+    // An episode is a sitting. A mid-session boundary fires when either
+    // signal says the sitting ended:
+    //   - the idle gap between turns reaches episode_idle_minutes, or
+    //   - avg(turn_sim, summary_sim) <= episode_threshold  (change of subject)
     // Session starts are always implicit episode boundaries.
-    float episode_threshold_base     = 0.2f;   // starting threshold
-    float episode_threshold_cap      = 0.5f;   // maximum threshold
-    float episode_threshold_step     = 0.01f;  // threshold increment per step
-    float episode_step_minutes       = 1.0f;   // minutes of idle per increment
+    //
+    // The threshold is EMBEDDER-DEPENDENT: cosine scales differ between
+    // models, so calibrate it as a percentile of the adjacent-pair
+    // similarity distribution rather than copying a number across models.
+    // The sliding threshold (base/cap/step/step_minutes) was retired in
+    // 0.17.2: measured adjacent-pair similarity is unimodal, so the rule
+    // added tuning surface without a boundary to find.
+    float episode_threshold          = 0.2f;   // fixed similarity threshold
     // Minimum time-gap (days) between two consecutive turns that triggers a
     // project-boundary close, per the session/project boundary-detection
     // design (edge-detected on the gap, not an idle-scan like episodes).

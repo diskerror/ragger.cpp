@@ -566,26 +566,25 @@ void p9b_test_reload_config_episode_keys() {
     // Nothing written yet: a reload with no change reports 0.
     CHECK(ragger::reload_config() == 0);
 
-    store.set_setting("episode_threshold_base", "0.42");
-    store.set_setting("episode_threshold_cap", "0.91");
-    store.set_setting("episode_threshold_step", "0.07");
-    store.set_setting("episode_step_minutes", "13");
+    store.set_setting("episode_threshold", "0.42");
 
-    CHECK(ragger::reload_config() == 4);
+    CHECK(ragger::reload_config() == 1);
     const auto& cfg = ragger::config();
-    CHECK(std::abs(cfg.episode_threshold_base - 0.42f) < 1e-6f);
-    CHECK(std::abs(cfg.episode_threshold_cap  - 0.91f) < 1e-6f);
-    CHECK(std::abs(cfg.episode_threshold_step - 0.07f) < 1e-6f);
-    CHECK(cfg.episode_step_minutes == 13);
+    CHECK(std::abs(cfg.episode_threshold - 0.42f) < 1e-6f);
 
-    // Idempotent: the same rows are not counted as changes again.
+    // Idempotent: the same row is not counted as a change again.
     CHECK(ragger::reload_config() == 0);
 
+    // 0.17.2: the pre-rename key still reaches the same field.
+    store.set_setting("episode_threshold", "");
+    store.set_setting("episode_threshold_base", "0.37");
+    CHECK(ragger::reload_config() > 0);
+    CHECK(std::abs(ragger::config().episode_threshold - 0.37f) < 1e-6f);
+
     // Reset to defaults so later tests in this binary see the shipped values.
-    for (const char* k : {"episode_threshold_base", "episode_threshold_cap",
-                          "episode_threshold_step", "episode_step_minutes"})
+    for (const char* k : {"episode_threshold", "episode_threshold_base"})
         store.set_setting(k, "");
-    CHECK(ragger::reload_config() == 4);
+    CHECK(ragger::reload_config() > 0);
     std::println(" OK");
 }
 

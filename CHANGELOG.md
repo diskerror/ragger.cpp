@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased (0.17.2)
+
+### Episode boundaries
+- **The sliding similarity threshold is retired.** A boundary now fires on either
+  of two independent signals: the idle gap reaching `episode_idle_minutes` (the
+  sitting ended), or average similarity at or below `episode_threshold` (the
+  subject changed). The old rule nudged the similarity bar upward with idle time;
+  measured adjacent-turn similarity over the live corpus is **unimodal**, so there
+  is no valley for a scaled threshold to find and the rule added tuning surface
+  without adding information. Idle time now cuts outright.
+- `episode_threshold_base` is renamed **`episode_threshold`**, and
+  `episode_threshold_cap`, `episode_threshold_step` and `episode_step_minutes` are
+  gone. A database written before the rename keeps its tuned value: the old row is
+  adopted when the new key is unset, so an upgrade cannot silently restore the
+  shipped default.
+- `episode_threshold` is **embedder-specific** — cosine scales differ between
+  embedding models, so it should be set from a percentile of the corpus's own
+  adjacent-turn similarities rather than copied from another model. Measured on the
+  live corpus, the shipped behaviour sits near the 21st percentile.
+
+### Summarizer
+- The episode prompt drops **"write one sentence for each distinct thing the text
+  covers"** in favour of merging related points. Measured over 300 trials on 60
+  real episodes (10 per member-count band): member coverage holds level with the
+  shipped prompt (+0.3, 95% CI [-4.9, +5.8]) while output is **25% shorter** (1129
+  vs 1495 characters) and defects halve — over-length 10 to 5, repeated sentences
+  9 to 5, preamble and scaffolding to zero. The clause produced a disconnected bag
+  of sentences; a one-member episode summarized under it repeated the same point in
+  ten separate sentences.
+- Also measured and rejected: inverting the identifier ban (+1.2 coverage, CI spans
+  zero, 18 over-length outputs against 10), and opening with a topic label (-5.6,
+  CI [-9.8, -1.5], the only arm whose interval excludes zero).
+
+
 ## v0.17.1
 A summarizer release: new turn and episode prompts, length handling that no longer
 discards work, verbs to re-summarize what is already stored, and an embedding window
