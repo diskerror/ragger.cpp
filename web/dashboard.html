@@ -336,7 +336,8 @@ function renderSection(section) {
     updateEngineVisibility();
   }
 
-  // Summarizer tab: populate model dropdown from the inference endpoint.
+  // Summarizer tab: add endpoint-served models to the Model field's
+  // suggestion list (the field itself stays free text).
   if (section === "summarizer") {
     populateSummarizerModels();
   }
@@ -537,8 +538,11 @@ async function downloadHFModel(repo, btn, st) {
   }
 }
 
-// Fill the Summarizer Model field from the summarizer/inference endpoint.
-// Queries GET /models/summarizer and replaces the text input with a dropdown.
+// Add models served by the summarizer/inference endpoint to the Model
+// field's suggestion list. The field stays a free-text input (its base
+// suggestions come from GET /config): users run their own models, so this
+// extends the <datalist> instead of replacing the input with a <select> —
+// a select would make typing an unlisted model impossible.
 async function populateSummarizerModels() {
   let models = [];
   try {
@@ -546,30 +550,15 @@ async function populateSummarizerModels() {
     if (r.ok) models = (await r.json()).models || [];
   } catch (e) { return; }
   const entry = CONFIG.find(e => e.key === "summarizer_model");
-  if (!entry || !entry.__field) return;
-  const field = entry.__field;
-  const parent = field.parentNode;
-  // Replace text input with a select populated from the endpoint.
-  const sel = document.createElement("select");
-  sel.classList.add("model-name");
-  const chosen = entry.value;
-  // Always offer a blank option (use default / leave empty).
-  if (models.length === 0) {
+  if (!entry || !entry.__datalist) return;
+  const dl = entry.__datalist;
+  const have = new Set(Array.from(dl.options, o => o.value));
+  for (const m of models) {
+    if (have.has(m)) continue;
     const o = document.createElement("option");
-    o.value = chosen; o.textContent = chosen || "(no models found)";
-    o.selected = true;
-    sel.appendChild(o);
-  } else {
-    for (const m of models) {
-      const o = document.createElement("option");
-      o.value = m; o.textContent = m;
-      if (m === chosen) o.selected = true;
-      sel.appendChild(o);
-    }
+    o.value = m;
+    dl.appendChild(o);
   }
-  sel.onchange = () => commit(entry, sel.value, sel);
-  parent.replaceChild(sel, field);
-  entry.__field = sel;
 }
 
 // ---- engine-aware visibility -----------------------------------------------
@@ -1131,6 +1120,24 @@ function buildControl(entry) {
   const inp = document.createElement("input");
   inp.type = "text"; inp.value = entry.value; inp.disabled = locked;
   inp.dataset.prev = entry.value;
+
+  // String + options = suggestions, not restrictions: a <datalist> offers
+  // the served names (e.g. summarizer_model's recommended models) while the
+  // field stays free text — any typed value still commits.
+  if (t === "string" && Array.isArray(entry.options) && entry.options.length) {
+    const stale = document.getElementById("dl-" + entry.key);
+    if (stale) stale.remove();  // section re-render: one datalist per key
+    const dl = document.createElement("datalist");
+    dl.id = "dl-" + entry.key;
+    for (const opt of entry.options) {
+      const o = document.createElement("option");
+      o.value = opt;
+      dl.appendChild(o);
+    }
+    document.body.appendChild(dl);
+    inp.setAttribute("list", dl.id);
+    entry.__datalist = dl;
+  }
 
   // Character filtering for numeric fields: strip disallowed chars on input.
   if (t === "integer" || t === "float") {

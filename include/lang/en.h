@@ -1034,6 +1034,22 @@ inline constexpr std::array<std::pair<std::string_view, std::string_view>, 15> C
  * 
  * NOT YET IMPLEMENTED: can be added per Reid's preference.
  */
-// Future: {"it's", {"it", "is"}}, {"we'll", {"we", "will"}}, etc.
+// Future: {"it's", {"it", "is"}}, {"we'll", {"it", "will"}}, etc.
+
+// =====================================================================
+// Recommended summarizer models
+// =====================================================================
+
+/**
+ * RECOMMENDED_SUMMARIZER_MODELS: Suggested, not enforced: the dashboard
+ * offers these (served on the summarizer_model config entry as `options`,
+ * rendered as a <datalist>) and still accepts any model name the user
+ * types. These two are the only models measured on this corpus — do not
+ * add others.
+ */
+inline constexpr std::array<std::string_view, 2> RECOMMENDED_SUMMARIZER_MODELS = {{
+    "qwen3-4b-instruct-2507",  // default; best measured coverage, ~4.3 GB
+    "llama-3.2-3b-instruct",   // lighter, ~2.6 GB
+}};
 
 } // namespace ragger::lang

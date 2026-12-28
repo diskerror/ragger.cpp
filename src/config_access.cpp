@@ -287,6 +287,16 @@ nlohmann::json config_entry_json(const lang::ConfigMeta& m,
             pos = c + 1;
         }
         j["options"] = opts;
+    } else if (m.type == CfgType::String && m.key == "summarizer_model") {
+        // Suggested, not enforced: the recommended summarizer models ride on
+        // the existing config entry (no new endpoint) so the dashboard can
+        // offer them in a <datalist> while the field stays free text. The
+        // list itself lives in lang::RECOMMENDED_SUMMARIZER_MODELS — one
+        // source of truth for server and UI.
+        nlohmann::json opts = nlohmann::json::array();
+        for (const auto& name : lang::RECOMMENDED_SUMMARIZER_MODELS)
+            opts.push_back(std::string(name));
+        j["options"] = opts;
     }
     if (!m.depends_on.empty()) {
         j["depends_on"] = std::string(m.depends_on);

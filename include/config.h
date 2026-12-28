@@ -140,7 +140,9 @@ struct Config {
     std::vector<InferenceEndpointConfig> inference_endpoints;
 
     // --- [summarizer] section — model, endpoint, and prompt for turn and episode ---
-    std::string summarizer_model   = "";
+    // Must stay byte-identical to the schema default in lang/en.h: a struct
+    // default that disagrees with the schema drifts on a fresh install.
+    std::string summarizer_model   = "qwen3-4b-instruct-2507";
     std::string summarizer_api_url = "";
     std::string summarizer_api_key_env = "RAGGER_SUMMARIZER_API_KEY";  // env var NAME
     std::string summarizer_api_key = "";   // resolved from the env var; runtime-only
