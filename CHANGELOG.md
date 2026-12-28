@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Work Pace
+- `episode_idle_minutes` accepts `fast` (20), `med`/`medium` (50) and `slow`
+  (90) as well as any positive integer; invalid input resolves to medium.
+  **The shipped default moves from 15 to 50** — anyone who never set the key
+  gets different episode segmentation from this release. A value already
+  stored in the DB is untouched.
+
+### Search
+- `fts_enabled` and `fts_literal_enabled` are retired; both signals are always
+  on. Stored rows for them are ignored.
+
+### Summarizer
+- A recommended-model list on the Summarizer page.
+
 ## 0.17.1.1
 
 Completes 0.17.1: the episode prompt it was meant to ship, and the boundary

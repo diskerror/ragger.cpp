@@ -174,7 +174,7 @@ inference is down, so they never enter the backlog.
 | Key                     | Default | Description                                                                        |
 |-------------------------|---------|------------------------------------------------------------------------------------|
 | `housekeeping_interval` | `60`    | Seconds between background passes. `0` disables; values under 10 are clamped to 10.|
-| `episode_idle_minutes`  | `15`    | Idle gap (minutes) that closes an episode of work within a session, and drives session/project rollups. Any positive integer. |
+| `episode_idle_minutes`  | `50`    | Idle gap (minutes) that closes an episode of work within a session, and drives session/project rollups. Accepts `fast` (20), `med`/`medium` (50) and `slow` (90) as well as any positive integer; invalid input resolves to medium. |
 | `summary_pause_minutes` | `20`    | Deprecated alias for `episode_idle_minutes` — honored only when `episode_idle_minutes` is unset. |
 | `catch_up_batch_size`   | `10`    | Per-tick cap on unsummarized turns enqueued at once. Keeps a manual resummarize (nulling `summary_model_id` on a batch of `turn_summaries` rows via direct SQL) to a small, deliberate slice per housekeeping tick instead of redoing hundreds of inference calls at once. Any positive integer. |
 
