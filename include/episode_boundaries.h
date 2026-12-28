@@ -32,7 +32,7 @@ struct EpisodeBoundaryParams {
 /// is clamped at 0 (a started_on before the previous turn's end adds no idle
 /// time).
 ///
-/// 0.17.2 retired the sliding threshold (base/cap/step/step_minutes): idle
+/// 0.17.1.1 retired the sliding threshold (base/cap/step/step_minutes): idle
 /// time now cuts outright instead of nudging the similarity bar. Measured
 /// adjacent-pair similarity is unimodal, so there is no valley for a scaled
 /// threshold to find, and the two signals are clearer kept independent.

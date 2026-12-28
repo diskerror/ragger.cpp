@@ -689,7 +689,7 @@ void SummarizerService::handle_episode_close(const Job& j) {
     }
 
     // Boundary config: a fixed similarity threshold and the idle gap that
-    // ends a sitting (0.17.2 — the sliding threshold was retired).
+    // ends a sitting (0.17.1.1 — the sliding threshold was retired).
     const auto& cfg = config();
     const float threshold    = cfg.episode_threshold;
     const float idle_minutes = static_cast<float>(cfg.episode_idle_minutes);

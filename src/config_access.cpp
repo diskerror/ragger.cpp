@@ -82,7 +82,7 @@ const std::unordered_map<std::string_view, float Config::*>& float_fields() {
         {"fts_w_bigram",            &Config::fts_w_bigram},
         {"fts_w_metaphone",         &Config::fts_w_metaphone},
         {"episode_threshold",       &Config::episode_threshold},
-        {"episode_threshold_base",  &Config::episode_threshold},  // legacy key (pre-0.17.2 name), same field
+        {"episode_threshold_base",  &Config::episode_threshold},  // legacy key (pre-0.17.1.1 name), same field
     };
     return m;
 }
@@ -407,7 +407,7 @@ void overlay_settings_from_db(Config& cfg, const std::string& db_path) {
         (void)apply_config_value(cfg, meta.key, *v, /*allow_locked=*/true);
     }
 
-    // 0.17.2 rename: episode_threshold_base -> episode_threshold. The loop
+    // 0.17.1.1 rename: episode_threshold_base -> episode_threshold. The loop
     // above only reads keys in the CURRENT schema, so a DB written before the
     // rename would silently lose a tuned value and fall back to the shipped
     // default. Adopt the old row when the new key has no usable value.

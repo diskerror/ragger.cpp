@@ -741,7 +741,7 @@ void p6_test_episode_boundaries() {
         c.epoch             = epoch;
         return c;
     };
-    // 0.17.2: fixed threshold 0.5, sitting ends after 15 idle minutes.
+    // 0.17.1.1: fixed threshold 0.5, sitting ends after 15 idle minutes.
     const EpisodeBoundaryParams p{0.5f, 15.0f};
     auto cut = [&](float c, long long gap_min) {
         auto v = ragger::find_episode_boundaries(
@@ -811,7 +811,7 @@ void x32_pin_boundary_no_started_matches_old() {
 }
 
 // X32: the five-row expected-value table from the spec, re-pinned on the
-// 0.17.2 rule. gap = begin(curr) - prev.epoch with begin = started_epoch > 0 ?
+// 0.17.1.1 rule. gap = begin(curr) - prev.epoch with begin = started_epoch > 0 ?
 // started_epoch : epoch, clamped at 0; the cut fires when gap >= idle_minutes
 // (10). Both embeddings of the pair are v(0.295) against the previous
 // candidate's (1,0), so avg_sim = 0.295 exactly and stays ABOVE the 0.2

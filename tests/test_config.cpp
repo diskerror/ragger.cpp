@@ -575,7 +575,7 @@ void p9b_test_reload_config_episode_keys() {
     // Idempotent: the same row is not counted as a change again.
     CHECK(ragger::reload_config() == 0);
 
-    // 0.17.2: the pre-rename key still reaches the same field.
+    // 0.17.1.1: the pre-rename key still reaches the same field.
     store.set_setting("episode_threshold", "");
     store.set_setting("episode_threshold_base", "0.37");
     CHECK(ragger::reload_config() > 0);

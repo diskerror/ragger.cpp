@@ -237,7 +237,7 @@ struct Config {
     // models, so calibrate it as a percentile of the adjacent-pair
     // similarity distribution rather than copying a number across models.
     // The sliding threshold (base/cap/step/step_minutes) was retired in
-    // 0.17.2: measured adjacent-pair similarity is unimodal, so the rule
+    // 0.17.1.1: measured adjacent-pair similarity is unimodal, so the rule
     // added tuning surface without a boundary to find.
     float episode_threshold          = 0.2f;   // fixed similarity threshold
     // Minimum time-gap (days) between two consecutive turns that triggers a

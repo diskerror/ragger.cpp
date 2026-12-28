@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased (0.17.2)
+## 0.17.1.1
+
+Completes 0.17.1: the episode prompt it was meant to ship, and the boundary
+rule that prompt was measured against.
 
 ### Episode boundaries
 - **The sliding similarity threshold is retired.** A boundary now fires on either
