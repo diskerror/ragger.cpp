@@ -246,10 +246,10 @@ void test_bool_parsing_variants() {
         {
             std::ofstream f(path);
             f << "[server]\nport = 8432\n"
-              << "[search]\nfts_enabled = " << val << "\n";
+              << "[search]\ncapture_turns = " << val << "\n";
         }
         ragger::Config cfg = ragger::load_config(path).value();
-        assert(cfg.fts_enabled == expected);
+        assert(cfg.capture_turns == expected);
         fs::remove(path);
     };
 
@@ -299,7 +299,6 @@ void test_default_values() {
     assert(cfg.embedding_dimensions == 384);
     assert(cfg.default_search_limit == 5);
     assert(cfg.default_min_score == 0.6f);
-    assert(cfg.fts_enabled == true);
     assert(cfg.fts_weight == 4.0f);
     assert(cfg.vector_weight == 8.0f);
     assert(cfg.normalize_home_path == true);
@@ -851,7 +850,7 @@ int main() {
           << "dimensions = 384\n"
           << "\n"
           << "[search]\n"
-          << "fts_enabled = false\n"
+          << "capture_turns = false\n"
           << "default_min_score = 0.5\n";
     }
 
@@ -860,7 +859,7 @@ int main() {
     (void)0;
     assert(cfg.port == 9999);
     assert(cfg.embedding_dimensions == 384);
-    assert(cfg.fts_enabled == false);
+    assert(cfg.capture_turns == false);
     assert(cfg.default_min_score == 0.5f);
     // Defaults for unspecified values
     assert(cfg.fts_weight == 4.0f);

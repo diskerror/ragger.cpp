@@ -528,13 +528,11 @@ int reload_config() {
     RELOAD(default_search_limit);
     RELOAD(default_min_score);
     RELOAD(decision_supersede_threshold);
-    RELOAD(fts_enabled);
     RELOAD(fts_weight);
     RELOAD(vector_weight);
     RELOAD(fts_w_unigram);
     RELOAD(fts_w_bigram);
     RELOAD(fts_w_metaphone);
-    RELOAD(fts_literal_enabled);
 
     // Inference
     RELOAD(inference_model);

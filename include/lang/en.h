@@ -875,9 +875,6 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     {"decision_supersede_threshold", "search", "Supersede Hint Threshold", CfgType::Float, CfgEdit::Live,
      "0.8", "",
      "When storing a decision, other active decisions whose embedding similarity to it reaches this value (0.0 - 1.0) are returned as possible_supersedes hints. Flag only — nothing is merged or changed."},
-    {"fts_enabled", "search", "FTS Enabled", CfgType::Boolean, CfgEdit::Live,
-     "true", "",
-     "Enable BM25 keyword matching alongside vector search."},
     {"fts_weight", "search", "FTS Weight", CfgType::Float, CfgEdit::Live,
      "4", "",
      "Weight for keyword matching. Weights are ratios and need not sum to 1.0 (\"3 and 7\" == \"0.3 and 0.7\")."},
@@ -893,9 +890,6 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     {"fts_w_metaphone", "search", "FTS Metaphone Weight", CfgType::Float, CfgEdit::Live,
      "1", "",
      "Weight applied to phonetic (Double Metaphone) term matches relative to exact stemmed-literal matches. 0 disables phonetic matching; 1 treats it as equal to literal."},
-    {"fts_literal_enabled", "search", "FTS Literal Enabled", CfgType::Boolean, CfgEdit::Live,
-     "true", "",
-     "Enable exact stemmed-literal term matching in the custom text index. Disable for DMP-only (phonetic-only) scoring without reindexing."},
 
     // ---- summarizer ----
     {"summarizer_model", "summarizer", "Model", CfgType::String, CfgEdit::Live,

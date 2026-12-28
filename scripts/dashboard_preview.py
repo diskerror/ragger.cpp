@@ -72,8 +72,6 @@ SCHEMA = [
      "Number of search results returned by default."),
     ("default_min_score", "search", "Default Min Score", "float", "live", "0.4", "",
      "Minimum similarity score for results (0.0 - 1.0)."),
-    ("fts_enabled", "search", "FTS Enabled", "boolean", "live", "true", "",
-     "Enable BM25 keyword matching."),
     ("fts_weight", "search", "FTS Weight", "float", "live", "4", "",
      "Weight for keyword matching (ratio)."),
     ("vector_weight", "search", "Vector Weight", "float", "live", "8", "",
@@ -84,8 +82,6 @@ SCHEMA = [
      "TF-IDF weight for adjacent-word-pair (bigram) matches in the custom text index."),
     ("fts_w_metaphone", "search", "FTS Metaphone Weight", "float", "live", "1", "",
      "Weight for phonetic (Double Metaphone) matches relative to exact literal matches. 0 disables phonetic matching."),
-    ("fts_literal_enabled", "search", "FTS Literal Enabled", "boolean", "live", "true", "",
-     "Enable exact stemmed-literal term matching. Disable for DMP-only (phonetic-only) scoring."),
     ("max_search_limit", "search", "Max Search Limit", "integer", "locked", "0", "",
      "System ceiling on default_limit (0 = no ceiling)."),
     # summarizer

@@ -42,9 +42,6 @@ const std::unordered_map<std::string_view, bool Config::*>& bool_fields() {
         {"capture_turns",  &Config::capture_turns},
         {"build_context",  &Config::build_context},
         {"auto_recall",    &Config::auto_recall},
-        {"fts_enabled",   &Config::fts_enabled},
-        {"bm25_enabled",  &Config::fts_enabled},   // legacy key (pre-0.17 name), same field
-        {"fts_literal_enabled", &Config::fts_literal_enabled},
         {"normalize_home", &Config::normalize_home_path},
     };
     return m;

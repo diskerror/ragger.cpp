@@ -78,7 +78,6 @@ default_min_score = 0.4
 # Cosine threshold for the possible_supersedes hint on stored decisions
 # (flag only — never merges or changes rows).
 decision_supersede_threshold = 0.8
-fts_enabled      = true
 # Weights are ratios — don't need to sum to 1.0. "3 and 7" == "0.3 and 0.7"
 fts_weight   = 4
 vector_weight = 8
@@ -92,8 +91,6 @@ fts_w_bigram        = 0.7   # TF-IDF weight for adjacent-word-pair (bigram) matc
 fts_w_metaphone     = 1.0   # weight for phonetic (Double Metaphone) term matches
                             # relative to exact stemmed-literal matches. 0 disables
                             # phonetic matching; 1 treats it as equal to literal.
-fts_literal_enabled = true  # exact stemmed-literal term matching. Disable for
-                            # DMP-only (phonetic-only) scoring, no reindex needed.
 
 # =====================================================================
 # Summarizer (inference endpoint used for turn and episode summarization)

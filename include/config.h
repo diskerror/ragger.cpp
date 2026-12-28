@@ -109,7 +109,6 @@ struct Config {
     // flags other active decisions it may be replacing (possible_supersedes
     // hint on KnowledgeResult). Flag only — never merges.
     float decision_supersede_threshold = 0.80f;
-    bool  fts_enabled         = true;
     float fts_weight          = 4.0f;
     float vector_weight        = 8.0f;
 
@@ -118,7 +117,6 @@ struct Config {
     float fts_w_unigram        = 0.3f;
     float fts_w_bigram         = 0.7f;
     float fts_w_metaphone      = 1.0f;
-    bool  fts_literal_enabled  = true;
 
     // --- Embed (subprocess) ---
 
