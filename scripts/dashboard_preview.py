@@ -116,8 +116,8 @@ SCHEMA = [
     # housekeeping
     ("housekeeping_interval", "housekeeping", "Housekeeping Interval (sec)", "integer", "live", "60", "",
      "Seconds between passes (0 disables)."),
-    ("episode_idle_minutes", "housekeeping", "Episode Idle Minutes", "integer", "live", "50", "fast=20,medium=50,slow=90",
-     "Idle gap (minutes) that closes an episode of work within a session. Accepts the preset names fast (20), medium (50, or 'med') and slow (90), or any positive integer of minutes; anything else resolves to medium (50)."),
+    ("episode_idle_minutes", "housekeeping", "Episode Idle Minutes", "integer", "live", "50", "",
+     "Idle gap in minutes that closes an episode of work within a session. A positive integer; the dashboard offers it as named work-pace presets."),
     ("episode_threshold", "housekeeping", "Episode Topic Threshold", "float", "live", "0.2", "",
      "Similarity below which a change of subject starts a new episode."),
     ("catch_up_batch_size", "housekeeping", "Catch-up Batch Size", "integer", "live", "8", "",

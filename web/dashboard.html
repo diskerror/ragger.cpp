@@ -1080,22 +1080,23 @@ function buildControl(entry) {
     return sel;
   }
 
-  // Integer + non-empty options = named presets (schema contract, e.g.
-  // episode_idle_minutes "fast=20,medium=50,slow=90" served as
-  // [{name, value}]): render a popup instead of the text box. The committed
-  // value is the preset's integer — the server stores minutes, never names.
-  if (t === "integer" && Array.isArray(entry.options) && entry.options.length) {
+  // Work-pace presets live HERE and nowhere else: the server stores plain
+  // minutes and neither the API nor the CLI knows these names, so changing a
+  // pace value (or adding one) is a one-line edit in this file.
+  if (entry.key === "episode_idle_minutes") {
+    const PRESETS = [
+      { label: "Fast",   value: 20 },
+      { label: "Medium", value: 50 },
+      { label: "Slow",   value: 90 },
+    ];
     const sel = document.createElement("select");
     sel.disabled = locked;
     const cur = String(entry.value);
-    const items = entry.options.map(o => ({
-      value: String(o.value),
-      label: o.name.charAt(0).toUpperCase() + o.name.slice(1),
-    }));
-    // Off-menu: the API/CLI accept any positive integer, so a stored value
-    // like 45 has no preset. Show it explicitly, selected, so the browser
-    // never silently commits the first option over the user's value. The
-    // item disappears as soon as a real preset is picked.
+    const items = PRESETS.map(p => ({ value: String(p.value), label: p.label }));
+    // Off-menu: the API accepts any positive integer, so a stored value like
+    // 45 has no preset. Show it explicitly, selected, so the browser never
+    // silently commits the first option over the user's value. It disappears
+    // as soon as a real preset is picked.
     if (!items.some(it => it.value === cur))
       items.unshift({ value: cur, label: "Custom (" + cur + " min)" });
     for (const it of items) {

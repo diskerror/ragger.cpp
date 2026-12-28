@@ -3,8 +3,14 @@
 ## Unreleased
 
 ### Work Pace
-- `episode_idle_minutes` accepts `fast` (20), `med`/`medium` (50) and `slow`
-  (90) as well as any positive integer; invalid input resolves to medium.
+- The dashboard offers `episode_idle_minutes` as named work-pace presets —
+  Fast (20), Medium (50) and Slow (90) — while the setting itself stays a
+  plain integer number of minutes. The names live only in the dashboard's own
+  code: the API, the CLI and the settings row know nothing but integers, so a
+  stored value is always readable by an older build, and changing what a pace
+  means is a one-line edit in one file. A value that matches no preset (set by
+  API or CLI) is shown as `Custom (N min)` rather than being silently
+  overwritten.
   **The shipped default moves from 15 to 50** — anyone who never set the key
   gets different episode segmentation from this release. A value already
   stored in the DB is untouched.

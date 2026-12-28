@@ -25,7 +25,6 @@ namespace fs = std::filesystem;
 // W1 helper — defined in src/config_access.cpp (not exported in a header:
 // only the validator and apply paths inside that TU use it; the test links
 // against it directly to pin the resolution table).
-namespace ragger { int resolve_work_pace(std::string_view); }
 
 // -----------------------------------------------------------------------
 // New tests
@@ -657,76 +656,55 @@ void x68_warn_when_window_not_below_episode_idle() {
     std::println(" OK");
 }
 
-// W1: Work Pace — episode_idle_minutes keeps storing minutes as an integer
-// but accepts the names fast (20), med/medium (50) and slow (90), plus any
-// positive integer; unparseable or non-positive input resolves to medium (50).
-void x70_work_pace_named_presets() {
-    std::print("  x70_work_pace_named_presets...\n");
+// W1/W6: Work Pace — episode_idle_minutes is a plain positive-integer
+// setting. The pace NAMES (fast/medium/slow) exist only in the dashboard's
+// own code: neither the API, the CLI nor the schema knows them, so the stored
+// row is always a number an older binary can still parse.
+void x70_work_pace_integer_only() {
+    std::print("  x70_work_pace_integer_only...\n");
 
-    // Schema row: still Integer/Live, new default, new named-preset options.
+    // Schema row: Integer/Live, new default, and NO options — a name map in
+    // the schema would be a second place to change a pace value.
     const auto* meta = ragger::lang::config_meta("episode_idle_minutes");
     CHECK(meta != nullptr);
     if (meta) {
         CHECK(meta->type == ragger::lang::CfgType::Integer);
         CHECK(meta->edit == ragger::lang::CfgEdit::Live);
         CHECK(meta->default_value == std::string_view("50"));
-        CHECK(meta->options == std::string_view("fast=20,medium=50,slow=90"));
+        CHECK(meta->options.empty());
     }
 
     // Struct default must agree with the schema default (fresh-install drift).
     CHECK(ragger::default_config().episode_idle_minutes == 50);
 
-    // resolve_work_pace resolution table (Check 1).
-    CHECK(ragger::resolve_work_pace("fast")   == 20);
-    CHECK(ragger::resolve_work_pace("FAST")   == 20);
-    CHECK(ragger::resolve_work_pace(" Fast ") == 20);
-    CHECK(ragger::resolve_work_pace("med")    == 50);
-    CHECK(ragger::resolve_work_pace("medium") == 50);
-    CHECK(ragger::resolve_work_pace("slow")   == 90);
-    CHECK(ragger::resolve_work_pace("20")     == 20);
-    CHECK(ragger::resolve_work_pace("45")     == 45);
-    CHECK(ragger::resolve_work_pace("1")      == 1);
-    CHECK(ragger::resolve_work_pace("0")      == 50);
-    CHECK(ragger::resolve_work_pace("-5")     == 50);
-    CHECK(ragger::resolve_work_pace("abc")    == 50);
-    CHECK(ragger::resolve_work_pace("50min")  == 50);
+    // Integers are accepted; a preset NAME is rejected like any other
+    // non-integer, so it can never reach the settings row.
+    CHECK(ragger::validate_config_value("episode_idle_minutes", "45").has_value());
+    CHECK(!ragger::validate_config_value("episode_idle_minutes", "fast").has_value());
+    CHECK(!ragger::validate_config_value("episode_idle_minutes", "slow").has_value());
+    CHECK(!ragger::validate_config_value("episode_idle_minutes", "abc").has_value());
 
-    // Direct validate + apply calls (Check 2): names are accepted, never
-    // rejected, and land as resolved integers.
-    CHECK(ragger::validate_config_value("episode_idle_minutes", "fast").has_value());
     ragger::Config scratch;
-    auto ar = ragger::apply_config_value(scratch, "episode_idle_minutes", "fast", false);
+    auto ar = ragger::apply_config_value(scratch, "episode_idle_minutes", "45", false);
     CHECK(ar.has_value());
-    CHECK(scratch.episode_idle_minutes == 20);
+    CHECK(scratch.episode_idle_minutes == 45);
 
-    // Through validate_config_value + apply_config_value (Check 2): names,
-    // off-menu integers, and invalid input all resolve, never reject.
+    // Through the DB overlay: a stored integer lands as itself.
     const std::string db = ragger::config().resolved_db_path();
     ragger::UserStore store(db);
-    auto set_pace = [&](std::string_view v, int expect) {
-        store.set_setting("episode_idle_minutes", std::string(v));
-        ragger::reload_config();
-        CHECK(ragger::config().episode_idle_minutes == expect);
-    };
-    set_pace("fast", 20);
-    set_pace("slow", 90);
-    set_pace("abc", 50);
-    set_pace("45", 45);
-
-    // GET /config entry (Check 3): non-empty options on the Integer row, and
-    // value is the resolved integer as a string, never a name.
-    store.set_setting("episode_idle_minutes", "fast");
+    store.set_setting("episode_idle_minutes", "90");
     ragger::reload_config();
+    CHECK(ragger::config().episode_idle_minutes == 90);
+
+    // GET /config: no options array, and the value is the plain integer.
     const auto j = ragger::build_config_json(ragger::config());
     const nlohmann::json* entry = nullptr;
     for (const auto& e : j["config"])
         if (e["key"] == "episode_idle_minutes") entry = &e;
     CHECK(entry != nullptr);
     if (entry) {
-        CHECK(entry->contains("options"));
-        CHECK(entry->at("options").is_array());
-        CHECK(!entry->at("options").empty());
-        CHECK(entry->at("value") == "20");
+        CHECK(!entry->contains("options"));
+        CHECK(entry->at("value") == "90");
     }
 
     store.set_setting("episode_idle_minutes", "");
@@ -807,7 +785,7 @@ int main() {
     p9b_test_reload_config_episode_keys();
     x68_soft_close_minutes_default_and_override();
     x68_warn_when_window_not_below_episode_idle();
-    x70_work_pace_named_presets();
+    x70_work_pace_integer_only();
     x69_manual_compaction_wait_default_and_override();
     p9a_test_config_snapshots();
     test_catch_up_batch_size_default();
