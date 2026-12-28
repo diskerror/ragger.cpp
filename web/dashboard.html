@@ -1091,6 +1091,34 @@ function buildControl(entry) {
     return sel;
   }
 
+  // Integer + non-empty options = named presets (schema contract, e.g.
+  // episode_idle_minutes "fast=20,medium=50,slow=90" served as
+  // [{name, value}]): render a popup instead of the text box. The committed
+  // value is the preset's integer — the server stores minutes, never names.
+  if (t === "integer" && Array.isArray(entry.options) && entry.options.length) {
+    const sel = document.createElement("select");
+    sel.disabled = locked;
+    const cur = String(entry.value);
+    const items = entry.options.map(o => ({
+      value: String(o.value),
+      label: o.name.charAt(0).toUpperCase() + o.name.slice(1),
+    }));
+    // Off-menu: the API/CLI accept any positive integer, so a stored value
+    // like 45 has no preset. Show it explicitly, selected, so the browser
+    // never silently commits the first option over the user's value. The
+    // item disappears as soon as a real preset is picked.
+    if (!items.some(it => it.value === cur))
+      items.unshift({ value: cur, label: "Custom (" + cur + " min)" });
+    for (const it of items) {
+      const o = document.createElement("option");
+      o.value = it.value; o.textContent = it.label;
+      if (it.value === cur) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.onchange = () => commit(entry, sel.value, sel);
+    return sel;
+  }
+
   if (t === "text") {
     const ta = document.createElement("textarea");
     ta.rows = 4; ta.value = entry.value; ta.disabled = locked;

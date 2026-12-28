@@ -120,8 +120,8 @@ SCHEMA = [
     # housekeeping
     ("housekeeping_interval", "housekeeping", "Housekeeping Interval (sec)", "integer", "live", "60", "",
      "Seconds between passes (0 disables)."),
-    ("episode_idle_minutes", "housekeeping", "Episode Idle Minutes", "integer", "live", "15", "",
-     "Idle gap (min) that closes an episode."),
+    ("episode_idle_minutes", "housekeeping", "Episode Idle Minutes", "integer", "live", "50", "fast=20,medium=50,slow=90",
+     "Idle gap (minutes) that closes an episode of work within a session. Accepts the preset names fast (20), medium (50, or 'med') and slow (90), or any positive integer of minutes; anything else resolves to medium (50)."),
     ("episode_threshold", "housekeeping", "Episode Topic Threshold", "float", "live", "0.2", "",
      "Similarity below which a change of subject starts a new episode."),
     ("catch_up_batch_size", "housekeeping", "Catch-up Batch Size", "integer", "live", "8", "",
@@ -154,6 +154,13 @@ def entry_json(row):
     }
     if typ == "enum":
         e["options"] = [o for o in options.split(",") if o]
+    elif typ == "integer" and options:
+        # Integer + non-empty options = named presets; same shape as the
+        # C++ config_entry_json: [{"name": ..., "value": ...}].
+        e["options"] = [
+            {"name": tok.split("=", 1)[0], "value": int(tok.split("=", 1)[1])}
+            for tok in options.split(",") if tok
+        ]
     return e
 
 
