@@ -49,7 +49,7 @@ Ask your AI agent:
 ## What Bad Looks Like
 
 - Positive queries miss their target → possible embedding model issue,
-  chunking too aggressive, or BM25 index stale (`ragger rebuild-bm25`)
+  chunking too aggressive, or the text index stale (`ragger reindex all`)
 - Negative queries return high-scoring results → possible over-fitting
   in embeddings or chunk text too generic
 
