@@ -206,12 +206,15 @@ struct Config {
     int   housekeeping_interval  = 60;      // seconds; 0 = disabled, <10 clamped to 10
     int   summary_pause_minutes  = 20;      // DEPRECATED alias for episode_idle_minutes (kept one release)
     // Idle gap (minutes) after a session's last turn that closes the current
-    // episode (and, Phase 2, triggers the session/project rollups). Any
-    // positive integer; no range clamp (ridiculous values are the user's
-    // business — consistent with Ragger's retention philosophy). Default 15,
-    // modelling the walk-away-and-return rhythm. Supersedes summary_pause_minutes,
-    // which is accepted as a deprecated alias when this key is unset.
-    int   episode_idle_minutes   = 15;
+    // episode (and, Phase 2, triggers the session/project rollups). Accepts
+    // the named presets fast (20), med/medium (50) and slow (90), or any
+    // positive integer; unparseable or non-positive input resolves to medium.
+    // No range clamp (ridiculous values are the user's business — consistent
+    // with Ragger's retention philosophy). Default 50 (medium), modelling the
+    // walk-away-and-return rhythm; must agree with the schema default in
+    // lang/en.h. Supersedes summary_pause_minutes, which is accepted as a
+    // deprecated alias when this key is unset.
+    int   episode_idle_minutes   = 50;
     // X68: minutes of silence after which an open turn is BUILT (soft close)
     // from its staged messages, so summaries and episodes can proceed while
     // the messages themselves survive until a hard close (next user message,

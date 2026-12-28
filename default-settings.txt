@@ -132,9 +132,11 @@ log_max_age_days = 14    # delete rotated backups older than this many
 # =====================================================================
 [housekeeping]
 housekeeping_interval = 60    # seconds between passes (0 disables)
-episode_idle_minutes  = 15    # idle gap (min) that closes an episode of work
+episode_idle_minutes  = 50    # idle gap (min) that closes an episode of work
                               # within a session (also drives session/project
-                              # rollups). Any positive int; default 15.
+                              # rollups). Accepts the preset names fast (20),
+                              # med/medium (50) and slow (90), or any positive
+                              # int; default 50 (medium).
 turn_soft_close_minutes = 10  # minutes of silence after which an open turn is
                               # built (soft close) from its staged messages so
                               # summaries and episodes can proceed; the messages

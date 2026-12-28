@@ -160,6 +160,37 @@ bool parse_float_strict(std::string_view v, double& out) {
 
 } // namespace
 
+// W1 (Work Pace): returns the resolved minute value for any
+// episode_idle_minutes input. Shared by the validator and the apply path so
+// they can never disagree. Never fails: unparseable or non-positive input
+// resolves to medium (50). The empty string is NOT this helper's business —
+// across the config system an empty value means "reset to default", handled
+// before any per-key parsing.
+int resolve_work_pace(std::string_view raw) {
+    constexpr int kMedium = 50;
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())))
+        raw.remove_prefix(1);
+    while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())))
+        raw.remove_suffix(1);
+    if (raw.empty()) return kMedium;   // defensive; callers handle "" upstream
+
+    // Named presets, case-insensitive.
+    std::string lower(raw);
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower == "fast") return 20;
+    if (lower == "med" || lower == "medium") return kMedium;
+    if (lower == "slow") return 90;
+
+    // A bare positive integer is taken as literal minutes (off-menu is legal).
+    int n = 0;
+    const char* first = lower.data();
+    const char* last = lower.data() + lower.size();
+    auto [p, ec] = std::from_chars(first, last, n);
+    if (ec == std::errc{} && p == last && n > 0) return n;
+    return kMedium;
+}
+
 std::optional<std::string> get_config_value(const Config& cfg, std::string_view key) {
     const ConfigMeta* meta = lang::config_meta(key);
     if (!meta) return std::nullopt;
@@ -231,6 +262,34 @@ nlohmann::json config_entry_json(const lang::ConfigMeta& m,
             pos = c + 1;
         }
         j["options"] = opts;
+    } else if (m.type == CfgType::Integer && !m.options.empty()) {
+        // Integer + non-empty options = named presets ("fast=20,medium=50,
+        // slow=90"): the dashboard needs the name<->minutes mapping and the
+        // schema is the only place both server and dashboard already read.
+        // Served as [{"name": ..., "value": ...}] — W2's popup consumes this
+        // shape; keep the two steps consistent.
+        nlohmann::json opts = nlohmann::json::array();
+        std::string_view o = m.options;
+        size_t pos = 0;
+        while (pos <= o.size()) {
+            size_t c = o.find(',', pos);
+            std::string_view tok = (c == std::string_view::npos)
+                ? o.substr(pos) : o.substr(pos, c - pos);
+            if (!tok.empty()) {
+                size_t eq = tok.find('=');
+                if (eq != std::string_view::npos) {
+                    int val = 0;
+                    auto [p, ec] = std::from_chars(tok.data() + eq + 1,
+                                                   tok.data() + tok.size(), val);
+                    if (ec == std::errc{} && p == tok.data() + tok.size())
+                        opts.push_back({{"name",  std::string(tok.substr(0, eq))},
+                                        {"value", val}});
+                }
+            }
+            if (c == std::string_view::npos) break;
+            pos = c + 1;
+        }
+        j["options"] = opts;
     }
     if (!m.depends_on.empty()) {
         j["depends_on"] = std::string(m.depends_on);
@@ -262,6 +321,11 @@ std::expected<void, ConfigSetError> validate_config_value(std::string_view key,
             return {};
         }
         case CfgType::Integer: {
+            // Work Pace (W1): episode_idle_minutes accepts named presets and
+            // any input at all — the apply path resolves through
+            // resolve_work_pace, which never fails (invalid or non-positive
+            // input resolves to medium), so there is nothing to reject here.
+            if (key == "episode_idle_minutes") return {};
             long n;
             if (!parse_int_strict(value, n))
                 return std::unexpected(ConfigSetError::InvalidValue);
@@ -332,8 +396,14 @@ std::expected<ConfigSetResult, ConfigSetError> apply_config_value(
         bool b; parse_bool_strict(eff, b);
         cfg.*(it->second) = b;
     } else if (auto it = int_fields().find(key); it != int_fields().end()) {
-        long n{}; parse_int_strict(eff, n);
-        cfg.*(it->second) = static_cast<int>(n);
+        if (key == "episode_idle_minutes") {
+            // Work Pace (W1): same helper the validator defers to, so the
+            // two paths can never disagree on a name or an integer.
+            cfg.*(it->second) = resolve_work_pace(eff);
+        } else {
+            long n{}; parse_int_strict(eff, n);
+            cfg.*(it->second) = static_cast<int>(n);
+        }
     } else if (auto it = float_fields().find(key); it != float_fields().end()) {
         double d{}; parse_float_strict(eff, d);
         cfg.*(it->second) = static_cast<float>(d);

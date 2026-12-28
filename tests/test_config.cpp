@@ -22,6 +22,11 @@
 
 namespace fs = std::filesystem;
 
+// W1 helper — defined in src/config_access.cpp (not exported in a header:
+// only the validator and apply paths inside that TU use it; the test links
+// against it directly to pin the resolution table).
+namespace ragger { int resolve_work_pace(std::string_view); }
+
 // -----------------------------------------------------------------------
 // New tests
 // -----------------------------------------------------------------------
@@ -627,7 +632,7 @@ void x68_warn_when_window_not_below_episode_idle() {
     std::vector<std::string> warns;
     auto saved = Diskerror::Logger::warn;
     Diskerror::Logger::warn = [&](const std::string& m) { warns.push_back(m); };
-    store.set_setting("turn_soft_close_minutes", "20");   // >= episode_idle_minutes (15)
+    store.set_setting("turn_soft_close_minutes", "60");   // >= episode_idle_minutes (default 50; W1 moved the default 15 -> 50, so the fixture moved above it to keep violating the rule)
     CHECK(ragger::reload_config() == 1);
     Diskerror::Logger::warn = saved;
 
@@ -636,8 +641,8 @@ void x68_warn_when_window_not_below_episode_idle() {
         if (m.find("turn_soft_close_minutes") != std::string::npos &&
             m.find("episode_idle_minutes") != std::string::npos) logged = true;
     CHECK(logged);
-    CHECK(ragger::config().turn_soft_close_minutes == 20);   // nothing was adjusted
-    CHECK(ragger::config().episode_idle_minutes == 15);
+    CHECK(ragger::config().turn_soft_close_minutes == 60);   // nothing was adjusted
+    CHECK(ragger::config().episode_idle_minutes == 50);
 
     // A window below the idle gap logs nothing.
     warns.clear();
@@ -650,6 +655,84 @@ void x68_warn_when_window_not_below_episode_idle() {
 
     store.set_setting("turn_soft_close_minutes", "");
     CHECK(ragger::reload_config() == 1);
+    std::println(" OK");
+}
+
+// W1: Work Pace — episode_idle_minutes keeps storing minutes as an integer
+// but accepts the names fast (20), med/medium (50) and slow (90), plus any
+// positive integer; unparseable or non-positive input resolves to medium (50).
+void x70_work_pace_named_presets() {
+    std::print("  x70_work_pace_named_presets...\n");
+
+    // Schema row: still Integer/Live, new default, new named-preset options.
+    const auto* meta = ragger::lang::config_meta("episode_idle_minutes");
+    CHECK(meta != nullptr);
+    if (meta) {
+        CHECK(meta->type == ragger::lang::CfgType::Integer);
+        CHECK(meta->edit == ragger::lang::CfgEdit::Live);
+        CHECK(meta->default_value == std::string_view("50"));
+        CHECK(meta->options == std::string_view("fast=20,medium=50,slow=90"));
+    }
+
+    // Struct default must agree with the schema default (fresh-install drift).
+    CHECK(ragger::default_config().episode_idle_minutes == 50);
+
+    // resolve_work_pace resolution table (Check 1).
+    CHECK(ragger::resolve_work_pace("fast")   == 20);
+    CHECK(ragger::resolve_work_pace("FAST")   == 20);
+    CHECK(ragger::resolve_work_pace(" Fast ") == 20);
+    CHECK(ragger::resolve_work_pace("med")    == 50);
+    CHECK(ragger::resolve_work_pace("medium") == 50);
+    CHECK(ragger::resolve_work_pace("slow")   == 90);
+    CHECK(ragger::resolve_work_pace("20")     == 20);
+    CHECK(ragger::resolve_work_pace("45")     == 45);
+    CHECK(ragger::resolve_work_pace("1")      == 1);
+    CHECK(ragger::resolve_work_pace("0")      == 50);
+    CHECK(ragger::resolve_work_pace("-5")     == 50);
+    CHECK(ragger::resolve_work_pace("abc")    == 50);
+    CHECK(ragger::resolve_work_pace("50min")  == 50);
+
+    // Direct validate + apply calls (Check 2): names are accepted, never
+    // rejected, and land as resolved integers.
+    CHECK(ragger::validate_config_value("episode_idle_minutes", "fast").has_value());
+    ragger::Config scratch;
+    auto ar = ragger::apply_config_value(scratch, "episode_idle_minutes", "fast", false);
+    CHECK(ar.has_value());
+    CHECK(scratch.episode_idle_minutes == 20);
+
+    // Through validate_config_value + apply_config_value (Check 2): names,
+    // off-menu integers, and invalid input all resolve, never reject.
+    const std::string db = ragger::config().resolved_db_path();
+    ragger::UserStore store(db);
+    auto set_pace = [&](std::string_view v, int expect) {
+        store.set_setting("episode_idle_minutes", std::string(v));
+        ragger::reload_config();
+        CHECK(ragger::config().episode_idle_minutes == expect);
+    };
+    set_pace("fast", 20);
+    set_pace("slow", 90);
+    set_pace("abc", 50);
+    set_pace("45", 45);
+
+    // GET /config entry (Check 3): non-empty options on the Integer row, and
+    // value is the resolved integer as a string, never a name.
+    store.set_setting("episode_idle_minutes", "fast");
+    ragger::reload_config();
+    const auto j = ragger::build_config_json(ragger::config());
+    const nlohmann::json* entry = nullptr;
+    for (const auto& e : j["config"])
+        if (e["key"] == "episode_idle_minutes") entry = &e;
+    CHECK(entry != nullptr);
+    if (entry) {
+        CHECK(entry->contains("options"));
+        CHECK(entry->at("options").is_array());
+        CHECK(!entry->at("options").empty());
+        CHECK(entry->at("value") == "20");
+    }
+
+    store.set_setting("episode_idle_minutes", "");
+    CHECK(ragger::reload_config() == 1);          // back to the shipped default
+    CHECK(ragger::config().episode_idle_minutes == 50);
     std::println(" OK");
 }
 
@@ -725,6 +808,7 @@ int main() {
     p9b_test_reload_config_episode_keys();
     x68_soft_close_minutes_default_and_override();
     x68_warn_when_window_not_below_episode_idle();
+    x70_work_pace_named_presets();
     x69_manual_compaction_wait_default_and_override();
     p9a_test_config_snapshots();
     test_catch_up_batch_size_default();
