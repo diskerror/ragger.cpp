@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## v0.17.1.2
+
+Finishes the configuration surface around the 0.17.1 episode work: the idle gap
+becomes a choice you can make in words, two settings that never had a reason to
+be off are retired, and the summarizer field suggests models that were actually
+measured.
 
 ### Work Pace
 - The dashboard offers `episode_idle_minutes` as named work-pace presets —
