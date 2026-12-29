@@ -129,6 +129,60 @@ void test_normalize_embedded_in_longer_text(ragger::Embedder& emb) {
     std::println(" OK");
 }
 
+// v0.17.1.3: choose_onnx_files — the pre-flight that decides whether a
+// HuggingFace repo can be used by the internal engine at all. Pure, so it is
+// tested against file lists taken from real repos rather than the network.
+void test_choose_onnx_files() {
+    std::println("  test_choose_onnx_files...");
+    using ragger::choose_onnx_files;
+
+    // The shape that caused the bug: Qwen/Qwen3-Embedding-0.6B ships
+    // safetensors only. Must be refused with a reason naming the cause, and
+    // must NOT be reported as a download failure.
+    {
+        auto p = choose_onnx_files({"config.json", "tokenizer.json",
+                                    "model.safetensors", "1_Pooling/config.json"});
+        CHECK(p.model.empty());
+        CHECK(p.data.empty());
+        CHECK(p.reason.find("no ONNX export") != std::string::npos);
+        CHECK(p.candidates.empty());
+    }
+    // Standard sentence-transformers export.
+    {
+        auto p = choose_onnx_files({"config.json", "tokenizer.json", "onnx/model.onnx"});
+        CHECK(p.model == "onnx/model.onnx");
+        CHECK(p.data.empty());
+        CHECK(p.reason.empty());
+    }
+    // Root-level export, and onnx/ wins when both exist.
+    {
+        auto p = choose_onnx_files({"model.onnx", "tokenizer.json"});
+        CHECK(p.model == "model.onnx");
+        auto q = choose_onnx_files({"model.onnx", "onnx/model.onnx"});
+        CHECK(q.model == "onnx/model.onnx");
+    }
+    // Over 2 GB: the sidecar holds the weights, so it must come too.
+    {
+        auto p = choose_onnx_files({"onnx/model.onnx", "onnx/model.onnx_data"});
+        CHECK(p.model == "onnx/model.onnx");
+        CHECK(p.data == "onnx/model.onnx_data");
+    }
+    // A single variant is unambiguous, so use it.
+    {
+        auto p = choose_onnx_files({"onnx/model_quantized.onnx", "tokenizer.json"});
+        CHECK(p.model == "onnx/model_quantized.onnx");
+    }
+    // Several variants and no plain model.onnx: choosing would silently pick
+    // a precision for the user, so refuse and list what is there.
+    {
+        auto p = choose_onnx_files({"onnx/model_fp16.onnx", "onnx/model_quantized.onnx"});
+        CHECK(p.model.empty());
+        CHECK(p.candidates.size() == 2);
+        CHECK(p.reason.find("variants") != std::string::npos);
+    }
+    std::println(" OK");
+}
+
 // PHASE2 Step 5: is_safe_model_repo (C §1.6).
 void test_is_safe_model_repo() {
     std::println("  test_is_safe_model_repo...");
@@ -152,7 +206,8 @@ int main() {
     TestEnv env("path_normalization");  // must be first: isolates from ~/.ragger
     std::println("Running path normalization tests:");
 
-    test_is_safe_model_repo();  // pure function — before the model gate
+    test_is_safe_model_repo();   // pure function — before the model gate
+    test_choose_onnx_files();    // pure function — before the model gate
 
     auto cfg = ragger::config();
     assert(cfg.normalize_home_path == true);

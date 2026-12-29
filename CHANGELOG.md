@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.17.1.3
+
+Model downloading: stop offering models that cannot be downloaded, and stop
+leaving wreckage behind when one fails.
+
+### Model download
+- **The HuggingFace search now filters on the repo's actual files.** HF accepts
+  `library=onnx` and then ignores it once a search term is present, so the list
+  was offering GGUF, FP8, NVFP4 and plain safetensors repos — none of which the
+  internal engine can load. Results are now checked for a real `.onnx` file and
+  the rest are dropped.
+- **A download is pre-flighted before anything is written.** The repo's file
+  list decides whether an ONNX export exists; if it does not, the error says so
+  ("this repository has no ONNX export") instead of "failed to download
+  model.onnx", which read like a network fault.
+- **A failed download no longer leaves a half-model.** Previously the metadata
+  files landed first, so a repo without ONNX left a directory holding
+  `config.json`, `tokenizer.json` and an empty `onnx/` — enough to look like a
+  model, not enough to be one. The destination is now removed unless every
+  required file arrived.
+- **Models over 2 GB work.** ONNX stores weights above that limit in a
+  `.onnx_data` sidecar; only the stub was being fetched. The sidecar is now
+  downloaded with it, and a missing one is an error rather than a model that
+  loads and fails at inference.
+- Variant-only repos (`model_fp16.onnx`, `model_quantized.onnx`, no plain
+  `model.onnx`) are reported with the variants named, rather than one being
+  chosen silently — the choice changes precision and belongs to the user.
+
 ## v0.17.1.2
 
 Finishes the configuration surface around the 0.17.1 episode work: the idle gap

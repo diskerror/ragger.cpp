@@ -3,6 +3,7 @@
  */
 #include "util/fs.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -188,6 +189,49 @@ bool is_safe_model_repo(std::string_view repo) {
         return true;
     };
     return part_ok(provider) && part_ok(model);
+}
+
+OnnxPick choose_onnx_files(const std::vector<std::string>& repo_files) {
+    OnnxPick pick;
+
+    auto has = [&](std::string_view name) {
+        return std::find(repo_files.begin(), repo_files.end(), name) != repo_files.end();
+    };
+
+    // Every .onnx in the repo, for the preference walk and the error text.
+    for (const auto& f : repo_files) {
+        if (f.size() > 5 && f.compare(f.size() - 5, 5, ".onnx") == 0)
+            pick.candidates.push_back(f);
+    }
+
+    if (pick.candidates.empty()) {
+        // The common case behind a failed download: a repo that only ships
+        // safetensors. Say that, rather than "failed to download model.onnx",
+        // which reads like a network problem.
+        pick.reason = "this repository has no ONNX export (the internal engine "
+                      "needs one). Use the external engine for it, or choose a "
+                      "repository that publishes ONNX.";
+        return pick;
+    }
+
+    if (has("onnx/model.onnx"))      pick.model = "onnx/model.onnx";
+    else if (has("model.onnx"))      pick.model = "model.onnx";
+    else if (pick.candidates.size() == 1) pick.model = pick.candidates.front();
+    else {
+        // Variants only (quantized, fp16, arch-specific). Picking one for the
+        // user would silently change precision, so name them and stop.
+        pick.reason = "this repository publishes no plain model.onnx, only "
+                      "variants. Download the one you want manually into the "
+                      "models directory.";
+        return pick;
+    }
+
+    // External-data sidecar: ONNX splits weights out above 2 GB, and the
+    // .onnx file alone is an unusable stub.
+    const std::string sidecar = pick.model + "_data";
+    if (has(sidecar)) pick.data = sidecar;
+
+    return pick;
 }
 
 } // namespace ragger

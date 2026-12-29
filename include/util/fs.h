@@ -65,4 +65,24 @@ std::string archive_db_files(const std::string& db_path,
 /// access. (C §1.6)
 bool is_safe_model_repo(std::string_view repo);
 
+/// Result of choosing which files to fetch for an ONNX embedding model.
+/// `model` is empty when the repo has no usable ONNX export; `reason` then
+/// explains why, for the user, and `candidates` lists any .onnx files that
+/// were present but not auto-selectable.
+struct OnnxPick {
+    std::string model;                      ///< repo-relative .onnx to fetch
+    std::string data;                       ///< external-data sidecar, or ""
+    std::string reason;                     ///< set only when model is empty
+    std::vector<std::string> candidates;    ///< .onnx files seen, when ambiguous
+};
+
+/// Choose the ONNX file to download from a HuggingFace repo's file list.
+/// Pure — takes the repo-relative filenames and decides; no network, no
+/// filesystem. Preference order: onnx/model.onnx, then model.onnx. If
+/// neither exists but exactly one *.onnx does, that one is used. More than
+/// one leaves the choice to the user (ambiguous). A matching ".onnx_data"
+/// sidecar is reported in `data` — models above 2 GB store their weights
+/// there and are unusable without it.
+OnnxPick choose_onnx_files(const std::vector<std::string>& repo_files);
+
 } // namespace ragger

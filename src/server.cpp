@@ -1167,7 +1167,13 @@ struct Server::Impl {
             auto fetch_hf = [&](const std::string& tag) -> json {
                 std::string url = "https://huggingface.co/api/models?"
                     "pipeline_tag=" + tag +
-                    "&library=onnx&sort=downloads&direction=-1&limit=20";
+                    "&library=onnx&sort=downloads&direction=-1&limit=20"
+                    // full=true returns each repo's file list. HuggingFace
+                    // IGNORES library=onnx once a search term is present —
+                    // it happily returns GGUF, FP8 and plain safetensors
+                    // repos — so the tag cannot be trusted and the files are
+                    // checked directly below.
+                    "&full=true";
                 if (!query.empty()) url += "&search=" + query;
                 CURL* curl = curl_easy_init();
                 if (!curl) return json::array();
@@ -1194,6 +1200,17 @@ struct Server::Impl {
                 for (const auto& m : fetch_hf(tag)) {
                     std::string mid = m.value("modelId", "");
                     if (mid.empty() || seen.count(mid)) continue;
+                    // Offer only what this engine can actually load. Listing a
+                    // safetensors or GGUF repo just moves the failure to the
+                    // download button, which is where it was being discovered.
+                    std::vector<std::string> files;
+                    if (m.contains("siblings")) {
+                        for (const auto& s : m["siblings"])
+                            if (s.contains("rfilename"))
+                                files.push_back(s["rfilename"].get<std::string>());
+                    }
+                    const auto pick = choose_onnx_files(files);
+                    if (pick.model.empty() && pick.candidates.empty()) continue;
                     seen.insert(mid);
                     results.push_back(json{
                         {"id", mid},
@@ -1248,9 +1265,6 @@ struct Server::Impl {
                 return;
             }
 
-            std::filesystem::create_directories(dest);
-            std::filesystem::create_directories(dest + "/onnx");
-
             auto dl = [&](const std::string& remote, const std::string& local) -> bool {
                 CURL* curl = curl_easy_init();
                 if (!curl) return false;
@@ -1272,6 +1286,70 @@ struct Server::Impl {
                 return true;
             };
 
+            // PRE-FLIGHT: ask HuggingFace what the repo actually contains
+            // before creating anything on disk. Downloading first and failing
+            // at model.onnx left a directory holding config + tokenizer and an
+            // empty onnx/ — a half-model the user then has to find and delete,
+            // reported only as "failed to download model.onnx", which reads
+            // like a network fault rather than "this repo ships safetensors".
+            std::vector<std::string> repo_files;
+            {
+                std::string api_url = "https://huggingface.co/api/models/" + repo;
+                std::string buf;
+                CURL* curl = curl_easy_init();
+                if (curl) {
+                    curl_easy_setopt(curl, CURLOPT_URL, api_url.c_str());
+                    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+                    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+                    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buf);
+                    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
+                        +[](char* p, size_t s, size_t n, void* ud) -> size_t {
+                            static_cast<std::string*>(ud)->append(p, s * n);
+                            return s * n;
+                        });
+                    CURLcode rc = curl_easy_perform(curl);
+                    long http = 0;
+                    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http);
+                    curl_easy_cleanup(curl);
+                    if (rc != CURLE_OK || http != 200) {
+                        respond_json(res, json{{"error",
+                            "Could not reach HuggingFace for " + repo +
+                            " (HTTP " + std::to_string(http) + ")."}}, 502);
+                        return;
+                    }
+                }
+                auto meta_json = json::parse(buf, nullptr, false);
+                if (meta_json.is_discarded() || !meta_json.contains("siblings")) {
+                    respond_json(res, json{{"error",
+                        "HuggingFace returned no file list for " + repo + "."}}, 502);
+                    return;
+                }
+                for (const auto& s : meta_json["siblings"]) {
+                    if (s.contains("rfilename"))
+                        repo_files.push_back(s["rfilename"].get<std::string>());
+                }
+            }
+
+            const auto pick = choose_onnx_files(repo_files);
+            if (pick.model.empty()) {
+                std::string msg = repo + ": " + pick.reason;
+                if (!pick.candidates.empty()) {
+                    msg += " Found:";
+                    for (const auto& c : pick.candidates) msg += " " + c;
+                }
+                respond_json(res, json{{"error", msg}}, 422);
+                return;
+            }
+
+            std::filesystem::create_directories(dest);
+            std::filesystem::create_directories(dest + "/onnx");
+            // Any failure from here leaves nothing behind.
+            bool ok = false;
+            struct Cleanup {
+                const std::string& dir; const bool& ok;
+                ~Cleanup() { if (!ok) { std::error_code ec; std::filesystem::remove_all(dir, ec); } }
+            } cleanup{dest, ok};
+
             // Download metadata files (small, quick).
             std::vector<std::string> meta = {
                 "config.json", "tokenizer.json", "tokenizer_config.json",
@@ -1282,18 +1360,24 @@ struct Server::Impl {
                 // Non-fatal — some models don't have all files.
             }
 
-            // Download model.onnx — try onnx/model.onnx first, fall back to root.
-            bool got_onnx = dl(hf_base + "/onnx/model.onnx", dest + "/onnx/model.onnx");
-            if (!got_onnx) {
-                // Try root-level model.onnx
-                got_onnx = dl(hf_base + "/model.onnx", dest + "/model.onnx");
+            // Fetch exactly the file the pre-flight chose, at the same
+            // repo-relative path, so an onnx/ export lands in onnx/.
+            if (!dl(hf_base + "/" + pick.model, dest + "/" + pick.model)) {
+                respond_json(res, json{{"error",
+                    "Failed to download " + pick.model + " from " + repo + "."}}, 502);
+                return;
             }
-
-            if (!got_onnx) {
-                                respond_json(res, json{{"error", "Failed to download model.onnx from " + repo}}, 502);
+            // Weights above 2 GB live in a sidecar; the .onnx alone is a stub
+            // that loads and then fails at inference.
+            if (!pick.data.empty() &&
+                !dl(hf_base + "/" + pick.data, dest + "/" + pick.data)) {
+                respond_json(res, json{{"error",
+                    "Downloaded " + pick.model + " but its weights file " +
+                    pick.data + " failed; the model would not run."}}, 502);
                 return;
             }
 
+            ok = true;   // keep the directory
             respond_json(res, json{{"status", "downloaded"}, {"path", repo}});
         }));
 
