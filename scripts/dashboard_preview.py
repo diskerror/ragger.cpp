@@ -72,8 +72,6 @@ SCHEMA = [
      "Number of search results returned by default."),
     ("default_min_score", "search", "Default Min Score", "float", "live", "0.4", "",
      "Minimum similarity score for results (0.0 - 1.0)."),
-    ("fts_enabled", "search", "FTS Enabled", "boolean", "live", "true", "",
-     "Enable BM25 keyword matching."),
     ("fts_weight", "search", "FTS Weight", "float", "live", "4", "",
      "Weight for keyword matching (ratio)."),
     ("vector_weight", "search", "Vector Weight", "float", "live", "8", "",
@@ -84,8 +82,6 @@ SCHEMA = [
      "TF-IDF weight for adjacent-word-pair (bigram) matches in the custom text index."),
     ("fts_w_metaphone", "search", "FTS Metaphone Weight", "float", "live", "1", "",
      "Weight for phonetic (Double Metaphone) matches relative to exact literal matches. 0 disables phonetic matching."),
-    ("fts_literal_enabled", "search", "FTS Literal Enabled", "boolean", "live", "true", "",
-     "Enable exact stemmed-literal term matching. Disable for DMP-only (phonetic-only) scoring."),
     ("max_search_limit", "search", "Max Search Limit", "integer", "locked", "0", "",
      "System ceiling on default_limit (0 = no ceiling)."),
     # summarizer
@@ -120,8 +116,8 @@ SCHEMA = [
     # housekeeping
     ("housekeeping_interval", "housekeeping", "Housekeeping Interval (sec)", "integer", "live", "60", "",
      "Seconds between passes (0 disables)."),
-    ("episode_idle_minutes", "housekeeping", "Episode Idle Minutes", "integer", "live", "15", "",
-     "Idle gap (min) that closes an episode."),
+    ("episode_idle_minutes", "housekeeping", "Episode Idle Minutes", "integer", "live", "50", "",
+     "Idle gap in minutes that closes an episode of work within a session. A positive integer; the dashboard offers it as named work-pace presets."),
     ("episode_threshold", "housekeeping", "Episode Topic Threshold", "float", "live", "0.2", "",
      "Similarity below which a change of subject starts a new episode."),
     ("catch_up_batch_size", "housekeeping", "Catch-up Batch Size", "integer", "live", "8", "",
@@ -154,6 +150,13 @@ def entry_json(row):
     }
     if typ == "enum":
         e["options"] = [o for o in options.split(",") if o]
+    elif typ == "integer" and options:
+        # Integer + non-empty options = named presets; same shape as the
+        # C++ config_entry_json: [{"name": ..., "value": ...}].
+        e["options"] = [
+            {"name": tok.split("=", 1)[0], "value": int(tok.split("=", 1)[1])}
+            for tok in options.split(",") if tok
+        ]
     return e
 
 

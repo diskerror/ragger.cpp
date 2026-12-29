@@ -875,9 +875,6 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     {"decision_supersede_threshold", "search", "Supersede Hint Threshold", CfgType::Float, CfgEdit::Live,
      "0.8", "",
      "When storing a decision, other active decisions whose embedding similarity to it reaches this value (0.0 - 1.0) are returned as possible_supersedes hints. Flag only — nothing is merged or changed."},
-    {"fts_enabled", "search", "FTS Enabled", CfgType::Boolean, CfgEdit::Live,
-     "true", "",
-     "Enable BM25 keyword matching alongside vector search."},
     {"fts_weight", "search", "FTS Weight", CfgType::Float, CfgEdit::Live,
      "4", "",
      "Weight for keyword matching. Weights are ratios and need not sum to 1.0 (\"3 and 7\" == \"0.3 and 0.7\")."},
@@ -893,9 +890,6 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     {"fts_w_metaphone", "search", "FTS Metaphone Weight", CfgType::Float, CfgEdit::Live,
      "1", "",
      "Weight applied to phonetic (Double Metaphone) term matches relative to exact stemmed-literal matches. 0 disables phonetic matching; 1 treats it as equal to literal."},
-    {"fts_literal_enabled", "search", "FTS Literal Enabled", CfgType::Boolean, CfgEdit::Live,
-     "true", "",
-     "Enable exact stemmed-literal term matching in the custom text index. Disable for DMP-only (phonetic-only) scoring without reindexing."},
 
     // ---- summarizer ----
     {"summarizer_model", "summarizer", "Model", CfgType::String, CfgEdit::Live,
@@ -923,8 +917,8 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
      "60", "",
      "Seconds between housekeeping passes (0 disables; values <10 clamp to 10)."},
     {"episode_idle_minutes", "housekeeping", "Episode Idle Minutes", CfgType::Integer, CfgEdit::Live,
-     "15", "",
-     "Idle gap (minutes) that closes an episode of work within a session."},
+     "50", "",
+     "Idle gap in minutes that closes an episode of work within a session. A positive integer; the dashboard offers it as named work-pace presets."},
     {"turn_soft_close_minutes", "housekeeping", "Turn Soft Close Minutes", CfgType::Integer, CfgEdit::Live,
      "10", "",
      "Minutes of silence after which an open turn is built from its messages so summaries and episodes can proceed. The messages are kept until the turn is closed for certain (next user message, manual compaction, session end). Keep this below Episode Idle Minutes."},
@@ -1040,6 +1034,22 @@ inline constexpr std::array<std::pair<std::string_view, std::string_view>, 15> C
  * 
  * NOT YET IMPLEMENTED: can be added per Reid's preference.
  */
-// Future: {"it's", {"it", "is"}}, {"we'll", {"we", "will"}}, etc.
+// Future: {"it's", {"it", "is"}}, {"we'll", {"it", "will"}}, etc.
+
+// =====================================================================
+// Recommended summarizer models
+// =====================================================================
+
+/**
+ * RECOMMENDED_SUMMARIZER_MODELS: Suggested, not enforced: the dashboard
+ * offers these (served on the summarizer_model config entry as `options`,
+ * rendered as a <datalist>) and still accepts any model name the user
+ * types. These two are the only models measured on this corpus — do not
+ * add others.
+ */
+inline constexpr std::array<std::string_view, 2> RECOMMENDED_SUMMARIZER_MODELS = {{
+    "qwen3-4b-instruct-2507",  // default; best measured coverage, ~4.3 GB
+    "llama-3.2-3b-instruct",   // lighter, ~2.6 GB
+}};
 
 } // namespace ragger::lang

@@ -93,13 +93,11 @@ independently configurable; hardcoded like every other Ragger path.
 |---------------------|---------|-----------------------------------------------------------------------------|
 | `default_limit`     | `5`     | Default result count.                                                       |
 | `default_min_score` | `0.4`   | Cosine floor for returned results.                                          |
-| `fts_enabled`      | `true`  | Blend the custom text-index score into the rank.                           |
 | `fts_weight`       | `4`     | Weight for the text-index signal (ratio, not percentage; integers preferred). |
 | `vector_weight`     | `8`     | Weight for the cosine signal.                                               |
 | `fts_w_unigram`     | `0.3`   | Text index's internal weight for single-word (unigram) term matches.        |
 | `fts_w_bigram`      | `0.7`   | Text index's internal weight for adjacent-word-pair (bigram) term matches.   |
 | `fts_w_metaphone`   | `1.0`   | Weight for phonetic (Double Metaphone) term matches relative to exact stemmed-literal matches. `0` disables phonetic matching; `1` treats it as equal to literal. |
-| `fts_literal_enabled` | `true` | Enable exact stemmed-literal term matching. Disable for DMP-only (phonetic-only) scoring — no reindex needed, it's a scoring-time flag. |
 | `max_search_limit`  | `0`     | Ceiling on client-requested `limit` for sub-users. `0` disables the cap.    |
 
 Weights are ratios; they're normalized internally. The default blend is
@@ -176,7 +174,7 @@ inference is down, so they never enter the backlog.
 | Key                     | Default | Description                                                                        |
 |-------------------------|---------|------------------------------------------------------------------------------------|
 | `housekeeping_interval` | `60`    | Seconds between background passes. `0` disables; values under 10 are clamped to 10.|
-| `episode_idle_minutes`  | `15`    | Idle gap (minutes) that closes an episode of work within a session, and drives session/project rollups. Any positive integer. |
+| `episode_idle_minutes`  | `50`    | Idle gap (minutes) that closes an episode of work within a session, and drives session/project rollups. Accepts `fast` (20), `med`/`medium` (50) and `slow` (90) as well as any positive integer; invalid input resolves to medium. |
 | `summary_pause_minutes` | `20`    | Deprecated alias for `episode_idle_minutes` — honored only when `episode_idle_minutes` is unset. |
 | `catch_up_batch_size`   | `10`    | Per-tick cap on unsummarized turns enqueued at once. Keeps a manual resummarize (nulling `summary_model_id` on a batch of `turn_summaries` rows via direct SQL) to a small, deliberate slice per housekeeping tick instead of redoing hundreds of inference calls at once. Any positive integer. |
 
@@ -401,12 +399,12 @@ at all:
 |--------|---------|
 | `score` | Raw vector cosine similarity — the absolute "how close in meaning" number, also what the API reports. |
 | `vec_score` | The **min-max-normalized** cosine that actually fed the blend (how it competed *within this result set*). |
-| `bm25_score` | Normalized custom-text-index contribution (TF-IDF over stemmed unigrams/bigrams, blended with Double Metaphone phonetic matches internally — see `fts_w_metaphone`), or **NULL** when `fts_enabled = false`. |
+| `bm25_score` | Normalized custom-text-index contribution (TF-IDF over stemmed unigrams/bigrams, blended with Double Metaphone phonetic matches internally — see `fts_w_metaphone`), or **NULL** when the query produced no keyword matches (the text-index signal did not contribute). |
 | `phon_score` | **Retired as an independent signal in v0.16** — always `NULL`/`-1`, kept only for schema/API compatibility with older `stats.db` rows. The phonetic contribution now lives *inside* `bm25_score` (see `fts_w_metaphone`). |
 | `blended` | The final weighted ranking value: `vector_weight·vec + fts_weight·bm25`. This is what actually ordered the results. |
 
-A **NULL** in `bm25_score` means that signal was switched off for
-the search (so you can `AVG()`/filter without a sentinel skewing the numbers); a
+A **NULL** in `bm25_score` means the text-index signal did not contribute for
+the search (no keyword matches, so you can `AVG()`/filter without a sentinel skewing the numbers); a
 real **0.0** means the signal was active but contributed nothing for that row.
 Because each signal is normalized to `[0,1]` before weighting, the columns are
 directly comparable — e.g. a hit with a low `vec` but a high `bm25` won mostly

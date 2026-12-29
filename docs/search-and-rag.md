@@ -136,17 +136,15 @@ Then tune the text index's own internal blend via `fts_w_unigram`,
 fts_w_unigram       = 0.3   # single-word matches
 fts_w_bigram        = 0.7   # adjacent-word-pair matches (rarer, more specific)
 fts_w_metaphone     = 1.0   # phonetic matches, relative to exact literal matches
-fts_literal_enabled = true  # set false for DMP-only (phonetic-only) scoring
 ```
 
 Weights are ratios (not percentages). They're normalized internally.
 Using integers avoids floating-point config parsing issues.
 
-**To disable the text index entirely, or just its phonetic layer:**
+**To drop the phonetic layer (keep literal matching):**
 
 ```ini
 [search]
-fts_enabled    = false   # turn off the text index altogether
 fts_w_metaphone = 0       # keep literal matching, drop phonetic matching
 ```
 
@@ -154,7 +152,7 @@ fts_w_metaphone = 0       # keep literal matching, drop phonetic matching
 
 Keyword relevance is computed by Ragger's own TF-IDF text index (see
 "Custom Text Index" above), not an external library — the internal knobs
-(`fts_w_unigram`, `fts_w_bigram`, `fts_w_metaphone`, `fts_literal_enabled`)
+(`fts_w_unigram`, `fts_w_bigram`, `fts_w_metaphone`)
 are the tuning surface, alongside the overall `fts_weight` blend weight.
 
 ## Chunking Strategy

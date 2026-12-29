@@ -22,6 +22,10 @@
 
 namespace fs = std::filesystem;
 
+// W1 helper — defined in src/config_access.cpp (not exported in a header:
+// only the validator and apply paths inside that TU use it; the test links
+// against it directly to pin the resolution table).
+
 // -----------------------------------------------------------------------
 // New tests
 // -----------------------------------------------------------------------
@@ -241,10 +245,10 @@ void test_bool_parsing_variants() {
         {
             std::ofstream f(path);
             f << "[server]\nport = 8432\n"
-              << "[search]\nfts_enabled = " << val << "\n";
+              << "[search]\ncapture_turns = " << val << "\n";
         }
         ragger::Config cfg = ragger::load_config(path).value();
-        assert(cfg.fts_enabled == expected);
+        assert(cfg.capture_turns == expected);
         fs::remove(path);
     };
 
@@ -294,7 +298,6 @@ void test_default_values() {
     assert(cfg.embedding_dimensions == 384);
     assert(cfg.default_search_limit == 5);
     assert(cfg.default_min_score == 0.6f);
-    assert(cfg.fts_enabled == true);
     assert(cfg.fts_weight == 4.0f);
     assert(cfg.vector_weight == 8.0f);
     assert(cfg.normalize_home_path == true);
@@ -627,7 +630,7 @@ void x68_warn_when_window_not_below_episode_idle() {
     std::vector<std::string> warns;
     auto saved = Diskerror::Logger::warn;
     Diskerror::Logger::warn = [&](const std::string& m) { warns.push_back(m); };
-    store.set_setting("turn_soft_close_minutes", "20");   // >= episode_idle_minutes (15)
+    store.set_setting("turn_soft_close_minutes", "60");   // >= episode_idle_minutes (default 50; W1 moved the default 15 -> 50, so the fixture moved above it to keep violating the rule)
     CHECK(ragger::reload_config() == 1);
     Diskerror::Logger::warn = saved;
 
@@ -636,8 +639,8 @@ void x68_warn_when_window_not_below_episode_idle() {
         if (m.find("turn_soft_close_minutes") != std::string::npos &&
             m.find("episode_idle_minutes") != std::string::npos) logged = true;
     CHECK(logged);
-    CHECK(ragger::config().turn_soft_close_minutes == 20);   // nothing was adjusted
-    CHECK(ragger::config().episode_idle_minutes == 15);
+    CHECK(ragger::config().turn_soft_close_minutes == 60);   // nothing was adjusted
+    CHECK(ragger::config().episode_idle_minutes == 50);
 
     // A window below the idle gap logs nothing.
     warns.clear();
@@ -650,6 +653,63 @@ void x68_warn_when_window_not_below_episode_idle() {
 
     store.set_setting("turn_soft_close_minutes", "");
     CHECK(ragger::reload_config() == 1);
+    std::println(" OK");
+}
+
+// W1/W6: Work Pace — episode_idle_minutes is a plain positive-integer
+// setting. The pace NAMES (fast/medium/slow) exist only in the dashboard's
+// own code: neither the API, the CLI nor the schema knows them, so the stored
+// row is always a number an older binary can still parse.
+void x70_work_pace_integer_only() {
+    std::print("  x70_work_pace_integer_only...\n");
+
+    // Schema row: Integer/Live, new default, and NO options — a name map in
+    // the schema would be a second place to change a pace value.
+    const auto* meta = ragger::lang::config_meta("episode_idle_minutes");
+    CHECK(meta != nullptr);
+    if (meta) {
+        CHECK(meta->type == ragger::lang::CfgType::Integer);
+        CHECK(meta->edit == ragger::lang::CfgEdit::Live);
+        CHECK(meta->default_value == std::string_view("50"));
+        CHECK(meta->options.empty());
+    }
+
+    // Struct default must agree with the schema default (fresh-install drift).
+    CHECK(ragger::default_config().episode_idle_minutes == 50);
+
+    // Integers are accepted; a preset NAME is rejected like any other
+    // non-integer, so it can never reach the settings row.
+    CHECK(ragger::validate_config_value("episode_idle_minutes", "45").has_value());
+    CHECK(!ragger::validate_config_value("episode_idle_minutes", "fast").has_value());
+    CHECK(!ragger::validate_config_value("episode_idle_minutes", "slow").has_value());
+    CHECK(!ragger::validate_config_value("episode_idle_minutes", "abc").has_value());
+
+    ragger::Config scratch;
+    auto ar = ragger::apply_config_value(scratch, "episode_idle_minutes", "45", false);
+    CHECK(ar.has_value());
+    CHECK(scratch.episode_idle_minutes == 45);
+
+    // Through the DB overlay: a stored integer lands as itself.
+    const std::string db = ragger::config().resolved_db_path();
+    ragger::UserStore store(db);
+    store.set_setting("episode_idle_minutes", "90");
+    ragger::reload_config();
+    CHECK(ragger::config().episode_idle_minutes == 90);
+
+    // GET /config: no options array, and the value is the plain integer.
+    const auto j = ragger::build_config_json(ragger::config());
+    const nlohmann::json* entry = nullptr;
+    for (const auto& e : j["config"])
+        if (e["key"] == "episode_idle_minutes") entry = &e;
+    CHECK(entry != nullptr);
+    if (entry) {
+        CHECK(!entry->contains("options"));
+        CHECK(entry->at("value") == "90");
+    }
+
+    store.set_setting("episode_idle_minutes", "");
+    CHECK(ragger::reload_config() == 1);          // back to the shipped default
+    CHECK(ragger::config().episode_idle_minutes == 50);
     std::println(" OK");
 }
 
@@ -725,6 +785,7 @@ int main() {
     p9b_test_reload_config_episode_keys();
     x68_soft_close_minutes_default_and_override();
     x68_warn_when_window_not_below_episode_idle();
+    x70_work_pace_integer_only();
     x69_manual_compaction_wait_default_and_override();
     p9a_test_config_snapshots();
     test_catch_up_batch_size_default();
@@ -767,7 +828,7 @@ int main() {
           << "dimensions = 384\n"
           << "\n"
           << "[search]\n"
-          << "fts_enabled = false\n"
+          << "capture_turns = false\n"
           << "default_min_score = 0.5\n";
     }
 
@@ -776,7 +837,7 @@ int main() {
     (void)0;
     assert(cfg.port == 9999);
     assert(cfg.embedding_dimensions == 384);
-    assert(cfg.fts_enabled == false);
+    assert(cfg.capture_turns == false);
     assert(cfg.default_min_score == 0.5f);
     // Defaults for unspecified values
     assert(cfg.fts_weight == 4.0f);

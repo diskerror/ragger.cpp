@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Work Pace
+- The dashboard offers `episode_idle_minutes` as named work-pace presets —
+  Fast (20), Medium (50) and Slow (90) — while the setting itself stays a
+  plain integer number of minutes. The names live only in the dashboard's own
+  code: the API, the CLI and the settings row know nothing but integers, so a
+  stored value is always readable by an older build, and changing what a pace
+  means is a one-line edit in one file. A value that matches no preset (set by
+  API or CLI) is shown as `Custom (N min)` rather than being silently
+  overwritten.
+  **The shipped default moves from 15 to 50** — anyone who never set the key
+  gets different episode segmentation from this release. A value already
+  stored in the DB is untouched.
+
+### Search
+- `fts_enabled` and `fts_literal_enabled` are retired; both signals are always
+  on. Stored rows for them are ignored.
+
+### Summarizer
+- A recommended-model list on the Summarizer page.
+
 ## 0.17.1.1
 
 Completes 0.17.1: the episode prompt it was meant to ship, and the boundary

@@ -24,7 +24,7 @@ namespace fs = std::filesystem;
     // search, search_text_only, agent_search supplement).
     void Backend::Impl::push_text_weights() {
         text_index_->set_weights({config().fts_w_unigram, config().fts_w_bigram,
-                                   config().fts_w_metaphone, config().fts_literal_enabled});
+                                   config().fts_w_metaphone});
     }
 
     // ---- shared corpus scoring (LR S74) ----------------------------------
@@ -65,7 +65,7 @@ namespace fs = std::filesystem;
             return v;
         };
 
-        bool use_kw = config().fts_enabled && !kw.empty();
+        bool use_kw = !kw.empty();
 
         // Normalized [0,1] signal vectors. vec is always computed; kw
         // only when the text-index signal is active. When it doesn't
@@ -168,18 +168,16 @@ namespace fs = std::filesystem;
             for (const auto& s : v) m[s.id] = s.score;
             return m;
         };
-        auto no_scores = std::unordered_map<int, float>{};
-        bool bm25_on = config().fts_enabled;
         append(blend_hybrid_corpus(doc_cache_, q_norm,
-                     bm25_on ? to_map(text_index_->score_query("documents", query)) : no_scores));
+                     to_map(text_index_->score_query("documents", query))));
         // Knowledge (PHASE7: one corpus replaces decisions + insights). Same
         // status allow-list as ensure_knowledge_cache().
         append(blend_hybrid_corpus(knowledge_cache_, q_norm,
-                     bm25_on ? to_map(text_index_->score_query("knowledge", query)) : no_scores));
+                     to_map(text_index_->score_query("knowledge", query))));
         append(blend_hybrid_corpus(turn_cache_, q_norm,
-                     bm25_on ? to_map(text_index_->score_query("turn_summaries", query)) : no_scores));
+                     to_map(text_index_->score_query("turn_summaries", query))));
         append(blend_hybrid_corpus(episode_cache_, q_norm,
-                     bm25_on ? to_map(text_index_->score_query("episodes", query)) : no_scores));
+                     to_map(text_index_->score_query("episodes", query))));
         auto t_search_end = clock::now();
 
         // ---- merged top-k selection -----------------------------------
@@ -243,7 +241,7 @@ namespace fs = std::filesystem;
         std::map<std::string, std::vector<SearchResult>> out;
         auto one = [&](const char* source, EmbeddingCache& c, const char* table) {
             std::unordered_map<int, float> kw;
-            if (use_kw && config().fts_enabled)
+            if (use_kw)
                 for (const auto& s : text_index_->score_query(table, query))
                     kw[s.id] = s.score;
             auto v = blend_hybrid_corpus(c, q_norm, kw);
