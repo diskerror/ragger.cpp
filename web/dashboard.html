@@ -438,8 +438,15 @@ async function populateModelChoices() {
     // The provider is part of the identity — ~/.ragger/models/<provider>/<model>
     // — and two providers can ship the same model name, so a bare label makes
     // the choice ambiguous and hides which one the DB was built with.
-    o.value = m.path || m; o.textContent = m.path || m.name || m;
-    if ((m.path || m) === chosen) o.selected = true;
+    const path = m.path || m;
+    o.value = path;
+    // Mark the models this engine has been run with. Untested ones stay
+    // selectable: the internal engine mean-pools unconditionally, so a
+    // CLS-pooling or prefix-expecting model returns wrong-but-valid vectors
+    // rather than an error, and the label is the only warning the user gets.
+    const tested = (entry.recommended || []).includes(path);
+    o.textContent = tested ? path + "  \u2014 tested" : path;
+    if (path === chosen) o.selected = true;
     sel.appendChild(o);
   }
   // When model selection changes, commit + fetch model info for dimensions.

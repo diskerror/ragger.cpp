@@ -842,7 +842,7 @@ inline constexpr auto kConfigSchema = std::to_array<ConfigMeta>({
     // Model selection (internal = local ONNX, external = remote model name).
     {"desired_embedding_model", "embedding", "Desired Model", CfgType::Enum, CfgEdit::RebuildRequired,
      "", "",
-     "The embedding model to switch to. Choices come from ~/.ragger/models/. Changing this stages a re-embed; nothing happens until you update."},
+     "The embedding model to switch to. Choices come from ~/.ragger/models/. Changing this stages a re-embed; nothing happens until you update. Models marked 'tested' are the ones this engine has been run with — prefer them. Anything else is untested: the internal engine always sends three ONNX inputs (input_ids, attention_mask, token_type_ids) and always mean-pools, so a model that expects CLS pooling (BGE), a different architecture (nomic), or query/passage prefixes (E5) will return well-formed but wrong vectors instead of reporting an error. Use the external engine for those."},
     {"embedding_external_model", "embedding", "External Model", CfgType::String, CfgEdit::RebuildRequired,
      "", "",
      "Model name served by the external embedding endpoint."},
@@ -1050,6 +1050,23 @@ inline constexpr std::array<std::pair<std::string_view, std::string_view>, 15> C
 inline constexpr std::array<std::string_view, 2> RECOMMENDED_SUMMARIZER_MODELS = {{
     "qwen3-4b-instruct-2507",  // default; best measured coverage, ~4.3 GB
     "llama-3.2-3b-instruct",   // lighter, ~2.6 GB
+}};
+
+/**
+ * RECOMMENDED_EMBEDDING_MODELS: the embedding models that have actually been
+ * run through this loader. The dashboard marks these in the Desired Model
+ * list; every other discovered model stays selectable and unmarked.
+ *
+ * The internal engine is not general: it feeds ONNX exactly three inputs
+ * (input_ids, attention_mask, token_type_ids), mean-pools over the attention
+ * mask and L2-normalizes. A model that pools differently does NOT fail — it
+ * returns well-formed vectors that encode the wrong thing, so the mistake
+ * only shows up later as poor recall. Hence a tested list rather than a
+ * capability check: add a model here only after running it.
+ */
+inline constexpr std::array<std::string_view, 2> RECOMMENDED_EMBEDDING_MODELS = {{
+    "sentence-transformers/all-MiniLM-L12-v2",  // default; 384-dim, 512-token window
+    "sentence-transformers/all-MiniLM-L6-v2",   // same geometry, fewer layers, faster
 }};
 
 } // namespace ragger::lang

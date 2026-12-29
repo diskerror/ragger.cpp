@@ -660,6 +660,49 @@ void x68_warn_when_window_not_below_episode_idle() {
 // setting. The pace NAMES (fast/medium/slow) exist only in the dashboard's
 // own code: neither the API, the CLI nor the schema knows them, so the stored
 // row is always a number an older binary can still parse.
+// X71: the Desired Model list marks what has been TESTED, and must not
+// restrict what is selectable. The internal engine mean-pools unconditionally,
+// so an untested model yields wrong-but-valid vectors with no error — the
+// marker is the only warning, and removing a model from the list must never
+// remove it from the dropdown.
+void x71_embedding_model_recommendations() {
+    std::print("  x71_embedding_model_recommendations...\n");
+
+    CHECK(ragger::lang::RECOMMENDED_EMBEDDING_MODELS.size() == 2);
+    bool has_l12 = false, has_l6 = false;
+    for (const auto& m : ragger::lang::RECOMMENDED_EMBEDDING_MODELS) {
+        if (m == "sentence-transformers/all-MiniLM-L12-v2") has_l12 = true;
+        if (m == "sentence-transformers/all-MiniLM-L6-v2")  has_l6  = true;
+    }
+    CHECK(has_l12);
+    CHECK(has_l6);
+
+    const auto j = ragger::build_config_json(ragger::config());
+    const nlohmann::json* entry = nullptr;
+    const nlohmann::json* other = nullptr;
+    for (const auto& e : j["config"]) {
+        if (e["key"] == "desired_embedding_model")  entry = &e;
+        if (e["key"] == "desired_embedding_engine") other = &e;
+    }
+    CHECK(entry != nullptr);
+    if (entry) {
+        CHECK(entry->contains("recommended"));
+        CHECK(entry->at("recommended").size() == 2);
+        // Still an Enum with NO static options: the choices come from the
+        // models dir, and a recommendation must not become a whitelist.
+        CHECK(entry->at("type") == "enum");
+        CHECK(entry->at("options").empty());
+    }
+    // Only this key carries the marker.
+    CHECK(other != nullptr);
+    if (other) CHECK(!other->contains("recommended"));
+
+    // An unlisted model must still validate — untested is not invalid.
+    CHECK(ragger::validate_config_value("desired_embedding_model",
+                                        "BAAI/bge-small-en-v1.5").has_value());
+    std::println(" OK");
+}
+
 void x70_work_pace_integer_only() {
     std::print("  x70_work_pace_integer_only...\n");
 
@@ -786,6 +829,7 @@ int main() {
     x68_soft_close_minutes_default_and_override();
     x68_warn_when_window_not_below_episode_idle();
     x70_work_pace_integer_only();
+    x71_embedding_model_recommendations();
     x69_manual_compaction_wait_default_and_override();
     p9a_test_config_snapshots();
     test_catch_up_batch_size_default();

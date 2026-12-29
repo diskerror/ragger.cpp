@@ -229,6 +229,17 @@ nlohmann::json config_entry_json(const lang::ConfigMeta& m,
         }
         j["options"] = opts;
     }
+    // Tested-model marker. desired_embedding_model's choices are discovered at
+    // runtime from the models dir, so the schema cannot list them — but it can
+    // say which ones this engine has actually been run with. Served as a
+    // separate array (not `options`) precisely because it must not restrict
+    // the list: an untested model stays selectable, just unmarked.
+    if (m.key == "desired_embedding_model") {
+        nlohmann::json rec = nlohmann::json::array();
+        for (const auto& name : lang::RECOMMENDED_EMBEDDING_MODELS)
+            rec.push_back(std::string(name));
+        j["recommended"] = rec;
+    }
     if (!m.depends_on.empty()) {
         j["depends_on"] = std::string(m.depends_on);
     }

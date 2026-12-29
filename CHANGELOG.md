@@ -27,6 +27,16 @@ measured.
 ### Summarizer
 - A recommended-model list on the Summarizer page.
 
+### Embedding
+- The Desired Model list marks the models this engine has actually been run
+  with (`all-MiniLM-L12-v2`, `all-MiniLM-L6-v2`) as **tested**. Everything
+  found in the models directory stays selectable — the mark is guidance, not
+  a whitelist. The internal engine sends three ONNX inputs and mean-pools
+  unconditionally, so a model expecting CLS pooling (BGE), a different
+  architecture (nomic) or query/passage prefixes (E5) returns well-formed but
+  wrong vectors rather than an error; the help text now says so. Use the
+  external engine for those, where pooling is the remote server's job.
+
 ## 0.17.1.1
 
 Completes 0.17.1: the episode prompt it was meant to ship, and the boundary
